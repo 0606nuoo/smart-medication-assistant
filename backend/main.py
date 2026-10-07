@@ -162,6 +162,46 @@ def get_plans():
     }
 
 
+@app.get("/plans/{plan_id}")
+def get_plan(plan_id: int):
+    conn = get_connection()
+
+    try:
+        plan = conn.execute(
+            "SELECT plan_id, title, time FROM plans WHERE plan_id = ?",
+            (plan_id,),
+        ).fetchone()
+        if plan is None:
+            return {
+                "success": False,
+                "message": "服药计划不存在",
+                "data": None,
+            }
+
+        medicines = conn.execute(
+            """
+            SELECT medicine_id, name, count, note
+            FROM medicines
+            WHERE plan_id = ?
+            ORDER BY medicine_id
+            """,
+            (plan_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    return {
+        "success": True,
+        "message": "获取成功",
+        "data": {
+            "plan_id": plan["plan_id"],
+            "title": plan["title"],
+            "time": plan["time"],
+            "medicines": [dict(row) for row in medicines],
+        },
+    }
+
+
 @app.post("/plans")
 def create_plan(plan: PlanCreate):
     conn = get_connection()

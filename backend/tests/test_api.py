@@ -149,6 +149,64 @@ class ApiTests(unittest.TestCase):
             {"plan_id": evening, "title": "Plan 20:00", "time": "20:00"},
         ])
 
+    def test_get_plan_detail_contains_all_medicines_and_notes(self):
+        other = self.create_plan("08:00", [{"name": "Other", "count": 3}])
+        plan = self.create_plan("20:00", [
+            {"name": "A", "count": 1, "note": "饭后"},
+            {"name": "B", "count": 2},
+        ])
+        before_records = self.request("GET", "/records")
+        self.assertEqual(self.request("GET", f"/plans/{plan}"), {
+            "success": True,
+            "message": "获取成功",
+            "data": {
+                "plan_id": plan, "title": "Plan 20:00", "time": "20:00",
+                "medicines": [
+                    {"medicine_id": 2, "name": "A", "count": 1, "note": "饭后"},
+                    {"medicine_id": 3, "name": "B", "count": 2, "note": ""},
+                ],
+            },
+        })
+        self.assertEqual(self.saved_medicines(other)[0]["name"], "Other")
+        self.assertEqual(self.request("GET", "/records"), before_records)
+
+    def test_get_plan_detail_without_medicines(self):
+        plan = self.create_plan("20:00")
+        self.assertEqual(self.request("GET", f"/plans/{plan}"), {
+            "success": True,
+            "message": "获取成功",
+            "data": {
+                "plan_id": plan, "title": "Plan 20:00", "time": "20:00",
+                "medicines": [],
+            },
+        })
+
+    def test_get_plan_detail_unknown_plan(self):
+        self.assertEqual(self.request("GET", "/plans/999"), {
+            "success": False, "message": "服药计划不存在", "data": None,
+        })
+
+    def test_get_plan_detail_reflects_updated_plan_and_medicines(self):
+        plan = self.create_plan("20:00", [{"name": "Old", "count": 1}])
+        self.request("PUT", f"/plans/{plan}", {
+            "title": "Updated", "time": "21:00",
+            "medicines": [{"name": "New", "count": 2, "note": "New note"}],
+        })
+        self.assertEqual(self.request("GET", f"/plans/{plan}")["data"], {
+            "plan_id": plan, "title": "Updated", "time": "21:00",
+            "medicines": [{"medicine_id": 2, "name": "New", "count": 2, "note": "New note"}],
+        })
+
+    def test_get_plan_detail_deleted_plan_with_history(self):
+        plan = self.create_plan("20:00")
+        self.request("POST", "/records/confirm", {"plan_id": plan})
+        history = self.request("GET", "/records")
+        self.request("DELETE", f"/plans/{plan}")
+        self.assertEqual(self.request("GET", f"/plans/{plan}"), {
+            "success": False, "message": "服药计划不存在", "data": None,
+        })
+        self.assertEqual(self.request("GET", "/records"), history)
+
     def test_records_grouped_by_date_and_sorted_by_time(self):
         evening = self.create_plan("20:00")
         morning = self.create_plan("08:00")

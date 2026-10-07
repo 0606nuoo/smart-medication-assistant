@@ -377,6 +377,54 @@ DELETE /plans/{plan_id}
 
 ---
 
+### 5.5 获取指定服药计划详情
+
+#### 请求
+
+```http
+GET /plans/{plan_id}
+```
+
+用于计划详情页或编辑页。`plan_id` 为计划编号，无需请求体。
+
+查询 `plans` 中指定计划，并返回 `medicines` 中属于该计划的全部药物，按 `medicine_id` 正序排列。无药物时返回 `medicines: []`。此接口只读取当前计划，不读写服药记录或今日完成状态。
+
+#### 返回示例
+
+```json
+{
+  "success": true,
+  "message": "获取成功",
+  "data": {
+    "plan_id": 1,
+    "title": "晚间服药",
+    "time": "20:00",
+    "medicines": [
+      {
+        "medicine_id": 1,
+        "name": "A类药物",
+        "count": 1,
+        "note": "饭后"
+      }
+    ]
+  }
+}
+```
+
+计划不存在（包括已经删除）时返回：
+
+```json
+{
+  "success": false,
+  "message": "服药计划不存在",
+  "data": null
+}
+```
+
+以上业务响应使用 HTTP 200，与现有接口保持一致。`GET /plans/today` 仍用于今日计划，不受此接口影响。
+
+---
+
 ## 6. 服药确认接口
 
 ### 6.1 确认已经服用
@@ -701,6 +749,7 @@ final Map<String, dynamic> todayPlan = {
 |---|---|---|
 | GET | `/plans/today` | 获取今日服药计划 |
 | GET | `/plans` | 获取全部服药计划 |
+| GET | `/plans/{plan_id}` | 获取指定服药计划详情及药物 |
 | POST | `/plans` | 创建服药计划 |
 | PUT | `/plans/{plan_id}` | 修改服药计划 |
 | DELETE | `/plans/{plan_id}` | 删除服药计划并保留历史记录 |
