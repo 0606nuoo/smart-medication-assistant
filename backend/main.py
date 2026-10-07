@@ -1,8 +1,8 @@
 from fastapi import FastAPI
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import List
 from backend.database import get_connection, init_db
-from datetime import datetime
+from datetime import datetime, timedelta
 
 
 app = FastAPI(title="Smart Medication Assistant API")
@@ -23,6 +23,26 @@ class PlanCreate(BaseModel):
 
 class ConfirmRecord(BaseModel):
     plan_id: int
+
+
+class SnoozeRecord(BaseModel):
+    plan_id: int
+    delay_minutes: int = Field(default=10, gt=0)
+
+
+def get_confirmed_record(conn, plan_id, scheduled_date):
+    # completed 和 delayed 都表示已服药，不能再次确认或设置稍后提醒。
+    return conn.execute(
+        """
+        SELECT status, confirm_time
+        FROM records
+        WHERE plan_id = ? AND scheduled_date = ?
+          AND status IN ('completed', 'delayed')
+        ORDER BY record_id DESC
+        LIMIT 1
+        """,
+        (plan_id, scheduled_date),
+    ).fetchone()
 
 
 @app.get("/plans/today")
@@ -189,50 +209,57 @@ def create_plan(plan: PlanCreate):
 def confirm_record(record: ConfirmRecord):
     conn = get_connection()
 
-    plan = conn.execute(
-        """
-        SELECT plan_id, time
-        FROM plans
-        WHERE plan_id = ?
-        """,
-        (record.plan_id,),
-    ).fetchone()
+    try:
+        # 先取得写锁，再检查并写入，防止两个并发请求都插入完成记录。
+        conn.execute("BEGIN IMMEDIATE")
+        plan = conn.execute(
+            "SELECT plan_id, time FROM plans WHERE plan_id = ?",
+            (record.plan_id,),
+        ).fetchone()
 
-    if plan is None:
-        conn.close()
-        return {
-            "success": False,
-            "message": "服药计划不存在",
-            "data": None
-        }
+        if plan is None:
+            return {
+                "success": False,
+                "message": "服药计划不存在",
+                "data": None,
+            }
 
-    now = datetime.now()
+        now = datetime.now()
+        scheduled_date = now.strftime("%Y-%m-%d")
+        confirmed = get_confirmed_record(conn, record.plan_id, scheduled_date)
+        if confirmed is not None:
+            return {
+                "success": True,
+                "message": "今天已经确认过服药",
+                "data": {
+                    "plan_id": record.plan_id,
+                    "status": confirmed["status"],
+                    "confirm_time": confirmed["confirm_time"],
+                },
+            }
 
-    scheduled_date = now.strftime("%Y-%m-%d")
-    confirm_time = now.strftime("%Y-%m-%d %H:%M:%S")
-
-    conn.execute(
-        """
-        INSERT INTO records (
-            plan_id,
-            scheduled_date,
-            scheduled_time,
-            confirm_time,
-            status
+        confirm_time = now.strftime("%Y-%m-%d %H:%M:%S")
+        conn.execute(
+            """
+            INSERT INTO records (
+                plan_id, scheduled_date, scheduled_time, confirm_time, status
+            )
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (record.plan_id, scheduled_date, plan["time"], confirm_time, "completed"),
         )
-        VALUES (?, ?, ?, ?, ?)
-        """,
-        (
-            record.plan_id,
-            scheduled_date,
-            plan["time"],
-            confirm_time,
-            "completed",
-        ),
-    )
-
-    conn.commit()
-    conn.close()
+        # 已经服药后取消当天保存的稍后提醒，不改动原有历史状态。
+        conn.execute(
+            """
+            UPDATE records SET next_reminder_time = NULL
+            WHERE plan_id = ? AND scheduled_date = ?
+              AND next_reminder_time IS NOT NULL
+            """,
+            (record.plan_id, scheduled_date),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
     return {
         "success": True,
@@ -242,6 +269,83 @@ def confirm_record(record: ConfirmRecord):
             "status": "completed",
             "confirm_time": confirm_time
         }
+    }
+
+
+@app.post("/records/snooze")
+def snooze_record(record: SnoozeRecord):
+    conn = get_connection()
+
+    try:
+        # 和 confirm 使用相同的事务方式，避免提醒与确认并发时互相覆盖。
+        conn.execute("BEGIN IMMEDIATE")
+        plan = conn.execute(
+            "SELECT plan_id, time FROM plans WHERE plan_id = ?",
+            (record.plan_id,),
+        ).fetchone()
+        if plan is None:
+            return {
+                "success": False,
+                "message": "服药计划不存在",
+                "data": None,
+            }
+
+        now = datetime.now()
+        scheduled_date = now.strftime("%Y-%m-%d")
+        if get_confirmed_record(conn, record.plan_id, scheduled_date) is not None:
+            return {
+                "success": False,
+                "message": "今天已经确认过服药，无需再次提醒",
+                "data": None,
+            }
+
+        try:
+            reminder = now + timedelta(minutes=record.delay_minutes)
+        except OverflowError:
+            return {
+                "success": False,
+                "message": "提醒延迟时间超出可支持范围",
+                "data": None,
+            }
+        next_reminder_time = reminder.strftime("%Y-%m-%d %H:%M:%S")
+        latest_record = conn.execute(
+            """
+            SELECT record_id FROM records
+            WHERE plan_id = ? AND scheduled_date = ?
+            ORDER BY record_id DESC
+            LIMIT 1
+            """,
+            (record.plan_id, scheduled_date),
+        ).fetchone()
+
+        if latest_record is None:
+            conn.execute(
+                """
+                INSERT INTO records (
+                    plan_id, scheduled_date, scheduled_time,
+                    status, next_reminder_time
+                )
+                VALUES (?, ?, ?, 'pending', ?)
+                """,
+                (record.plan_id, scheduled_date, plan["time"], next_reminder_time),
+            )
+        else:
+            # 只更新提醒时间，保留 pending / unconfirmed 等未完成状态。
+            conn.execute(
+                "UPDATE records SET next_reminder_time = ? WHERE record_id = ?",
+                (next_reminder_time, latest_record["record_id"]),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    return {
+        "success": True,
+        "message": f"将在{record.delay_minutes}分钟后再次提醒",
+        "data": {
+            "plan_id": record.plan_id,
+            "next_reminder_time": next_reminder_time,
+        },
     }
 
 
