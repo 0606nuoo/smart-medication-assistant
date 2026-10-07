@@ -25,50 +25,88 @@ class ConfirmRecord(BaseModel):
     plan_id: int
 
 
-
-
 @app.get("/plans/today")
 def get_today_plans():
+    now = datetime.now()
+    today = now.strftime("%Y-%m-%d")
+    current_time = now.strftime("%H:%M")
+    conn = get_connection()
+
+    try:
+        # 当前计划没有日期或星期字段，第一版把所有计划视为每天重复。
+        plan_rows = conn.execute(
+            """
+            SELECT plan_id, title, time
+            FROM plans
+            ORDER BY time, plan_id
+            """
+        ).fetchall()
+
+        record_rows = conn.execute(
+            """
+            SELECT plan_id, status
+            FROM records
+            WHERE scheduled_date = ?
+            ORDER BY record_id
+            """,
+            (today,),
+        ).fetchall()
+
+        # 同一计划当天有多条记录时，后写入的记录覆盖之前的状态。
+        statuses = {row["plan_id"]: row["status"] for row in record_rows}
+        plans = []
+        unfinished_plans = []
+
+        for row in plan_rows:
+            status = statuses.get(row["plan_id"], "pending")
+            plans.append({
+                "plan_id": row["plan_id"],
+                "time": row["time"],
+                "status": status,
+            })
+            # delayed 在接口文档中表示已延迟完成，不再列入待完成计划。
+            if status not in ("completed", "delayed"):
+                unfinished_plans.append(row)
+
+        next_row = None
+        for row in unfinished_plans:
+            if row["time"] >= current_time:
+                next_row = row
+                break
+
+        # 如果今天已没有即将到点的计划，回选最早尚未完成的计划。
+        if next_row is None and unfinished_plans:
+            next_row = unfinished_plans[0]
+
+        next_plan = None
+        if next_row is not None:
+            medicine_rows = conn.execute(
+                """
+                SELECT medicine_id, name, count
+                FROM medicines
+                WHERE plan_id = ?
+                ORDER BY medicine_id
+                """,
+                (next_row["plan_id"],),
+            ).fetchall()
+
+            next_plan = {
+                "plan_id": next_row["plan_id"],
+                "title": next_row["title"],
+                "time": next_row["time"],
+                "medicines": [dict(row) for row in medicine_rows],
+                "status": statuses.get(next_row["plan_id"], "pending"),
+            }
+    finally:
+        conn.close()
+
     return {
         "success": True,
         "message": "获取成功",
         "data": {
-            "date": "2026-10-02",
-            "next_plan": {
-                "plan_id": 3,
-                "title": "晚间服药",
-                "time": "20:00",
-                "medicines": [
-                    {
-                        "medicine_id": 1,
-                        "name": "A类药物",
-                        "count": 1
-                    },
-                    {
-                        "medicine_id": 2,
-                        "name": "B类药物",
-                        "count": 2
-                    }
-                ],
-                "status": "pending"
-            },
-            "plans": [
-                {
-                    "plan_id": 1,
-                    "time": "08:00",
-                    "status": "completed"
-                },
-                {
-                    "plan_id": 2,
-                    "time": "13:00",
-                    "status": "completed"
-                },
-                {
-                    "plan_id": 3,
-                    "time": "20:00",
-                    "status": "pending"
-                }
-            ]
+            "date": today,
+            "next_plan": next_plan,
+            "plans": plans,
         }
     }
 
@@ -205,43 +243,32 @@ def confirm_record(record: ConfirmRecord):
             "confirm_time": confirm_time
         }
     }
+
+
 @app.get("/records")
 def get_records():
     conn = get_connection()
 
-    rows = conn.execute(
-        """
-        SELECT
-            records.record_id,
-            records.plan_id,
-            plans.title,
-            records.scheduled_date,
-            records.scheduled_time,
-            records.confirm_time,
-            records.status
-        FROM records
-        JOIN plans
-            ON records.plan_id = plans.plan_id
-        ORDER BY records.scheduled_date DESC,
-                 records.scheduled_time DESC
-        """
-    ).fetchall()
+    try:
+        rows = conn.execute(
+            """
+            SELECT scheduled_date, scheduled_time, status
+            FROM records
+            ORDER BY scheduled_date DESC, scheduled_time, record_id
+            """
+        ).fetchall()
+    finally:
+        conn.close()
 
-    records = [
-        {
-            "record_id": row["record_id"],
-            "plan_id": row["plan_id"],
-            "title": row["title"],
-            "scheduled_time": (
-                row["scheduled_date"] + " " + row["scheduled_time"]
-            ),
-            "confirm_time": row["confirm_time"],
+    # 日期倒序，每天的记录按计划时间正序，保持接口文档的分组格式。
+    records = []
+    for row in rows:
+        if not records or records[-1]["date"] != row["scheduled_date"]:
+            records.append({"date": row["scheduled_date"], "records": []})
+        records[-1]["records"].append({
+            "time": row["scheduled_time"],
             "status": row["status"],
-        }
-        for row in rows
-    ]
-
-    conn.close()
+        })
 
     return {
         "success": True,
