@@ -3,6 +3,7 @@ from pydantic import BaseModel, Field
 from typing import List
 from backend.database import get_connection, init_db
 from datetime import datetime, timedelta
+import sqlite3
 
 
 app = FastAPI(title="Smart Medication Assistant API")
@@ -205,6 +206,89 @@ def create_plan(plan: PlanCreate):
         }
     }
 
+@app.put("/plans/{plan_id}")
+def update_plan(plan_id: int, plan: PlanCreate):
+    conn = get_connection()
+
+    try:
+        # 计划字段和药物列表一起提交，任何一步失败都回滚。
+        conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.execute(
+            "UPDATE plans SET title = ?, time = ? WHERE plan_id = ?",
+            (plan.title, plan.time, plan_id),
+        )
+        if cursor.rowcount == 0:
+            return {
+                "success": False,
+                "message": "服药计划不存在",
+                "data": None,
+            }
+
+        conn.execute("DELETE FROM medicines WHERE plan_id = ?", (plan_id,))
+        for medicine in plan.medicines:
+            conn.execute(
+                """
+                INSERT INTO medicines (plan_id, name, count, note)
+                VALUES (?, ?, ?, ?)
+                """,
+                (plan_id, medicine.name, medicine.count, medicine.note),
+            )
+        # records 不参与修改，保留原计划时间和实际确认时间。
+        conn.commit()
+    except sqlite3.Error:
+        conn.rollback()
+        return {
+            "success": False,
+            "message": "服药计划修改失败",
+            "data": None,
+        }
+    finally:
+        conn.close()
+
+    return {
+        "success": True,
+        "message": "服药计划修改成功",
+        "data": {"plan_id": plan_id},
+    }
+
+
+@app.delete("/plans/{plan_id}")
+def delete_plan(plan_id: int):
+    conn = get_connection()
+
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        # 删除计划时取消该计划的提醒，但保留记录的时间和服药状态。
+        conn.execute(
+            "UPDATE records SET next_reminder_time = NULL WHERE plan_id = ?",
+            (plan_id,),
+        )
+        cursor = conn.execute("DELETE FROM plans WHERE plan_id = ?", (plan_id,))
+        if cursor.rowcount == 0:
+            return {
+                "success": False,
+                "message": "服药计划不存在",
+                "data": None,
+            }
+        # 外键自动删除 medicines，并把 records.plan_id 置空以保留历史。
+        conn.commit()
+    except sqlite3.Error:
+        conn.rollback()
+        return {
+            "success": False,
+            "message": "服药计划删除失败",
+            "data": None,
+        }
+    finally:
+        conn.close()
+
+    return {
+        "success": True,
+        "message": "服药计划删除成功",
+        "data": {"plan_id": plan_id},
+    }
+
+
 @app.post("/records/confirm")
 def confirm_record(record: ConfirmRecord):
     conn = get_connection()
@@ -213,7 +297,7 @@ def confirm_record(record: ConfirmRecord):
         # 先取得写锁，再检查并写入，防止两个并发请求都插入完成记录。
         conn.execute("BEGIN IMMEDIATE")
         plan = conn.execute(
-            "SELECT plan_id, time FROM plans WHERE plan_id = ?",
+            "SELECT plan_id, title, time FROM plans WHERE plan_id = ?",
             (record.plan_id,),
         ).fetchone()
 
@@ -242,11 +326,12 @@ def confirm_record(record: ConfirmRecord):
         conn.execute(
             """
             INSERT INTO records (
-                plan_id, scheduled_date, scheduled_time, confirm_time, status
+                plan_id, scheduled_date, scheduled_time, confirm_time, status, plan_title
             )
-            VALUES (?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (record.plan_id, scheduled_date, plan["time"], confirm_time, "completed"),
+            (record.plan_id, scheduled_date, plan["time"], confirm_time,
+             "completed", plan["title"]),
         )
         # 已经服药后取消当天保存的稍后提醒，不改动原有历史状态。
         conn.execute(
@@ -280,7 +365,7 @@ def snooze_record(record: SnoozeRecord):
         # 和 confirm 使用相同的事务方式，避免提醒与确认并发时互相覆盖。
         conn.execute("BEGIN IMMEDIATE")
         plan = conn.execute(
-            "SELECT plan_id, time FROM plans WHERE plan_id = ?",
+            "SELECT plan_id, title, time FROM plans WHERE plan_id = ?",
             (record.plan_id,),
         ).fetchone()
         if plan is None:
@@ -323,11 +408,12 @@ def snooze_record(record: SnoozeRecord):
                 """
                 INSERT INTO records (
                     plan_id, scheduled_date, scheduled_time,
-                    status, next_reminder_time
+                    status, next_reminder_time, plan_title
                 )
-                VALUES (?, ?, ?, 'pending', ?)
+                VALUES (?, ?, ?, 'pending', ?, ?)
                 """,
-                (record.plan_id, scheduled_date, plan["time"], next_reminder_time),
+                (record.plan_id, scheduled_date, plan["time"],
+                 next_reminder_time, plan["title"]),
             )
         else:
             # 只更新提醒时间，保留 pending / unconfirmed 等未完成状态。
@@ -356,7 +442,7 @@ def get_records():
     try:
         rows = conn.execute(
             """
-            SELECT scheduled_date, scheduled_time, status
+            SELECT scheduled_date, scheduled_time, plan_title, status
             FROM records
             ORDER BY scheduled_date DESC, scheduled_time, record_id
             """
@@ -371,6 +457,7 @@ def get_records():
             records.append({"date": row["scheduled_date"], "records": []})
         records[-1]["records"].append({
             "time": row["scheduled_time"],
+            "title": row["plan_title"],
             "status": row["status"],
         })
 

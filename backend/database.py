@@ -12,6 +12,55 @@ def get_connection():
     return conn
 
 
+def migrate_records_for_plan_deletion(conn):
+    # SQLite 不能直接 ALTER 外键；在 init_db 的事务内复制数据并替换表。
+    sequence = conn.execute(
+        "SELECT seq FROM sqlite_sequence WHERE name = 'records'"
+    ).fetchone()
+    conn.execute(
+        """
+        CREATE TABLE records_new (
+            record_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            plan_id INTEGER,
+            scheduled_date TEXT NOT NULL,
+            scheduled_time TEXT NOT NULL,
+            confirm_time TEXT,
+            status TEXT NOT NULL DEFAULT 'pending',
+            next_reminder_time TEXT,
+            plan_title TEXT,
+            FOREIGN KEY (plan_id)
+                REFERENCES plans(plan_id)
+                ON DELETE SET NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO records_new (
+            record_id, plan_id, scheduled_date, scheduled_time,
+            confirm_time, status, next_reminder_time, plan_title
+        )
+        SELECT record_id, plan_id, scheduled_date, scheduled_time,
+               confirm_time, status, next_reminder_time, plan_title
+        FROM records
+        """
+    )
+    conn.execute("DROP TABLE records")
+    conn.execute("ALTER TABLE records_new RENAME TO records")
+
+    # 保留自增序号，避免迁移后复用之前已经分配过的 record_id。
+    if sequence is not None:
+        cursor = conn.execute(
+            "UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'records'",
+            (sequence["seq"],),
+        )
+        if cursor.rowcount == 0:
+            conn.execute(
+                "INSERT INTO sqlite_sequence (name, seq) VALUES ('records', ?)",
+                (sequence["seq"],),
+            )
+
+
 def init_db():
     conn = get_connection()
 
@@ -47,14 +96,14 @@ def init_db():
             """
             CREATE TABLE IF NOT EXISTS records (
                 record_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                plan_id INTEGER NOT NULL,
+                plan_id INTEGER,
                 scheduled_date TEXT NOT NULL,
                 scheduled_time TEXT NOT NULL,
                 confirm_time TEXT,
                 status TEXT NOT NULL DEFAULT 'pending',
                 FOREIGN KEY (plan_id)
                     REFERENCES plans(plan_id)
-                    ON DELETE CASCADE
+                    ON DELETE SET NULL
             )
             """
         )
@@ -63,7 +112,32 @@ def init_db():
         columns = conn.execute("PRAGMA table_info(records)").fetchall()
         if "next_reminder_time" not in {column["name"] for column in columns}:
             conn.execute("ALTER TABLE records ADD COLUMN next_reminder_time TEXT")
+        if "plan_title" not in {column["name"] for column in columns}:
+            conn.execute("ALTER TABLE records ADD COLUMN plan_title TEXT")
+
+        plan_column = next(column for column in columns if column["name"] == "plan_id")
+        foreign_keys = conn.execute("PRAGMA foreign_key_list(records)").fetchall()
+        keeps_history = any(
+            key["from"] == "plan_id" and key["table"] == "plans"
+            and key["on_delete"] == "SET NULL"
+            for key in foreign_keys
+        )
+        if plan_column["notnull"] or not keeps_history:
+            migrate_records_for_plan_deletion(conn)
+
+        # 只补齐缺失的名称，不覆盖已有快照。无法关联计划的旧记录保持 NULL。
+        conn.execute(
+            """
+            UPDATE records
+            SET plan_title = (SELECT title FROM plans WHERE plans.plan_id = records.plan_id)
+            WHERE plan_title IS NULL
+              AND plan_id IN (SELECT plan_id FROM plans)
+            """
+        )
 
         conn.commit()
+    except sqlite3.Error:
+        conn.rollback()
+        raise
     finally:
         conn.close()
