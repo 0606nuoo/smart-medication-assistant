@@ -1,0 +1,1121 @@
+import json
+import socket
+import sqlite3
+import tempfile
+import threading
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+import uvicorn
+
+from backend import database
+
+
+class FixedDatetime(datetime):
+    @classmethod
+    def now(cls):
+        return cls(2026, 10, 7, 12, 0, 0)
+
+
+class ApiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # 使用独立临时数据库，不修改项目中的 medication.db。
+        temporary = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temporary.cleanup)
+        database_patch = patch.object(
+            database, "DB_PATH", Path(temporary.name) / "test.db"
+        )
+        database_patch.start()
+        cls.addClassCleanup(database_patch.stop)
+
+        from backend import main
+
+        cls.main = main
+        database.init_db()
+        clock_patch = patch.object(main, "datetime", FixedDatetime)
+        clock_patch.start()
+        cls.addClassCleanup(clock_patch.stop)
+
+        # 启动真实 HTTP 服务；端口由系统分配，无需安装额外测试依赖。
+        server_socket = socket.socket()
+        server_socket.bind(("127.0.0.1", 0))
+        cls.addClassCleanup(server_socket.close)
+        cls.base_url = f"http://127.0.0.1:{server_socket.getsockname()[1]}"
+        cls.server = uvicorn.Server(uvicorn.Config(
+            main.app, log_level="critical", lifespan="off"
+        ))
+        cls.thread = threading.Thread(
+            target=cls.server.run,
+            kwargs={"sockets": [server_socket]},
+            daemon=True,
+        )
+        cls.addClassCleanup(cls.stop_server)
+        cls.thread.start()
+        deadline = time.monotonic() + 5
+        while not cls.server.started:
+            if not cls.thread.is_alive() or time.monotonic() > deadline:
+                raise RuntimeError("Test HTTP server failed to start")
+            time.sleep(0.01)
+
+    @classmethod
+    def stop_server(cls):
+        cls.server.should_exit = True
+        cls.thread.join(timeout=5)
+
+    def setUp(self):
+        conn = database.get_connection()
+        try:
+            conn.execute("DELETE FROM records")
+            conn.execute("DELETE FROM medicines")
+            conn.execute("DELETE FROM plans")
+            conn.execute("DELETE FROM sqlite_sequence")
+            conn.commit()
+        finally:
+            conn.close()
+
+    def request(self, method, path, body=None, expected_status=200):
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        request = Request(
+            self.base_url + path,
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method=method,
+        )
+        try:
+            response = urlopen(request, timeout=5)
+        except HTTPError as error:
+            response = error
+        with response:
+            self.assertEqual(response.status, expected_status)
+            result = json.load(response)
+        if expected_status == 200:
+            self.assertEqual(set(result), {"success", "message", "data"})
+        return result
+
+    def create_plan(self, scheduled_time, medicines=None):
+        result = self.request("POST", "/plans", {
+            "title": f"Plan {scheduled_time}",
+            "time": scheduled_time,
+            "medicines": medicines or [],
+        })
+        self.assertTrue(result["success"])
+        return result["data"]["plan_id"]
+
+    def add_record(self, plan_id, status, date="2026-10-07"):
+        conn = database.get_connection()
+        try:
+            conn.execute(
+                """
+                INSERT INTO records (
+                    plan_id, scheduled_date, scheduled_time, status, plan_title
+                )
+                SELECT plan_id, ?, time, ?, title FROM plans WHERE plan_id = ?
+                """,
+                (date, status, plan_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def today(self):
+        result = self.request("GET", "/plans/today")
+        self.assertTrue(result["success"])
+        self.assertEqual(result["message"], "获取成功")
+        self.assertEqual(set(result["data"]), {"date", "next_plan", "plans"})
+        self.assertEqual(result["data"]["date"], "2026-10-07")
+        return result["data"]
+
+    def test_empty_database(self):
+        for path in ("/plans", "/records"):
+            self.assertEqual(self.request("GET", path), {
+                "success": True, "message": "获取成功", "data": [],
+            })
+        self.assertEqual(self.today(), {
+            "date": "2026-10-07", "next_plan": None, "plans": [],
+        })
+
+    def test_get_plans_sorted_and_contract(self):
+        evening = self.create_plan("20:00")
+        morning = self.create_plan("08:00")
+        self.assertEqual(self.request("GET", "/plans")["data"], [
+            {"plan_id": morning, "title": "Plan 08:00", "time": "08:00"},
+            {"plan_id": evening, "title": "Plan 20:00", "time": "20:00"},
+        ])
+
+    def test_get_plan_detail_contains_all_medicines_and_notes(self):
+        other = self.create_plan("08:00", [{"name": "Other", "count": 3}])
+        plan = self.create_plan("20:00", [
+            {"name": "A", "count": 1, "note": "饭后"},
+            {"name": "B", "count": 2},
+        ])
+        before_records = self.request("GET", "/records")
+        self.assertEqual(self.request("GET", f"/plans/{plan}"), {
+            "success": True,
+            "message": "获取成功",
+            "data": {
+                "plan_id": plan, "title": "Plan 20:00", "time": "20:00",
+                "medicines": [
+                    {"medicine_id": 2, "name": "A", "count": 1, "note": "饭后"},
+                    {"medicine_id": 3, "name": "B", "count": 2, "note": ""},
+                ],
+            },
+        })
+        self.assertEqual(self.saved_medicines(other)[0]["name"], "Other")
+        self.assertEqual(self.request("GET", "/records"), before_records)
+
+    def test_get_plan_detail_without_medicines(self):
+        plan = self.create_plan("20:00")
+        self.assertEqual(self.request("GET", f"/plans/{plan}"), {
+            "success": True,
+            "message": "获取成功",
+            "data": {
+                "plan_id": plan, "title": "Plan 20:00", "time": "20:00",
+                "medicines": [],
+            },
+        })
+
+    def test_get_plan_detail_unknown_plan(self):
+        self.assertEqual(self.request("GET", "/plans/999"), {
+            "success": False, "message": "服药计划不存在", "data": None,
+        })
+
+    def test_get_plan_detail_reflects_updated_plan_and_medicines(self):
+        plan = self.create_plan("20:00", [{"name": "Old", "count": 1}])
+        self.request("PUT", f"/plans/{plan}", {
+            "title": "Updated", "time": "21:00",
+            "medicines": [{"name": "New", "count": 2, "note": "New note"}],
+        })
+        self.assertEqual(self.request("GET", f"/plans/{plan}")["data"], {
+            "plan_id": plan, "title": "Updated", "time": "21:00",
+            "medicines": [{"medicine_id": 2, "name": "New", "count": 2, "note": "New note"}],
+        })
+
+    def test_get_plan_detail_deleted_plan_with_history(self):
+        plan = self.create_plan("20:00")
+        self.request("POST", "/records/confirm", {"plan_id": plan})
+        history = self.request("GET", "/records")
+        self.request("DELETE", f"/plans/{plan}")
+        self.assertEqual(self.request("GET", f"/plans/{plan}"), {
+            "success": False, "message": "服药计划不存在", "data": None,
+        })
+        self.assertEqual(self.request("GET", "/records"), history)
+
+    def test_records_grouped_by_date_and_sorted_by_time(self):
+        evening = self.create_plan("20:00")
+        morning = self.create_plan("08:00")
+        self.add_record(evening, "pending")
+        self.add_record(morning, "completed")
+        self.add_record(evening, "delayed", "2026-10-06")
+        self.assertEqual(self.request("GET", "/records"), {
+            "success": True,
+            "message": "获取成功",
+            "data": [
+                {"date": "2026-10-07", "records": [
+                    {"time": "08:00", "title": "Plan 08:00", "status": "completed"},
+                    {"time": "20:00", "title": "Plan 20:00", "status": "pending"},
+                ]},
+                {"date": "2026-10-06", "records": [
+                    {"time": "20:00", "title": "Plan 20:00", "status": "delayed"},
+                ]},
+            ],
+        })
+
+    def test_today_upcoming_plan_includes_its_medicines(self):
+        evening = self.create_plan("20:00", [{"name": "Other", "count": 3}])
+        morning = self.create_plan("08:00")
+        lunch = self.create_plan("13:00", [
+            {"name": "A", "count": 1, "note": "after meal"},
+            {"name": "B", "count": 2},
+        ])
+        self.assertEqual(self.today(), {
+            "date": "2026-10-07",
+            "next_plan": {
+                "plan_id": lunch, "title": "Plan 13:00", "time": "13:00",
+                "medicines": [
+                    {"medicine_id": 2, "name": "A", "count": 1},
+                    {"medicine_id": 3, "name": "B", "count": 2},
+                ],
+                "status": "pending",
+            },
+            "plans": [
+                {"plan_id": morning, "time": "08:00", "status": "pending"},
+                {"plan_id": lunch, "time": "13:00", "status": "pending"},
+                {"plan_id": evening, "time": "20:00", "status": "pending"},
+            ],
+        })
+
+    def test_today_uses_latest_record_only_for_current_date(self):
+        plan = self.create_plan("13:00")
+        self.add_record(plan, "completed", "2026-10-06")
+        self.add_record(plan, "completed", "2026-10-08")
+        self.assertEqual(self.today()["plans"][0]["status"], "pending")
+        self.add_record(plan, "pending")
+        self.add_record(plan, "completed")
+        self.assertEqual(self.today()["plans"][0]["status"], "completed")
+        self.assertIsNone(self.today()["next_plan"])
+
+    def test_today_preserves_all_statuses_and_skips_finished(self):
+        morning = self.create_plan("08:00")
+        lunch = self.create_plan("13:00")
+        afternoon = self.create_plan("15:00")
+        evening = self.create_plan("20:00")
+        self.add_record(morning, "pending")
+        self.add_record(lunch, "completed")
+        self.add_record(afternoon, "delayed")
+        self.add_record(evening, "unconfirmed")
+        result = self.today()
+        self.assertEqual([plan["status"] for plan in result["plans"]], [
+            "pending", "completed", "delayed", "unconfirmed",
+        ])
+        self.assertEqual(result["next_plan"]["plan_id"], evening)
+        self.assertEqual(result["next_plan"]["status"], "unconfirmed")
+
+    def test_today_returns_null_when_all_finished(self):
+        morning = self.create_plan("08:00")
+        evening = self.create_plan("20:00")
+        self.add_record(morning, "completed")
+        self.add_record(evening, "delayed")
+        result = self.today()
+        self.assertEqual(len(result["plans"]), 2)
+        self.assertIsNone(result["next_plan"])
+
+    def test_today_falls_back_to_earliest_overdue_plan(self):
+        self.create_plan("10:00")
+        morning = self.create_plan("08:00")
+        result = self.today()
+        self.assertEqual(result["next_plan"]["plan_id"], morning)
+        self.assertEqual(result["next_plan"]["medicines"], [])
+
+    def test_today_before_first_plan(self):
+        self.create_plan("20:00")
+        lunch = self.create_plan("13:00")
+        self.assertEqual(self.today()["next_plan"]["plan_id"], lunch)
+
+    def test_today_includes_current_minute(self):
+        noon = self.create_plan("12:00")
+        self.create_plan("13:00")
+        with patch.object(FixedDatetime, "now", return_value=datetime(
+            2026, 10, 7, 12, 0, 30
+        )):
+            self.assertEqual(self.today()["next_plan"]["plan_id"], noon)
+
+    def test_confirm_persists_and_updates_today_and_history(self):
+        plan = self.create_plan("13:00")
+        self.add_record(plan, "pending")
+        result = self.request("POST", "/records/confirm", {"plan_id": plan})
+        self.assertEqual(result, {
+            "success": True,
+            "message": "已记录本次服药",
+            "data": {
+                "plan_id": plan, "status": "completed",
+                "confirm_time": "2026-10-07 12:00:00",
+            },
+        })
+        conn = database.get_connection()
+        try:
+            row = conn.execute(
+                "SELECT * FROM records ORDER BY record_id DESC LIMIT 1"
+            ).fetchone()
+            self.assertEqual(row["scheduled_date"], "2026-10-07")
+            self.assertEqual(row["scheduled_time"], "13:00")
+            self.assertEqual(row["confirm_time"], "2026-10-07 12:00:00")
+            self.assertEqual(row["status"], "completed")
+        finally:
+            conn.close()
+        self.assertEqual(self.today()["plans"][0]["status"], "completed")
+        self.assertIsNone(self.today()["next_plan"])
+        history = self.request("GET", "/records")["data"]
+        self.assertEqual(history[0]["records"], [
+            {"time": "13:00", "title": "Plan 13:00", "status": "pending"},
+            {"time": "13:00", "title": "Plan 13:00", "status": "completed"},
+        ])
+
+    def test_confirm_unknown_plan_does_not_create_record(self):
+        self.assertEqual(self.request("POST", "/records/confirm", {
+            "plan_id": 999,
+        }), {"success": False, "message": "服药计划不存在", "data": None})
+        self.assertEqual(self.request("GET", "/records")["data"], [])
+
+
+    def saved_records(self, plan_id):
+        conn = database.get_connection()
+        try:
+            return [dict(row) for row in conn.execute(
+                "SELECT * FROM records WHERE plan_id IS ? ORDER BY record_id",
+                (plan_id,),
+            ).fetchall()]
+        finally:
+            conn.close()
+
+    def test_first_confirm_creates_one_completed_record(self):
+        plan = self.create_plan("13:00")
+        result = self.request("POST", "/records/confirm", {"plan_id": plan})
+        self.assertTrue(result["success"])
+        self.assertEqual(result["message"], "已记录本次服药")
+        rows = self.saved_records(plan)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "completed")
+        self.assertEqual(rows[0]["confirm_time"], result["data"]["confirm_time"])
+
+    def test_repeated_confirm_preserves_record_and_original_time(self):
+        plan = self.create_plan("13:00")
+        first = self.request("POST", "/records/confirm", {"plan_id": plan})
+        original_rows = self.saved_records(plan)
+        with patch.object(FixedDatetime, "now", return_value=datetime(
+            2026, 10, 7, 12, 5, 0
+        )):
+            again = self.request("POST", "/records/confirm", {"plan_id": plan})
+        self.assertTrue(again["success"])
+        self.assertEqual(again["message"], "今天已经确认过服药")
+        self.assertEqual(again["data"], first["data"])
+        self.assertEqual(self.saved_records(plan), original_rows)
+
+    def test_concurrent_confirm_creates_only_one_completed_record(self):
+        plan = self.create_plan("13:00")
+        barrier = threading.Barrier(4)
+
+        def confirm():
+            barrier.wait(timeout=5)
+            return self.request("POST", "/records/confirm", {"plan_id": plan})
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            results = list(executor.map(lambda _: confirm(), range(4)))
+        self.assertTrue(all(result["success"] for result in results))
+        self.assertEqual(sum(
+            result["message"] == "已记录本次服药" for result in results
+        ), 1)
+        self.assertEqual(len(self.saved_records(plan)), 1)
+
+    def test_confirm_on_next_day_creates_new_record(self):
+        plan = self.create_plan("13:00")
+        self.request("POST", "/records/confirm", {"plan_id": plan})
+        with patch.object(FixedDatetime, "now", return_value=datetime(
+            2026, 10, 8, 12, 0, 0
+        )):
+            result = self.request("POST", "/records/confirm", {"plan_id": plan})
+        self.assertEqual(result["message"], "已记录本次服药")
+        self.assertEqual([row["scheduled_date"] for row in self.saved_records(plan)],
+                         ["2026-10-07", "2026-10-08"])
+
+    def test_confirm_keeps_existing_delayed_completion(self):
+        plan = self.create_plan("13:00")
+        self.add_record(plan, "delayed")
+        before = self.saved_records(plan)
+        result = self.request("POST", "/records/confirm", {"plan_id": plan})
+        self.assertTrue(result["success"])
+        self.assertEqual(result["data"]["status"], "delayed")
+        self.assertEqual(self.saved_records(plan), before)
+        self.assertIsNone(self.today()["next_plan"])
+
+    def test_snooze_success_persists_reminder_and_keeps_pending(self):
+        plan = self.create_plan("13:00")
+        result = self.request("POST", "/records/snooze", {
+            "plan_id": plan, "delay_minutes": 10,
+        })
+        self.assertEqual(result, {
+            "success": True,
+            "message": "将在10分钟后再次提醒",
+            "data": {
+                "plan_id": plan, "next_reminder_time": "2026-10-07 12:10:00",
+            },
+        })
+        rows = self.saved_records(plan)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["next_reminder_time"], "2026-10-07 12:10:00")
+        self.assertEqual(rows[0]["scheduled_time"], "13:00")
+        self.assertEqual(rows[0]["status"], "pending")
+        self.assertIsNone(rows[0]["confirm_time"])
+        today = self.today()
+        self.assertEqual(today["plans"][0]["status"], "pending")
+        self.assertEqual(today["next_plan"]["plan_id"], plan)
+
+    def test_snooze_default_and_repeated_custom_delay_update_same_record(self):
+        plan = self.create_plan("13:00")
+        first = self.request("POST", "/records/snooze", {"plan_id": plan})
+        self.assertEqual(first["data"]["next_reminder_time"], "2026-10-07 12:10:00")
+        with patch.object(FixedDatetime, "now", return_value=datetime(
+            2026, 10, 7, 12, 5, 0
+        )):
+            again = self.request("POST", "/records/snooze", {
+                "plan_id": plan, "delay_minutes": 20,
+            })
+        self.assertEqual(again["data"]["next_reminder_time"], "2026-10-07 12:25:00")
+        rows = self.saved_records(plan)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["next_reminder_time"], "2026-10-07 12:25:00")
+        self.assertEqual(rows[0]["status"], "pending")
+
+    def test_snooze_preserves_unconfirmed_status(self):
+        plan = self.create_plan("13:00")
+        self.add_record(plan, "unconfirmed")
+        self.request("POST", "/records/snooze", {"plan_id": plan})
+        rows = self.saved_records(plan)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "unconfirmed")
+        self.assertEqual(self.today()["next_plan"]["status"], "unconfirmed")
+
+    def test_snooze_then_confirm_completes_and_cancels_reminder(self):
+        plan = self.create_plan("13:00")
+        self.request("POST", "/records/snooze", {"plan_id": plan})
+        confirmed = self.request("POST", "/records/confirm", {"plan_id": plan})
+        self.assertEqual(confirmed["data"]["status"], "completed")
+        self.request("POST", "/records/confirm", {"plan_id": plan})
+        rows = self.saved_records(plan)
+        self.assertEqual([row["status"] for row in rows], ["pending", "completed"])
+        self.assertTrue(all(row["next_reminder_time"] is None for row in rows))
+        self.assertEqual(self.today()["plans"][0]["status"], "completed")
+        self.assertIsNone(self.today()["next_plan"])
+
+    def test_snooze_does_not_reopen_completed_or_delayed_plan(self):
+        for status in ("completed", "delayed"):
+            with self.subTest(status=status):
+                plan = self.create_plan("13:00")
+                self.add_record(plan, status)
+                before = self.saved_records(plan)
+                result = self.request("POST", "/records/snooze", {"plan_id": plan})
+                self.assertEqual(result, {
+                    "success": False,
+                    "message": "今天已经确认过服药，无需再次提醒",
+                    "data": None,
+                })
+                self.assertEqual(self.saved_records(plan), before)
+
+    def test_snooze_unknown_plan_does_not_create_record(self):
+        self.assertEqual(self.request("POST", "/records/snooze", {
+            "plan_id": 999,
+        }), {"success": False, "message": "服药计划不存在", "data": None})
+        self.assertEqual(self.request("GET", "/records")["data"], [])
+
+    def test_snooze_rejects_nonpositive_and_overflowing_delay(self):
+        plan = self.create_plan("13:00")
+        for delay in (0, -1):
+            with self.subTest(delay=delay):
+                self.request("POST", "/records/snooze", {
+                    "plan_id": plan, "delay_minutes": delay,
+                }, expected_status=422)
+        result = self.request("POST", "/records/snooze", {
+            "plan_id": plan, "delay_minutes": 10 ** 20,
+        })
+        self.assertFalse(result["success"])
+        self.assertIsNone(result["data"])
+        self.assertEqual(self.saved_records(plan), [])
+
+    def test_snooze_across_midnight_is_still_today_record(self):
+        plan = self.create_plan("20:00")
+        with patch.object(FixedDatetime, "now", return_value=datetime(
+            2026, 10, 7, 23, 55, 0
+        )):
+            result = self.request("POST", "/records/snooze", {"plan_id": plan})
+        self.assertEqual(result["data"]["next_reminder_time"], "2026-10-08 00:05:00")
+        self.assertEqual(self.saved_records(plan)[0]["scheduled_date"], "2026-10-07")
+
+    def test_concurrent_snooze_and_confirm_never_reopens_plan(self):
+        plan = self.create_plan("13:00")
+        barrier = threading.Barrier(2)
+
+        def post(path):
+            barrier.wait(timeout=5)
+            return self.request("POST", path, {"plan_id": plan})
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            snooze = executor.submit(post, "/records/snooze")
+            confirm = executor.submit(post, "/records/confirm")
+            snooze.result()
+            self.assertTrue(confirm.result()["success"])
+        rows = self.saved_records(plan)
+        self.assertEqual(sum(row["status"] == "completed" for row in rows), 1)
+        self.assertTrue(all(row["next_reminder_time"] is None for row in rows))
+        self.assertEqual(self.today()["plans"][0]["status"], "completed")
+        self.assertIsNone(self.today()["next_plan"])
+
+
+    def saved_medicines(self, plan_id):
+        conn = database.get_connection()
+        try:
+            return [dict(row) for row in conn.execute(
+                "SELECT * FROM medicines WHERE plan_id = ? ORDER BY medicine_id",
+                (plan_id,),
+            ).fetchall()]
+        finally:
+            conn.close()
+
+    def execute_sql(self, sql):
+        conn = database.get_connection()
+        try:
+            conn.execute(sql)
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_update_plan_title(self):
+        plan = self.create_plan("13:00")
+        result = self.request("PUT", f"/plans/{plan}", {
+            "title": "Updated title", "time": "13:00", "medicines": [],
+        })
+        self.assertEqual(result, {
+            "success": True, "message": "服药计划修改成功", "data": {"plan_id": plan},
+        })
+        self.assertEqual(self.request("GET", "/plans")["data"], [{
+            "plan_id": plan, "title": "Updated title", "time": "13:00",
+        }])
+        self.assertEqual(self.today()["next_plan"]["title"], "Updated title")
+
+    def test_update_plan_time(self):
+        plan = self.create_plan("13:00")
+        self.request("PUT", f"/plans/{plan}", {
+            "title": "Plan 21:00", "time": "21:00", "medicines": [],
+        })
+        self.assertEqual(self.request("GET", "/plans")["data"][0]["time"], "21:00")
+        self.assertEqual(self.today()["plans"][0]["time"], "21:00")
+        self.assertEqual(self.today()["next_plan"]["time"], "21:00")
+
+    def test_update_plan_replaces_medicines_and_keeps_other_plan(self):
+        plan = self.create_plan("13:00", [{"name": "Old", "count": 2}])
+        other = self.create_plan("20:00", [{"name": "Other", "count": 3}])
+        old_id = self.saved_medicines(plan)[0]["medicine_id"]
+        other_medicines = self.saved_medicines(other)
+        new_medicines = [
+            {"name": "A", "count": 1, "note": "after meal"},
+            {"name": "B", "count": 4},
+        ]
+        self.request("PUT", f"/plans/{plan}", {
+            "title": "Updated", "time": "13:00", "medicines": new_medicines,
+        })
+        rows = self.saved_medicines(plan)
+        self.assertEqual([{key: row[key] for key in ("name", "count", "note")}
+                          for row in rows], [
+            {"name": "A", "count": 1, "note": "after meal"},
+            {"name": "B", "count": 4, "note": ""},
+        ])
+        self.assertNotIn(old_id, [row["medicine_id"] for row in rows])
+        self.assertEqual(self.saved_medicines(other), other_medicines)
+        self.assertEqual(self.today()["next_plan"]["medicines"], [
+            {key: row[key] for key in ("medicine_id", "name", "count")}
+            for row in rows
+        ])
+
+    def test_update_plan_can_clear_medicines(self):
+        plan = self.create_plan("13:00", [{"name": "Old", "count": 1}])
+        self.request("PUT", f"/plans/{plan}", {
+            "title": "Updated", "time": "13:00", "medicines": [],
+        })
+        self.assertEqual(self.saved_medicines(plan), [])
+        self.assertEqual(self.today()["next_plan"]["medicines"], [])
+
+    def test_update_unknown_plan_keeps_existing_data(self):
+        plan = self.create_plan("13:00", [{"name": "Old", "count": 1}])
+        before = self.request("GET", "/plans")
+        medicines = self.saved_medicines(plan)
+        result = self.request("PUT", "/plans/999", {
+            "title": "Unknown", "time": "21:00", "medicines": [],
+        })
+        self.assertEqual(result, {
+            "success": False, "message": "服药计划不存在", "data": None,
+        })
+        self.assertEqual(self.request("GET", "/plans"), before)
+        self.assertEqual(self.saved_medicines(plan), medicines)
+
+    def test_update_plan_preserves_history_and_snooze_record(self):
+        plan = self.create_plan("13:00")
+        self.add_record(plan, "delayed", "2026-10-06")
+        self.request("POST", "/records/snooze", {"plan_id": plan})
+        before = self.saved_records(plan)
+        history = self.request("GET", "/records")
+        self.request("PUT", f"/plans/{plan}", {
+            "title": "Updated", "time": "21:00", "medicines": [],
+        })
+        self.assertEqual(self.saved_records(plan), before)
+        self.assertEqual(self.request("GET", "/records"), history)
+        self.assertEqual(self.today()["plans"][0]["status"], "pending")
+        self.request("POST", "/records/confirm", {"plan_id": plan})
+        self.assertEqual(self.saved_records(plan)[-1]["scheduled_time"], "21:00")
+
+    def test_update_completed_plan_does_not_reset_confirm(self):
+        plan = self.create_plan("13:00")
+        confirmed = self.request("POST", "/records/confirm", {"plan_id": plan})
+        before = self.saved_records(plan)
+        self.request("PUT", f"/plans/{plan}", {
+            "title": "Updated", "time": "21:00", "medicines": [],
+        })
+        again = self.request("POST", "/records/confirm", {"plan_id": plan})
+        self.assertEqual(again["data"], confirmed["data"])
+        self.assertEqual(self.saved_records(plan), before)
+        self.assertEqual(self.today()["plans"][0]["status"], "completed")
+        self.assertIsNone(self.today()["next_plan"])
+
+    def test_update_rolls_back_after_medicine_insert_failure(self):
+        plan = self.create_plan("13:00", [{"name": "Old", "count": 1}])
+        plans = self.request("GET", "/plans")
+        medicines = self.saved_medicines(plan)
+        self.execute_sql("""
+            CREATE TRIGGER reject_medicine BEFORE INSERT ON medicines
+            WHEN NEW.name = 'Fail'
+            BEGIN SELECT RAISE(ABORT, 'Simulated medicine failure'); END
+        """)
+        self.addCleanup(self.execute_sql, "DROP TRIGGER reject_medicine")
+        result = self.request("PUT", f"/plans/{plan}", {
+            "title": "Updated", "time": "21:00", "medicines": [
+                {"name": "First", "count": 1}, {"name": "Fail", "count": 2},
+            ],
+        })
+        self.assertEqual(result, {
+            "success": False, "message": "服药计划修改失败", "data": None,
+        })
+        self.assertEqual(self.request("GET", "/plans"), plans)
+        self.assertEqual(self.saved_medicines(plan), medicines)
+
+    def test_delete_plan_cascades_medicines_and_removes_from_lists(self):
+        plan = self.create_plan("13:00", [{"name": "A", "count": 1}])
+        other = self.create_plan("20:00", [{"name": "Other", "count": 2}])
+        other_medicines = self.saved_medicines(other)
+        result = self.request("DELETE", f"/plans/{plan}")
+        self.assertEqual(result, {
+            "success": True, "message": "服药计划删除成功", "data": {"plan_id": plan},
+        })
+        self.assertEqual([row["plan_id"] for row in
+                          self.request("GET", "/plans")["data"]], [other])
+        self.assertEqual([row["plan_id"] for row in self.today()["plans"]], [other])
+        self.assertEqual(self.today()["next_plan"]["plan_id"], other)
+        self.assertEqual(self.saved_medicines(plan), [])
+        self.assertEqual(self.saved_medicines(other), other_medicines)
+        for path in ("/records/confirm", "/records/snooze"):
+            self.assertEqual(self.request("POST", path, {"plan_id": plan}), {
+                "success": False, "message": "服药计划不存在", "data": None,
+            })
+
+    def test_delete_plan_preserves_historical_records(self):
+        plan = self.create_plan("13:00", [{"name": "A", "count": 1}])
+        other = self.create_plan("20:00")
+        self.add_record(plan, "delayed", "2026-10-06")
+        self.request("POST", "/records/confirm", {"plan_id": plan})
+        self.add_record(other, "unconfirmed")
+        before = self.saved_records(plan)
+        other_records = self.saved_records(other)
+        history = self.request("GET", "/records")
+        self.request("DELETE", f"/plans/{plan}")
+        self.assertEqual(self.saved_records(None), [
+            dict(row, plan_id=None) for row in before
+        ])
+        self.assertEqual(self.saved_records(other), other_records)
+        self.assertEqual(self.request("GET", "/records"), history)
+
+    def test_delete_snoozed_plan_cancels_reminder_but_keeps_status(self):
+        plan = self.create_plan("13:00")
+        self.request("POST", "/records/snooze", {"plan_id": plan})
+        before = self.saved_records(plan)[0]
+        self.request("DELETE", f"/plans/{plan}")
+        self.assertEqual(self.saved_records(None), [
+            dict(before, plan_id=None, next_reminder_time=None)
+        ])
+        self.assertEqual(self.today()["plans"], [])
+        self.assertIsNone(self.today()["next_plan"])
+
+    def test_delete_unknown_or_already_deleted_plan(self):
+        self.assertEqual(self.request("DELETE", "/plans/999"), {
+            "success": False, "message": "服药计划不存在", "data": None,
+        })
+        plan = self.create_plan("13:00")
+        self.request("POST", "/records/confirm", {"plan_id": plan})
+        self.request("DELETE", f"/plans/{plan}")
+        before = self.saved_records(None)
+        self.assertEqual(self.request("DELETE", f"/plans/{plan}"), {
+            "success": False, "message": "服药计划不存在", "data": None,
+        })
+        self.assertEqual(self.saved_records(None), before)
+
+    def test_delete_rolls_back_plan_medicines_history_and_reminder(self):
+        plan = self.create_plan("13:00", [{"name": "A", "count": 1}])
+        self.request("POST", "/records/snooze", {"plan_id": plan})
+        plans = self.request("GET", "/plans")
+        medicines = self.saved_medicines(plan)
+        records = self.saved_records(plan)
+        self.execute_sql("""
+            CREATE TRIGGER reject_delete AFTER DELETE ON plans
+            BEGIN SELECT RAISE(ABORT, 'Simulated delete failure'); END
+        """)
+        self.addCleanup(self.execute_sql, "DROP TRIGGER reject_delete")
+        result = self.request("DELETE", f"/plans/{plan}")
+        self.assertEqual(result, {
+            "success": False, "message": "服药计划删除失败", "data": None,
+        })
+        self.assertEqual(self.request("GET", "/plans"), plans)
+        self.assertEqual(self.saved_medicines(plan), medicines)
+        self.assertEqual(self.saved_records(plan), records)
+        self.assertEqual(self.saved_records(None), [])
+
+
+    def test_confirm_history_contains_plan_title_snapshot(self):
+        plan = self.create_plan("18:30")
+        self.request("POST", "/records/confirm", {"plan_id": plan})
+        self.assertEqual(self.saved_records(plan)[0]["plan_title"], "Plan 18:30")
+        self.assertEqual(self.request("GET", "/records")["data"], [{
+            "date": "2026-10-07", "records": [{
+                "time": "18:30", "title": "Plan 18:30", "status": "completed",
+            }],
+        }])
+
+    def test_snooze_history_contains_plan_title_snapshot(self):
+        plan = self.create_plan("18:30")
+        self.request("POST", "/records/snooze", {"plan_id": plan})
+        self.assertEqual(self.saved_records(plan)[0]["plan_title"], "Plan 18:30")
+        self.assertEqual(self.request("GET", "/records")["data"][0]["records"], [{
+            "time": "18:30", "title": "Plan 18:30", "status": "pending",
+        }])
+
+    def test_delete_keeps_title_snapshot_in_history(self):
+        plan = self.create_plan("18:30", [{"name": "A", "count": 1}])
+        self.request("POST", "/records/confirm", {"plan_id": plan})
+        before = self.request("GET", "/records")
+        self.request("DELETE", f"/plans/{plan}")
+        self.assertEqual(self.request("GET", "/plans")["data"], [])
+        self.assertEqual(self.saved_medicines(plan), [])
+        self.assertEqual(self.saved_records(None)[0]["plan_title"], "Plan 18:30")
+        self.assertEqual(self.request("GET", "/records"), before)
+
+    def test_rename_keeps_old_title_and_new_day_records_use_new_title(self):
+        plan = self.create_plan("18:30")
+        self.request("POST", "/records/confirm", {"plan_id": plan})
+        old_record = self.saved_records(plan)[0]
+        self.request("PUT", f"/plans/{plan}", {
+            "title": "New title", "time": "18:30", "medicines": [],
+        })
+        self.request("POST", "/records/confirm", {"plan_id": plan})
+        # 重复启动时的回填也不能覆盖已经保存的旧快照。
+        database.init_db()
+        self.assertEqual(self.saved_records(plan), [old_record])
+        self.assertEqual(self.request("GET", "/records")["data"][0]["records"][0]["title"],
+                         "Plan 18:30")
+        with patch.object(FixedDatetime, "now", return_value=datetime(
+            2026, 10, 8, 12, 0, 0
+        )):
+            self.request("POST", "/records/snooze", {"plan_id": plan})
+            self.request("POST", "/records/confirm", {"plan_id": plan})
+        rows = self.saved_records(plan)
+        self.assertEqual(rows[0], old_record)
+        self.assertEqual([row["plan_title"] for row in rows], [
+            "Plan 18:30", "New title", "New title",
+        ])
+        history = self.request("GET", "/records")["data"]
+        self.assertEqual([row["title"] for row in history[0]["records"]],
+                         ["New title", "New title"])
+        self.assertEqual(history[1]["records"][0]["title"], "Plan 18:30")
+
+    def test_snooze_rename_repeat_snooze_then_confirm_uses_new_snapshot(self):
+        plan = self.create_plan("18:30")
+        self.request("POST", "/records/snooze", {"plan_id": plan})
+        self.request("PUT", f"/plans/{plan}", {
+            "title": "New title", "time": "18:30", "medicines": [],
+        })
+        self.request("POST", "/records/snooze", {"plan_id": plan})
+        self.assertEqual(len(self.saved_records(plan)), 1)
+        self.assertEqual(self.saved_records(plan)[0]["plan_title"], "Plan 18:30")
+        self.request("POST", "/records/confirm", {"plan_id": plan})
+        self.assertEqual([row["plan_title"] for row in self.saved_records(plan)],
+                         ["Plan 18:30", "New title"])
+        self.assertEqual(self.request("GET", "/records")["data"][0]["records"], [
+            {"time": "18:30", "title": "Plan 18:30", "status": "pending"},
+            {"time": "18:30", "title": "New title", "status": "completed"},
+        ])
+
+    def test_unknown_legacy_title_is_returned_as_null(self):
+        self.execute_sql("""
+            INSERT INTO records (plan_id, scheduled_date, scheduled_time, status)
+            VALUES (NULL, '2026-10-06', '18:30', 'completed')
+        """)
+        database.init_db()
+        self.assertEqual(self.request("GET", "/records")["data"], [{
+            "date": "2026-10-06", "records": [{
+                "time": "18:30", "title": None, "status": "completed",
+            }],
+        }])
+
+
+class DatabaseMigrationTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        database_patch = patch.object(
+            database, "DB_PATH", Path(temporary.name) / "legacy.db"
+        )
+        database_patch.start()
+        self.addCleanup(database_patch.stop)
+
+        # 模拟升级前的真实表结构和已有数据，验证迁移不会清空数据库。
+        conn = sqlite3.connect(database.DB_PATH)
+        try:
+            conn.executescript("""
+                CREATE TABLE plans (
+                    plan_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL, time TEXT NOT NULL
+                );
+                CREATE TABLE medicines (
+                    medicine_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    plan_id INTEGER NOT NULL, name TEXT NOT NULL,
+                    count INTEGER NOT NULL, note TEXT DEFAULT '',
+                    FOREIGN KEY (plan_id) REFERENCES plans(plan_id) ON DELETE CASCADE
+                );
+                CREATE TABLE records (
+                    record_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    plan_id INTEGER NOT NULL, scheduled_date TEXT NOT NULL,
+                    scheduled_time TEXT NOT NULL, confirm_time TEXT,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    FOREIGN KEY (plan_id) REFERENCES plans(plan_id) ON DELETE CASCADE
+                );
+                INSERT INTO plans VALUES (7, 'Existing plan', '08:00');
+                INSERT INTO medicines VALUES (9, 7, 'Existing medicine', 2, 'note');
+                INSERT INTO records VALUES (
+                    11, 7, '2026-10-06', '08:00', '2026-10-06 08:01:00', 'completed'
+                );
+            """)
+        finally:
+            conn.close()
+
+    def test_migration_preserves_data_and_can_run_twice(self):
+        conn = database.get_connection()
+        try:
+            before = {
+                table: [dict(row) for row in conn.execute(f"SELECT * FROM {table}")]
+                for table in ("plans", "medicines", "records", "sqlite_sequence")
+            }
+        finally:
+            conn.close()
+        database.init_db()
+        database.init_db()
+        conn = database.get_connection()
+        try:
+            for table, original_rows in before.items():
+                rows = [dict(row) for row in conn.execute(f"SELECT * FROM {table}")]
+                if table == "records":
+                    for row in rows:
+                        self.assertIsNone(row.pop("next_reminder_time"))
+                        self.assertEqual(row.pop("plan_title"), "Existing plan")
+                self.assertEqual(rows, original_rows)
+            columns = conn.execute("PRAGMA table_info(records)").fetchall()
+            self.assertEqual(sum(row["name"] == "next_reminder_time" for row in columns), 1)
+            self.assertEqual(sum(row["name"] == "plan_title" for row in columns), 1)
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+        finally:
+            conn.close()
+
+    def test_concurrent_migration_adds_column_once(self):
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [executor.submit(database.init_db) for _ in range(2)]
+            for future in futures:
+                future.result()
+        conn = database.get_connection()
+        try:
+            columns = conn.execute("PRAGMA table_info(records)").fetchall()
+            self.assertEqual(sum(row["name"] == "next_reminder_time" for row in columns), 1)
+            self.assertEqual(sum(row["name"] == "plan_title" for row in columns), 1)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM records").fetchone()[0], 1)
+        finally:
+            conn.close()
+
+
+    def test_migrated_foreign_keys_keep_history_and_cascade_medicines(self):
+        database.init_db()
+        conn = database.get_connection()
+        try:
+            columns = conn.execute("PRAGMA table_info(records)").fetchall()
+            plan_column = next(row for row in columns if row["name"] == "plan_id")
+            self.assertEqual(plan_column["notnull"], 0)
+            foreign_key = conn.execute("PRAGMA foreign_key_list(records)").fetchone()
+            self.assertEqual(foreign_key["on_delete"], "SET NULL")
+            before = dict(conn.execute("SELECT * FROM records").fetchone())
+            conn.execute("DELETE FROM plans WHERE plan_id = 7")
+            conn.commit()
+            self.assertEqual(dict(conn.execute("SELECT * FROM records").fetchone()),
+                             dict(before, plan_id=None))
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM medicines").fetchone()[0], 0)
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+        finally:
+            conn.close()
+        # 再次启动不能丢弃已与计划解除关联的历史记录。
+        database.init_db()
+        conn = database.get_connection()
+        try:
+            self.assertEqual(conn.execute("SELECT record_id FROM records").fetchone()[0], 11)
+        finally:
+            conn.close()
+
+    def test_migration_preserves_existing_reminder_and_high_sequence(self):
+        conn = database.get_connection()
+        try:
+            conn.execute("ALTER TABLE records ADD COLUMN next_reminder_time TEXT")
+            conn.execute(
+                "UPDATE records SET next_reminder_time = '2026-10-07 12:10:00'"
+            )
+            conn.execute("""
+                INSERT INTO records (record_id, plan_id, scheduled_date, scheduled_time)
+                VALUES (42, 7, '2026-10-07', '08:00')
+            """)
+            conn.execute("DELETE FROM records WHERE record_id = 42")
+            conn.commit()
+            before = dict(conn.execute("SELECT * FROM records").fetchone())
+        finally:
+            conn.close()
+        database.init_db()
+        conn = database.get_connection()
+        try:
+            self.assertEqual(dict(conn.execute("SELECT * FROM records").fetchone()),
+                             dict(before, plan_title="Existing plan"))
+            cursor = conn.execute("""
+                INSERT INTO records (plan_id, scheduled_date, scheduled_time)
+                VALUES (7, '2026-10-07', '08:00')
+            """)
+            self.assertEqual(cursor.lastrowid, 43)
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_migration_preserves_sequence_of_empty_records_table(self):
+        conn = database.get_connection()
+        try:
+            conn.execute("DELETE FROM records")
+            conn.commit()
+        finally:
+            conn.close()
+        database.init_db()
+        conn = database.get_connection()
+        try:
+            cursor = conn.execute("""
+                INSERT INTO records (plan_id, scheduled_date, scheduled_time)
+                VALUES (7, '2026-10-07', '08:00')
+            """)
+            self.assertEqual(cursor.lastrowid, 12)
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_failed_migration_restores_old_table_and_all_data(self):
+        conn = database.get_connection()
+        try:
+            before = {
+                table: [dict(row) for row in conn.execute(f"SELECT * FROM {table}")]
+                for table in ("plans", "medicines", "records", "sqlite_sequence")
+            }
+            schema = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE name = 'records'"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+
+        class FailingConnection(sqlite3.Connection):
+            def execute(self, sql, parameters=()):
+                if sql == "ALTER TABLE records_new RENAME TO records":
+                    raise sqlite3.OperationalError("Simulated migration failure")
+                return super().execute(sql, parameters)
+
+        failing_conn = sqlite3.connect(database.DB_PATH, factory=FailingConnection)
+        failing_conn.row_factory = sqlite3.Row
+        failing_conn.execute("PRAGMA foreign_keys = ON")
+        with patch.object(database, "get_connection", return_value=failing_conn):
+            with self.assertRaises(sqlite3.OperationalError):
+                database.init_db()
+        conn = database.get_connection()
+        try:
+            for table, original_rows in before.items():
+                self.assertEqual(
+                    [dict(row) for row in conn.execute(f"SELECT * FROM {table}")],
+                    original_rows,
+                )
+            self.assertEqual(conn.execute(
+                "SELECT sql FROM sqlite_master WHERE name = 'records'"
+            ).fetchone()[0], schema)
+            self.assertIsNone(conn.execute(
+                "SELECT name FROM sqlite_master WHERE name = 'records_new'"
+            ).fetchone())
+        finally:
+            conn.close()
+        # 失败回滚后仍可以正常重试升级。
+        database.init_db()
+
+
+    def test_title_migration_backfills_linked_records_and_keeps_unknown_null(self):
+        # 模拟上一轮已使用 SET NULL、但尚未增加名称快照的数据库。
+        conn = database.get_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("ALTER TABLE records RENAME TO records_legacy")
+            conn.execute("""
+                CREATE TABLE records (
+                    record_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    plan_id INTEGER, scheduled_date TEXT NOT NULL,
+                    scheduled_time TEXT NOT NULL, confirm_time TEXT,
+                    status TEXT NOT NULL DEFAULT 'pending', next_reminder_time TEXT,
+                    FOREIGN KEY (plan_id) REFERENCES plans(plan_id) ON DELETE SET NULL
+                )
+            """)
+            conn.execute("""
+                INSERT INTO records (
+                    record_id, plan_id, scheduled_date, scheduled_time, confirm_time, status
+                )
+                SELECT record_id, plan_id, scheduled_date, scheduled_time, confirm_time, status
+                FROM records_legacy
+            """)
+            conn.execute("DROP TABLE records_legacy")
+            conn.execute("""
+                INSERT INTO records (plan_id, scheduled_date, scheduled_time, status)
+                VALUES (NULL, '2026-10-06', '18:30', 'completed')
+            """)
+            conn.execute("CREATE INDEX legacy_status_index ON records(status)")
+            conn.commit()
+            before = [dict(row) for row in conn.execute("SELECT * FROM records ORDER BY record_id")]
+        finally:
+            conn.close()
+        database.init_db()
+        database.init_db()
+        conn = database.get_connection()
+        try:
+            rows = [dict(row) for row in conn.execute("SELECT * FROM records ORDER BY record_id")]
+            self.assertEqual(rows, [
+                dict(before[0], plan_title="Existing plan"),
+                dict(before[1], plan_title=None),
+            ])
+            column = next(row for row in conn.execute("PRAGMA table_info(records)")
+                          if row["name"] == "plan_title")
+            self.assertEqual(column["notnull"], 0)
+            self.assertIsNotNone(conn.execute(
+                "SELECT name FROM sqlite_master WHERE name = 'legacy_status_index'"
+            ).fetchone())
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+        finally:
+            conn.close()
+
+    def test_title_snapshot_survives_foreign_key_migration_and_is_not_overwritten(self):
+        conn = database.get_connection()
+        try:
+            conn.execute("ALTER TABLE records ADD COLUMN plan_title TEXT")
+            conn.execute("UPDATE records SET plan_title = 'Historical title'")
+            conn.execute("UPDATE plans SET title = 'Current title' WHERE plan_id = 7")
+            conn.execute("""
+                INSERT INTO records (plan_id, scheduled_date, scheduled_time, plan_title)
+                VALUES (7, '2026-10-07', '13:00', NULL),
+                       (7, '2026-10-07', '20:00', '')
+            """)
+            conn.commit()
+        finally:
+            conn.close()
+        database.init_db()
+        database.init_db()
+        conn = database.get_connection()
+        try:
+            self.assertEqual([row[0] for row in conn.execute(
+                "SELECT plan_title FROM records ORDER BY record_id"
+            )], ["Historical title", "Current title", ""])
+            columns = conn.execute("PRAGMA table_info(records)").fetchall()
+            self.assertEqual(sum(row["name"] == "plan_title" for row in columns), 1)
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+        finally:
+            conn.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -273,6 +273,158 @@ GET /plans
 
 ---
 
+### 5.3 修改服药计划
+
+#### 请求
+
+```http
+PUT /plans/{plan_id}
+```
+
+`plan_id` 为要修改的计划编号。请求体沿用创建计划的字段，完整提交 `title`、`time` 和 `medicines`。
+
+#### 请求数据
+
+```json
+{
+  "title": "晚间服药",
+  "time": "21:00",
+  "medicines": [
+    {
+      "name": "A类药物",
+      "count": 1,
+      "note": "饭后"
+    }
+  ]
+}
+```
+
+#### 后端操作
+
+1. 更新计划的 `title` 和 `time`，保留 `plan_id`。
+2. 删除该计划原有药物列表，再写入请求中的药物；`medicine_id` 会重新分配。`medicines` 可以为空列表，表示清空药物。
+3. 两步在同一事务中完成，失败时全部回滚。
+4. 不修改 `records`：原计划时间、确认时间、状态及已经保存的稍后提醒时间均保留。当天已经确认的计划修改后仍视为已完成。
+
+#### 返回示例
+
+```json
+{
+  "success": true,
+  "message": "服药计划修改成功",
+  "data": {
+    "plan_id": 3
+  }
+}
+```
+
+计划不存在时返回：
+
+```json
+{
+  "success": false,
+  "message": "服药计划不存在",
+  "data": null
+}
+```
+
+数据库操作失败时返回 `success: false`、`message: "服药计划修改失败"`、`data: null`。以上业务响应使用 HTTP 200，与现有接口保持一致。
+
+---
+
+### 5.4 删除服药计划
+
+#### 请求
+
+```http
+DELETE /plans/{plan_id}
+```
+
+`plan_id` 为要删除的计划编号，无需请求体。
+
+#### 后端操作与历史保留
+
+1. 在事务内取消该计划已保存的稍后提醒，并删除 `plans` 中对应计划。
+2. `medicines` 使用现有外键 `ON DELETE CASCADE` 自动删除该计划对应药物。
+3. `records` 保留。其 `plan_id` 改为可空外键，使用 `ON DELETE SET NULL`；删除计划后关联编号置空，记录编号、原计划日期与时间、确认时间和状态均不变。
+4. 删除后的计划不再出现在 `GET /plans` 和 `GET /plans/today` 中，也不能再调用 confirm 或 snooze；历史仍可通过 `GET /records` 查看，返回格式不变。
+
+旧数据库启动时会检测外键和字段结构，必要时在事务内复制并替换 `records` 表，保留全部记录及自增序号。无需删除或重新创建 `medication.db`，重复启动不会重复迁移。
+
+#### 返回示例
+
+```json
+{
+  "success": true,
+  "message": "服药计划删除成功",
+  "data": {
+    "plan_id": 3
+  }
+}
+```
+
+计划不存在（包括已经删除）时返回：
+
+```json
+{
+  "success": false,
+  "message": "服药计划不存在",
+  "data": null
+}
+```
+
+数据库操作失败时返回 `success: false`、`message: "服药计划删除失败"`、`data: null`，计划、药物和提醒修改全部回滚。以上业务响应使用 HTTP 200，与现有接口保持一致。
+
+---
+
+### 5.5 获取指定服药计划详情
+
+#### 请求
+
+```http
+GET /plans/{plan_id}
+```
+
+用于计划详情页或编辑页。`plan_id` 为计划编号，无需请求体。
+
+查询 `plans` 中指定计划，并返回 `medicines` 中属于该计划的全部药物，按 `medicine_id` 正序排列。无药物时返回 `medicines: []`。此接口只读取当前计划，不读写服药记录或今日完成状态。
+
+#### 返回示例
+
+```json
+{
+  "success": true,
+  "message": "获取成功",
+  "data": {
+    "plan_id": 1,
+    "title": "晚间服药",
+    "time": "20:00",
+    "medicines": [
+      {
+        "medicine_id": 1,
+        "name": "A类药物",
+        "count": 1,
+        "note": "饭后"
+      }
+    ]
+  }
+}
+```
+
+计划不存在（包括已经删除）时返回：
+
+```json
+{
+  "success": false,
+  "message": "服药计划不存在",
+  "data": null
+}
+```
+
+以上业务响应使用 HTTP 200，与现有接口保持一致。`GET /plans/today` 仍用于今日计划，不受此接口影响。
+
+---
+
 ## 6. 服药确认接口
 
 ### 6.1 确认已经服用
@@ -374,6 +526,13 @@ POST /records/snooze
 GET /records
 ```
 
+每条记录增加 `title`，对应数据库的 `records.plan_title`，表示生成记录时的计划名称快照。
+
+- confirm 新建完成记录、snooze 首次新建待完成记录时保存当时的名称；snooze 后再 confirm 新建的完成记录也保存确认时的名称。
+- 修改计划、重复确认、重复 snooze 或删除计划均不覆盖已有快照。查询直接读取快照，不动态关联当前计划名称。
+- 旧数据库启动时检测 `plan_title` 是否存在，缺失才添加可空字段；只对名称为空且仍关联计划的记录，用迁移时的 `plans.title` 回填，已有快照保持不变。
+- 迁移前已改名的计划无法还原未保存的旧名称；已删除且 `plan_id` 为 NULL、名称又未保存的历史记录返回 `title: null`，不猜测名称。
+
 #### 返回示例
 
 ```json
@@ -386,14 +545,17 @@ GET /records
       "records": [
         {
           "time": "08:00",
+          "title": "早间服药",
           "status": "completed"
         },
         {
           "time": "13:00",
+          "title": "午间服药",
           "status": "completed"
         },
         {
           "time": "20:00",
+          "title": "晚间服药",
           "status": "pending"
         }
       ]
@@ -403,14 +565,17 @@ GET /records
       "records": [
         {
           "time": "08:00",
+          "title": "早间服药",
           "status": "completed"
         },
         {
           "time": "13:00",
+          "title": "午间服药",
           "status": "delayed"
         },
         {
           "time": "20:00",
+          "title": "晚间服药",
           "status": "completed"
         }
       ]
@@ -584,7 +749,10 @@ final Map<String, dynamic> todayPlan = {
 |---|---|---|
 | GET | `/plans/today` | 获取今日服药计划 |
 | GET | `/plans` | 获取全部服药计划 |
+| GET | `/plans/{plan_id}` | 获取指定服药计划详情及药物 |
 | POST | `/plans` | 创建服药计划 |
+| PUT | `/plans/{plan_id}` | 修改服药计划 |
+| DELETE | `/plans/{plan_id}` | 删除服药计划并保留历史记录 |
 | POST | `/records/confirm` | 确认已服药 |
 | POST | `/records/snooze` | 设置稍后提醒 |
 | GET | `/records` | 获取历史服药记录 |
