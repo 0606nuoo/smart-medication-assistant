@@ -48,11 +48,20 @@ app.*.map.json
 .widget_preview/
 
 # fvm (Flutter SDK version manager) — ignore version cache + local config,
-# keep the tracked symlink/VERSION/release/packages files (per plan §"fvm gitignore")
+# keep the tracked symlink/version/release/packages files (per plan §"fvm gitignore")
 
 # Root repo .gitignore has a generic `lib/` rule for Python site-packages;
 # re-include the Flutter app's lib/ directory using a pattern relative to this file.
 !lib/
 
-# FVM Version Cache
-.fvm/
+# FVM (Flutter Version Manager) - selective tracking per plan §"fvm gitignore"
+.fvm/versions/
+.fvm/fvm_config.json
+.fvm/.tmp/
+
+# tracked (NOT ignored)
+!.fvm/flutter_sdk
+!.fvm/release
+!.fvm/version
+!.fvm/.gitignore
+!.fvm/packages
