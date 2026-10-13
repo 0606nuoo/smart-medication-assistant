@@ -3,6 +3,8 @@ import 'package:flutter/foundation.dart';
 import '../data/mock/mock_records.dart';
 import '../models/records_group.dart';
 
+// load() 的结构刻意与 TodayPlanProvider 保持平行,便于左右对照;
+// 接入 ApiClient 的那一轮必须同时改两边,不要复制出第三份。
 class RecordsProvider extends ChangeNotifier {
   List<RecordsGroup> _records = const [];
   bool _loading = false;

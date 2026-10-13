@@ -3,6 +3,8 @@ import 'package:flutter/foundation.dart';
 import '../data/mock/mock_today_plan.dart';
 import '../models/today_plan.dart';
 
+// load() 的结构刻意与 RecordsProvider 保持平行,便于左右对照;
+// 接入 ApiClient 的那一轮必须同时改两边,不要复制出第三份。
 class TodayPlanProvider extends ChangeNotifier {
   TodayPlan? _today;
   bool _loading = false;
