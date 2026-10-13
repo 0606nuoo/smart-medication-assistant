@@ -20,6 +20,8 @@ class TodayPlanProvider extends ChangeNotifier {
       await Future<void>.delayed(const Duration(milliseconds: 50));
       _today = TodayPlan.fromJson(mockTodayPlanJson);
     } catch (e) {
+      // 当前不可达:解析的是已知的 const mock 字面量,不会抛。
+      // 等 ApiClient 真正接管网络请求、返回体可失败时,该分支才可达,届时补测试。
       _error = e;
     } finally {
       _loading = false;

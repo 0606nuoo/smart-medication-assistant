@@ -7,6 +7,8 @@ const Map<String, dynamic> mockTodayPlanJson = {
     'status': 'pending',
     'medicines': [
       {'medicine_id': 1, 'name': 'A类药物', 'count': 1},
+      // 下面这条刻意带 note:api_design.md 的 /plans/today 示例省略了该字段,
+      // 真实接口是有的(见 POST /plans),这里用它跑通 Medicine.note 可选分支。
       {'medicine_id': 2, 'name': 'B类药物', 'count': 2, 'note': '饭后'},
     ],
   },
