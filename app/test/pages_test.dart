@@ -46,12 +46,39 @@ void main() {
   testWidgets('RecordsPage 对已删除的计划显示 "(已删除计划)"', (tester) async {
     await tester.pumpWidget(_wrap(const RecordsPage()));
     await tester.pumpAndSettle();
-    final fallback = find.text('(已删除计划)');
-    // 第二组可能落在首屏之外;先往下滚到底,再断言。
-    await tester.drag(find.byType(ListView), const Offset(0, -800));
-    await tester.pumpAndSettle();
-    expect(fallback, findsOneWidget);
-    // 10-11 那条"午间服药"仍在,10-10 那条已无 title —— 全页只剩一处"午间服药"。
+
+    // 先在"不滚动"的前提下钉住"午间服药":10-11 那条仍有 title,10-10 那条没有,
+    // 所以全页恰好一处。断言必须排在任何滚动之前 —— 一旦 mock 长到把第一组
+    // 顶出视口,先滚动再数就会因为第一组被回收而误报。
     expect(find.text('午间服药'), findsOneWidget);
+    // 当前 fixture 下 maxScrollExtent(24px)远小于视口(544px),这条本就可见,
+    // 不需要滚动。若日后 fixture 变长到 ListView 把它回收了,需要在这里补
+    // tester.ensureVisible。
+    expect(find.text('(已删除计划)'), findsOneWidget);
+  });
+
+  // 状态 → 文案的映射此前完全没被覆盖:把 _buildTodayList 整个删掉、
+  // 或把 '已完成' 改成 '完成',旧的 4 条断言都不会红。
+  // 计数取自 mock_today_plan.json:08:00 completed、13:00 completed、20:00 pending。
+  testWidgets('HomePage 把 plan status 映射成中文标签', (tester) async {
+    await tester.pumpWidget(_wrap(const HomePage()));
+    await tester.pumpAndSettle();
+    expect(find.text('已完成'), findsNWidgets(2));
+    expect(find.text('待完成'), findsOneWidget);
+    // mock 里没有 delayed,不单独断言,免得有人删掉整条分支也测不出来。
+    expect(find.text('延迟完成'), findsNothing);
+  });
+
+  // 计数取自 mock_records.json:
+  //   2026-10-11 → completed / completed / pending
+  //   2026-10-10 → completed / delayed  / completed   (中间那条无 title)
+  // 合计 已完成 ×4、待完成 ×1、延迟完成 ×1。第二组那条 delayed 同时覆盖
+  // 「delayed 分支」和「无 title 回退」在同一条记录上的组合。
+  testWidgets('RecordsPage 把 record status 映射成中文标签', (tester) async {
+    await tester.pumpWidget(_wrap(const RecordsPage()));
+    await tester.pumpAndSettle();
+    expect(find.text('已完成'), findsNWidgets(4));
+    expect(find.text('待完成'), findsOneWidget);
+    expect(find.text('延迟完成'), findsOneWidget);
   });
 }
