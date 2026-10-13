@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:smart_medication_assistant/app.dart';
 import 'package:smart_medication_assistant/theme/app_theme.dart';
@@ -81,5 +82,55 @@ void main() {
     final size = tester.getSize(find.widgetWithText(FilledButton, '查看提醒'));
     expect(size.height, greaterThanOrEqualTo(64));
     expect(size.width, greaterThanOrEqualTo(64));
+  });
+
+  // TextButton 此前完全不在 64×64 的承诺里:M3 默认 minimumSize 是 Size(64,40)
+  // 加 tap target,verify_image_page 的「返回」实测只有 42.2×30.0 —— 比 Material
+  // 自己的 48 下限还矮,而它是那一页唯一能按的动作。
+  testWidgets('TextButton 也满足 64×64(spec §5.2 的老年友好承诺)', (tester) async {
+    await tester.pumpWidget(MaterialApp(
+      theme: AppTheme.light(),
+      home: Scaffold(
+        body: TextButton(onPressed: () {}, child: const Text('返回')),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    final size = tester.getSize(find.byType(TextButton));
+    expect(size.width, greaterThanOrEqualTo(64));
+    expect(size.height, greaterThanOrEqualTo(64));
+  });
+
+  // 按钮标签此前写死 18,比正文的 21 还小 —— 同样的汉字在按钮里更小,方向反了。
+  // 断言的是真正绘制出来的 RenderParagraph 的 fontSize,不是主题里那份声明值:
+  // 声明值改成 21 但被下游 merge 吃掉的话,这条不会红。
+  testWidgets('按钮标签与正文同为 21(= 14 × 1.5),不小于正文', (tester) async {
+    await tester.pumpWidget(MaterialApp(
+      theme: AppTheme.light(),
+      home: Scaffold(
+        body: Column(
+          children: [
+            FilledButton(onPressed: () {}, child: const Text('已服用')),
+            OutlinedButton(onPressed: () {}, child: const Text('10分钟后提醒')),
+            const Text('正文参考'),
+          ],
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    double renderedSize(String label) => tester
+        .renderObject<RenderParagraph>(find.text(label))
+        .text
+        .style!
+        .fontSize!;
+
+    final body = renderedSize('正文参考');
+    expect(body, closeTo(21.0, 0.01));
+    for (final label in ['已服用', '10分钟后提醒']) {
+      expect(renderedSize(label), closeTo(body, 0.01),
+          reason: '$label 的字号不应与正文不一致');
+      expect(renderedSize(label), greaterThan(18.0),
+          reason: '按钮标签曾被写死成 18,比正文还小');
+    }
   });
 }

@@ -37,6 +37,19 @@ class AppTheme {
       dense: typography.dense.apply(fontSizeFactor: fontSizeScale),
       tall: typography.tall.apply(fontSizeFactor: fontSizeScale),
     );
+    // 按钮标签的字号必须显式给,不能靠继承。spec §5.2 当初写死 18 是为了压过
+    // 按钮主题对 textTheme.labelLarge 的覆盖;那个理由今天依然成立 ——
+    // ThemeData.textTheme 是从 typography.black/white 派生的,而那两套只带颜色、
+    // fontSize 为 null,所以按钮标签直接继承会掉回未缩放的 14(实测)。
+    // 与其写死数字,从已经缩放好的几何上取 labelLarge,保证按钮与正文同字号,
+    // 以后调 fontSizeScale 不会漏掉按钮。
+    final buttonLabelSize = scaled.dense.labelLarge?.fontSize ??
+        scaled.englishLike.labelLarge?.fontSize ??
+        14 * fontSizeScale;
+    final buttonLabel = TextStyle(
+      fontSize: buttonLabelSize,
+      fontWeight: FontWeight.w600,
+    );
     return ThemeData(
       useMaterial3: true,
       colorScheme: scheme,
@@ -45,13 +58,21 @@ class AppTheme {
         style: FilledButton.styleFrom(
           minimumSize: const Size(64, 64),
           padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
-          textStyle: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
+          textStyle: buttonLabel,
         ),
       ),
       outlinedButtonTheme: OutlinedButtonThemeData(
         style: OutlinedButton.styleFrom(
           minimumSize: const Size(64, 64),
-          textStyle: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
+          textStyle: buttonLabel,
+        ),
+      ),
+      // TextButton 的 Material 默认 minimumSize 是 Size(64, 40) + tap target,
+      // 实测 verify_image_page 的「返回」只有 42.2×30.0 —— 低于 Material 自己的
+      // 48 下限,更是远低于本项目对老年用户的 64×64 承诺。
+      textButtonTheme: TextButtonThemeData(
+        style: TextButton.styleFrom(
+          minimumSize: const Size(64, 64),
         ),
       ),
     );
