@@ -122,7 +122,7 @@
 
 - Material 3 全程（`useMaterial3: true`）
 - 单一种子色 `#006A6A`（沉稳青绿，医疗感）
-- 全局 `textTheme` 各档字号 × 1.5（用 `textTheme.apply(fontSizeFactor: 1.5)`，详见 §5.2 的注解）
+- 全局各档字号 × 1.5（作用在 `Typography` 的三套几何主题上，**不要**作用在 `Typography.black` 上，详见 §5.2 的注解）
 - 所有 `FilledButton` / `OutlinedButton` 的最小尺寸约束到 64×64 dp
 - `themeMode: ThemeMode.system`，浅色和深色各自走 `fromSeed` 同种子但 `brightness` 不同
 
@@ -202,14 +202,20 @@ class AppTheme {
   }
 
   static ThemeData _build(ColorScheme scheme) {
-    // 系统字号 ×1.5——通过 textTheme 控制全局文字大小。
+    // 老年友好:全局字号 ×1.5。字号在 Typography 的三套几何主题上,颜色在
+    // black/white 上——两者必须分开处理,详见下方注解。
     // 注意: FilledButtonThemeData 里的 textStyle 会**覆盖** textTheme,
     //       所以这里也把 textStyle.fontSize 设为 18,确保按钮文字也变大。
-    final baseText = Typography.material2021().black;
+    final typography = Typography.material2021(colorScheme: scheme);
+    final scaled = typography.copyWith(
+      englishLike: typography.englishLike.apply(fontSizeFactor: 1.5),
+      dense: typography.dense.apply(fontSizeFactor: 1.5),
+      tall: typography.tall.apply(fontSizeFactor: 1.5),
+    );
     return ThemeData(
       useMaterial3: true,
       colorScheme: scheme,
-      textTheme: baseText.apply(fontSizeFactor: 1.5),
+      typography: scaled,
       filledButtonTheme: FilledButtonThemeData(
         style: FilledButton.styleFrom(
           minimumSize: const Size(64, 64), // 大按钮
@@ -228,7 +234,14 @@ class AppTheme {
 }
 ```
 
-> **builder 注解**：`TextStyle.apply({double fontSizeFactor})` 是 `TextStyle` 的**公开 API**（`dart:ui` 里），被 `Typography.material2021().black.apply(fontSizeFactor: 1.5)` 返回新的 `TextStyle` 子树，每档字号都按 1.5 放大。配套在 `FilledButtonThemeData` 显式设大文字是因为 button 默认从 `textTheme.labelLarge` 继承，而 labelLarge 一旦与 buttonTheme 自身的 textStyle 同时存在，**button textStyle 优先**——所以必须显式写。
+> **builder 注解（2026-10-13 修正）**：本节原先写的 `Typography.material2021().black.apply(fontSizeFactor: 1.5)` **跑不起来，也不要照抄**。
+>
+> 1. **`.black` 上没有字号。** `Typography.black` 取的是 `blackMountainView`（`material/typography.dart:376`），它按设计只带颜色与字体名，每个 `TextStyle` 的 `fontSize` 都是 `null`。而 `TextStyle.apply` 开头就断言 `fontSize != null || (fontSizeFactor == 1.0 && fontSizeDelta == 0.0)`（`painting/text_style.dart:996`），所以对它调 `fontSizeFactor: 1.5` 必定抛断言。
+> 2. **字号在三套几何主题上。** `englishLike` / `dense` / `tall` 才有 `fontSize`。三套都要缩放：`geometryThemeFor(ScriptCategory)` 会按 locale 挑一套，中文的 `MaterialLocalizations.scriptCategory` 是 **`dense`**（`flutter_localizations/lib/src/l10n/material_zh.arb`），只缩 `englishLike` 的话中文界面字号不变。
+> 3. **绝不要把缩放后的几何写回 `ThemeData.textTheme`。** M3 几何样式是 `inherit: false` 且 `color: null`（`typography.dart:2095` `_M3Typography`）。`ThemeData` 构造时做 `textTheme = defaultTextTheme.merge(textTheme)`，而 `TextStyle.merge` 开头就是 `if (!other.inherit) return other;`（`painting/text_style.dart:1079`）——整份带颜色的样式被直接丢弃，浅色模式下正文渲染成白字白底（对比度约 1.02:1），而这种失效**不会让任何现有测试变红**。所以只传 `typography:`，颜色留在 `typography.black/white` 里。
+> 4. **localize 的 merge 不会覆盖已缩放的 textTheme。** `ThemeData.localize` 做的是 `localTextGeometry.merge(baseTheme.textTheme)`（`material/theme_data.dart:1762`），而 `TextTheme.merge` 是逐字段的 `a?.merge(b) ?? b`——base 在每个非空字段上胜出，merge 只填 null。因此只传 `typography: scaled` 时，渲染用的 `Theme.of(context).textTheme` 会逐字段拿到「`typography.black` 的颜色 + 已缩放几何的字号」，两全。
+> 5. 副作用：只传 `typography:` 时，裸 `ThemeData.textTheme.<某档>.fontSize` 是 `null`（几何要等 localize 才进来）。**断言字号要么打在 `theme.typography.englishLike.titleLarge!.fontSize` 上，要么穿过真实 `MaterialApp` 断言 `Theme.of(context)`**，后者更可靠。
+> 6. 配套在 `FilledButtonThemeData` 显式设大文字，是因为 button 默认从 `textTheme.labelLarge` 继承，而 buttonTheme 自身的 textStyle 优先——所以必须显式写。
 
 ### 5.3 目录结构
 
