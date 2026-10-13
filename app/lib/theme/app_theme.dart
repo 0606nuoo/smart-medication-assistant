@@ -37,12 +37,21 @@ class AppTheme {
       dense: typography.dense.apply(fontSizeFactor: fontSizeScale),
       tall: typography.tall.apply(fontSizeFactor: fontSizeScale),
     );
-    // 按钮标签的字号必须显式给,不能靠继承。spec §5.2 当初写死 18 是为了压过
-    // 按钮主题对 textTheme.labelLarge 的覆盖;那个理由今天依然成立 ——
-    // ThemeData.textTheme 是从 typography.black/white 派生的,而那两套只带颜色、
-    // fontSize 为 null,所以按钮标签直接继承会掉回未缩放的 14(实测)。
-    // 与其写死数字,从已经缩放好的几何上取 labelLarge,保证按钮与正文同字号,
-    // 以后调 fontSizeScale 不会漏掉按钮。
+    // 按钮标签的字号是**刻意显式给出**的,这是一个确定性选择,不是"继承会坏掉"
+    // 的绕行方案(早先的注释误称继承会掉回未缩放的 14,实测不成立:继承同样是 21)。
+    //
+    // 为什么仍然写死:一是确定性 —— ThemeData.textTheme.labelLarge.fontSize 本身
+    // 是 null(它派生自只带颜色的 typography.black/white),真正把字号填进去的是
+    // MaterialApp 构建时跑的 ThemeData.localize(),那一层要把 localize 的逐字段
+    // merge 和几何选择一起算进去才看得见结果;显式取值让"按钮多大"不依赖这层
+    // 隐式行为。二是 fontWeight.w600:spec §5.2 当初就要求按钮标签加粗,继承拿不到。
+    //
+    // 取 scaled.dense 而不是 englishLike:SDK typography.dart:41-42 定义
+    // ScriptCategory.dense 为"需要额外行高的字形,含中文、日文、韩文",
+    // 而本应用的界面语言正是中文。dense 与 englishLike 的 labelLarge 今天同为 21,
+    // 但两者并非永远相等。
+    //
+    // 从已缩放好的几何取值而不是硬编码数字,保证以后调 fontSizeScale 不会漏掉按钮。
     final buttonLabelSize = scaled.dense.labelLarge?.fontSize ??
         scaled.englishLike.labelLarge?.fontSize ??
         14 * fontSizeScale;

@@ -43,13 +43,16 @@ fvm flutter test
 
 已知待办：
 
-- `ApiConfig.baseUrl = 'http://10.0.2.2:8000'` 有**两个**独立问题，只解决地址不够：
+- `ApiConfig.baseUrl = 'http://10.0.2.2:8000'` 有**三个**独立问题，只解决地址一个都不解决：
   1. 该地址仅 Android 模拟器可达，真机需改成宿主机局域网 IP；
-  2. 协议是**明文 HTTP**，而 `AndroidManifest.xml` 既没有 `usesCleartextTraffic`，
+  2. **release 构建压根没有网络权限**：`android/app/src/main/AndroidManifest.xml` 里
+     没有 `<uses-permission android:name="android.permission.INTERNET"/>`，只有
+     `src/debug/` 和 `src/profile/` 那两份声明了它。debug 跑得好好的，release 包
+     则连 socket 都开不了。接真实后端前必须先把这条加进 main manifest。
+  3. 协议是**明文 HTTP**，而 main manifest 既没有 `usesCleartextTraffic`，
      也没有 `network_security_config.xml`。Android 9（API 28）起默认禁止明文流量，
-     `ApiClient` 接上真实网络后会直接抛 cleartext-blocked 的 `SocketException`。
-     **光把 IP 换成局域网地址解决不了这一条**——必须同时决定走明文（加
-     `network_security_config.xml` 放行调试域名）还是直接上 HTTPS。
+     即使有了权限，`ApiClient` 也会抛 cleartext-blocked 的 `SocketException`。
+     必须同时决定走明文（加 `network_security_config.xml` 放行调试域名）还是直接上 HTTPS。
 - 界面文案已全部硬编码中文；`MaterialApp` 未声明 zh locale（缺 `flutter_localizations`），
   所以 **Material 自带的文案**（日期/时间选择器、粘贴提示、超出文本菜单等）在中文系统下
   仍显示英文。补本地化需先解决 `flutter_localizations` 把 `intl` 钉在 `^0.20.3`、
