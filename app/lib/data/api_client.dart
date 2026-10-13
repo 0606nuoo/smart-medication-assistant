@@ -1,6 +1,6 @@
 import '../config/api_config.dart';
-import '../models/today_plan.dart';
 import '../models/records_group.dart';
+import '../models/today_plan.dart';
 
 class ApiClient {
   Future<TodayPlan> fetchTodayPlan() async {
