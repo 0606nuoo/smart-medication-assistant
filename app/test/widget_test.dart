@@ -18,8 +18,15 @@ void main() {
 
   testWidgets('AppTheme.dark() 也用 fontSizeFactor 1.5', (tester) async {
     final dark = AppTheme.dark();
-    expect(dark.textTheme.titleLarge!.fontSize! >= 28, isTrue,
-        reason: 'titleLarge 默认 22,×1.5 后约 33;若 dark 没继承 fontSizeFactor,会是 22');
+    // 断言落在 typography 的几何主题上,而不是 ThemeData.textTheme:
+    // 颜色必须留在 typography.black/white 里,几何则由 ThemeData.localize 逐字段
+    // merge 进 textTheme。若把几何直接写进 ThemeData.textTheme,M3 样式的
+    // inherit:false 会经 TextStyle.merge 的短路顶掉整份颜色(浅色模式正文变白)。
+    // 渲染后的字号另由下面「本地化之后的字号仍然是 1.5 倍」覆盖。
+    expect(dark.typography.englishLike.titleLarge!.fontSize, closeTo(33.0, 0.01),
+        reason: 'titleLarge 默认 22,×1.5 后为 33;若 dark 没继承 fontSizeFactor,会是 22');
+    expect(dark.typography.dense.titleLarge!.fontSize, closeTo(33.0, 0.01),
+        reason: '中文的 scriptCategory 是 dense,这一套几何同样必须放大');
   });
 
   testWidgets('AppTheme.light/dark 都有 useMaterial3=true 且 按钮最小 64×64', (tester) async {
@@ -28,20 +35,44 @@ void main() {
       'min width',
       greaterThanOrEqualTo(64),
     );
+    expect(AppTheme.light().useMaterial3, isTrue);
+    expect(AppTheme.dark().useMaterial3, isTrue);
     expect(AppTheme.light().filledButtonTheme.style, matcher);
     expect(AppTheme.dark().filledButtonTheme.style, matcher);
   });
 
-  // 下面两条补的是上面测不到的两件事:
-  // 1) ThemeData.localize 会把 typography 的本地化几何主题 merge 到 textTheme 上,
-  //    只缩放 ThemeData.textTheme 而没缩放 typography 时,真正渲染的字号并不会放大。
-  // 2) 主题里的 minimumSize 是否真的落到页面上那颗按钮上(spec §7 的 64×64)。
-  testWidgets('本地化之后的字号同样是 1.5 倍', (tester) async {
+  // 下面这些补的是前面测不到的几件事:
+  // 1) 字号缩放要能活过 ThemeData.localize——它会把本地化几何逐字段 merge 到
+  //    textTheme 上,所以必须穿过真实的 MaterialApp/Theme.of 来断言。
+  // 2) 缩放几何不能把文字颜色吃掉:M3 几何样式是 inherit: false,若把它写回
+  //    ThemeData.textTheme,TextStyle.merge 的 !other.inherit 短路会顶掉
+  //    typography 带来的颜色,浅色模式下正文变白字白底(对比度约 1.02:1)。
+  // 3) 主题里的 minimumSize 是否真的落到页面上那颗按钮上(spec §7 的 64×64)。
+  testWidgets('本地化之后的字号仍然是 1.5 倍', (tester) async {
     await tester.pumpWidget(const SmartMedicationApp());
     await tester.pumpAndSettle();
     final ctx = tester.element(find.byType(NavigationBar));
-    expect(Theme.of(ctx).textTheme.titleLarge!.fontSize! >= 28, isTrue,
-        reason: '渲染用的 Theme 若没缩放,这里会回到 22');
+    expect(Theme.of(ctx).textTheme.titleLarge!.fontSize, closeTo(33.0, 0.01));
+  });
+
+  testWidgets('light/dark 的正文颜色都等于 onSurface', (tester) async {
+    final light = AppTheme.light();
+    final dark = AppTheme.dark();
+    expect(light.textTheme.bodyMedium!.color, light.colorScheme.onSurface,
+        reason: '颜色必须由 typography 提供;inherit:false 的几何会顶掉它');
+    expect(light.textTheme.bodyMedium!.inherit, isTrue,
+        reason: 'inherit:false 会让 TextStyle.merge 直接丢弃带颜色的样式');
+    expect(dark.textTheme.bodyMedium!.color, dark.colorScheme.onSurface);
+    expect(dark.textTheme.bodyMedium!.inherit, isTrue);
+
+    await tester.pumpWidget(const SmartMedicationApp());
+    await tester.pumpAndSettle();
+    final ctx = tester.element(find.byType(NavigationBar));
+    expect(Theme.of(ctx).textTheme.bodyMedium!.color,
+        Theme.of(ctx).colorScheme.onSurface);
+    // 页面正文自己就是取 Theme.of(context).textTheme,渲染出来的必须带颜色。
+    final rendered = tester.widget<Text>(find.text('下一次服药'));
+    expect(rendered.style?.color, isNotNull);
   });
 
   testWidgets('首页的"查看提醒"按钮实际高度 ≥ 64', (tester) async {

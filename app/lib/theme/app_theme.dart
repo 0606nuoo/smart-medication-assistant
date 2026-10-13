@@ -25,8 +25,13 @@ class AppTheme {
   static ThemeData _build(ColorScheme scheme) {
     final typography = Typography.material2021(colorScheme: scheme);
     // Typography 的 black/white 只带颜色、不带 fontSize,直接对它 apply(fontSizeFactor)
-    // 会触发 TextStyle.apply 的断言;真正带字号的是 englishLike/dense/tall 三套几何主题。
-    // 三套都要缩放,否则中文(zh 走 tall 几何)拿到的仍是未放大的字号。
+    // 会触发 TextStyle.apply 的断言;字号在 englishLike/dense/tall 三套几何主题上,
+    // 三套都要缩放——中文的 MaterialLocalizations.scriptCategory 是 dense,只缩
+    // englishLike 的话中文界面拿到的仍是未放大的字号。
+    // 不要把缩放后的几何再写回 ThemeData.textTheme:M3 几何样式是 inherit: false,
+    // 经 TextStyle.merge 的 `if (!other.inherit) return other;` 短路会整体顶掉
+    // typography.black/white 带来的文字颜色,正文变成白字白底。颜色必须留在
+    // typography 里,让它随 localize 的逐字段 merge 填进 textTheme。
     final scaled = typography.copyWith(
       englishLike: typography.englishLike.apply(fontSizeFactor: fontSizeScale),
       dense: typography.dense.apply(fontSizeFactor: fontSizeScale),
@@ -36,10 +41,6 @@ class AppTheme {
       useMaterial3: true,
       colorScheme: scheme,
       typography: scaled,
-      // textTheme 也要自带放大后的字号:ThemeData.localize 会把 typography 的
-      // 几何主题 merge 到 textTheme 上,不写这一句 Theme.of(context) 读到的
-      // 仍是未放大的 theme 字号。颜色由 ThemeData 从 typography.black/white 补齐。
-      textTheme: scaled.englishLike,
       filledButtonTheme: FilledButtonThemeData(
         style: FilledButton.styleFrom(
           minimumSize: const Size(64, 64),

@@ -24,11 +24,16 @@ class SmartMedicationApp extends StatelessWidget {
         theme: AppTheme.light(),
         darkTheme: AppTheme.dark(),
         themeMode: ThemeMode.system,
-        // 这里刻意不声明 locale/supportedLocales:那需要 flutter_localizations
-        // 提供 zh 的 MaterialLocalizations,而它把 intl 钉在 ^0.20.3,与 pubspec
-        // 现有的 intl: ^0.19.0 冲突,属于本任务禁止的依赖改动。
-        // 界面文案全部是硬编码中文,不受影响;真正接入 zh 本地化时再补依赖与
-        // GlobalMaterialLocalizations/GlobalWidgetsLocalizations 委托。
+        // 这里刻意不声明 locale/supportedLocales:MaterialApp 在没有
+        // flutter_localizations 时只提供 DefaultMaterialLocalizations(仅 en),
+        // 声明 zh_CN 会让首页的 RefreshIndicator 首帧就抛
+        // "No MaterialLocalizations found"。
+        // flutter_localizations 本身不在本项目的禁用依赖清单上,它作为 SDK 包
+        // 是正当选项;真正的阻碍是它把 intl 钉在 ^0.20.3,而本项目声明的是
+        // intl: ^0.19.0,且 intl 目前在 lib/ 与 test/ 里没有任何引用。
+        // 要接 zh 本地化,先决定 intl 的去留,再补 GlobalMaterialLocalizations /
+        // GlobalWidgetsLocalizations 委托。
+        // 界面文案全部是硬编码中文,不受影响。
         home: const _RootShell(),
       ),
     );
