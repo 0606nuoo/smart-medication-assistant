@@ -47,8 +47,9 @@ fvm flutter test
   1. 该地址仅 Android 模拟器可达，真机需改成宿主机局域网 IP；
   2. **release 构建压根没有网络权限**：`android/app/src/main/AndroidManifest.xml` 里
      没有 `<uses-permission android:name="android.permission.INTERNET"/>`，只有
-     `src/debug/` 和 `src/profile/` 那两份声明了它。debug 跑得好好的，release 包
-     则连 socket 都开不了。接真实后端前必须先把这条加进 main manifest。
+     `src/debug/` 和 `src/profile/` 那两份声明了它。**已用真实产物确认**：
+     `aapt2 dump badging` 读 release APK 只有 `DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`，
+     而 debug APK 有 INTERNET。接真实后端前必须先把这条加进 main manifest。
   3. 协议是**明文 HTTP**，而 main manifest 既没有 `usesCleartextTraffic`，
      也没有 `network_security_config.xml`。Android 9（API 28）起默认禁止明文流量，
      即使有了权限，`ApiClient` 也会抛 cleartext-blocked 的 `SocketException`。
@@ -57,7 +58,26 @@ fvm flutter test
   所以 **Material 自带的文案**（日期/时间选择器、粘贴提示、超出文本菜单等）在中文系统下
   仍显示英文。补本地化需先解决 `flutter_localizations` 把 `intl` 钉在 `^0.20.3`、
   而本项目声明 `^0.19.0` 的版本冲突（`app.dart` 顶部有完整说明）。
+  注意依赖不止 `RefreshIndicator`：`SnackBar` 与 `TextFormField` 同样依赖
+  `MaterialLocalizations`，将来加 locale 时三个都要覆盖到。
 - `intl` 依赖目前无人引用（接入真实数据时需要）
-- release 签名未配置：`build.gradle.kts` 的 `release` 块借用 debug 密钥，
-  `flutter build apk --release` 会静默产出不可上架的 APK（见该文件内注释）
-- `flutter build apk --debug` 尚未在本机验证通过（Gradle 发行包下载受阻），需在有网环境补跑
+- release 签名未配置：`build.gradle.kts` 的 `release` 块借用 debug 密钥。
+  **已用真实产物确认**：`apksigner verify` 读 release APK 得到
+  `CN=Android Debug`——debug 密钥是公开的，任何人都能签出同包名的更新覆盖安装，
+  Play 也会拒收。见该文件内注释。
+
+### 构建产物（2026-10-14 验证）
+
+`fvm flutter build apk --debug` 与 `--release` 均已在本机跑通并用工具核验：
+
+| 项 | 实测值 |
+|---|---|
+| `applicationId` | `com.smartmedication.assistant` |
+| `application-label` | `智能服药助手`（所有 locale 均已解析） |
+| `minSdkVersion` | `24` |
+| `targetSdkVersion` | `36`（`compileSdkVersion` 同为 36） |
+| debug APK | 143.6 MB，带 INTERNET 权限 |
+| release APK | 46.6 MB，图标 tree-shaking 生效（99.8%），AOT 正常 |
+
+注：本机 Gradle 发行包需从镜像获取（GitHub 直连被阻断），这是**环境问题**，
+仓库里的 `gradle-wrapper.properties` 未做任何改动。

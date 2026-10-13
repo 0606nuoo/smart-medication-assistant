@@ -804,7 +804,7 @@ fvm flutter test
 - [ ] `cd app && fvm flutter pub get` 无 warning
 - [ ] `cd app && fvm flutter analyze` 0 error（warning 可留）
 - [ ] `cd app && fvm flutter test` 全绿
-- [ ] `cd app && fvm flutter build apk --debug` 产出 APK
+- [x] `cd app && fvm flutter build apk --debug` 产出 APK —— 2026-10-14 实测跑通，`aapt2 dump badging` 核验 `applicationId=com.smartmedication.assistant`、`application-label=智能服药助手`、`minSdkVersion=24`、`targetSdkVersion=36`。`--release` 亦跑通（AOT + 图标 tree-shaking 生效）。
 - [ ] `app/.fvmrc` 内容是 `{"flutter": "3.47.6"}`
 - [ ] `app/.fvmrc` 与 `app/.fvm/version`、`app/.fvm/release` 已入库，`flutter_sdk` symlink **未**入库（见 §5.4）
 - [ ] `app/pubspec.yaml` 包含 `http`、`provider`、`intl`，**不含** §5.7 黑名单中的任何包
