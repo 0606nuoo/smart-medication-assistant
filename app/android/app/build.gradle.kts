@@ -15,7 +15,6 @@ android {
     }
 
     defaultConfig {
-        // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
         applicationId = "com.smartmedication.assistant"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
@@ -31,8 +30,11 @@ android {
 
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
+            // 发布签名未配置:`flutter build apk --release` 目前借用 debug 密钥,
+            // 产物能装但不能上架(debug 密钥是公开的)。
+            // 交付前必须换成自己的 release keystore,否则任何人都能伪造同包名的更新。
+            // 这里刻意不留 flutter 模板里 "TODO: Add your own signing config" 的
+            // 措辞——那行读起来像待办小项,实际是发布阻断项。
             signingConfig = signingConfigs.getByName("debug")
         }
     }

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 用户在桌面/最近任务里看到的应用名(spec §4.1)。base 放中文原文,
+         values-zh 不再重复——base 本身就是中文,没有需要翻译的第二种语言。
+         保留 strings.xml 是为了以后加真资源时不必再改 manifest。 -->
+    <string name="app_name">智能服药助手</string>
+</resources>
