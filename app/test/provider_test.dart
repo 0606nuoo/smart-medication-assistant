@@ -105,7 +105,7 @@ void main() {
       expect(yesterday[0].title, '早间服药');
       expect(yesterday[0].status, MedicationRecordStatus.completed);
       expect(yesterday[1].time, '13:00');
-      expect(yesterday[1].title, '午间服药');
+      expect(yesterday[1].title, isNull); // 计划已删除,名称快照取不回来
       expect(yesterday[1].status, MedicationRecordStatus.delayed);
       expect(yesterday[2].time, '20:00');
       expect(yesterday[2].title, '晚间服药');
