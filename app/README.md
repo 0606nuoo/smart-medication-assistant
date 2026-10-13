@@ -6,7 +6,7 @@ Flutter App 移动端目录，计划使用 Dart 开发。
 `../docs/superpowers/plans/2026-10-11-flutter-base-scaffold.md`。
 
 - Flutter 版本：3.47.6（fvm 锁定，提交在 `.fvmrc`）
-- 目标平台：仅 Android（minSdk 21，包名 `com.smartmedication.assistant`）
+- 目标平台：仅 Android（minSdk 24，包名 `com.smartmedication.assistant`）
 - 状态管理：Provider
 - 主题：Material 3，老年人优化（全局字号 ×1.5，按钮 64×64 dp）
 
@@ -43,8 +43,18 @@ fvm flutter test
 
 已知待办：
 
-- `ApiConfig.baseUrl = 'http://10.0.2.2:8000'` 仅 Android 模拟器可用，真机需改成宿主机局域网 IP
+- `ApiConfig.baseUrl = 'http://10.0.2.2:8000'` 有**两个**独立问题，只解决地址不够：
+  1. 该地址仅 Android 模拟器可达，真机需改成宿主机局域网 IP；
+  2. 协议是**明文 HTTP**，而 `AndroidManifest.xml` 既没有 `usesCleartextTraffic`，
+     也没有 `network_security_config.xml`。Android 9（API 28）起默认禁止明文流量，
+     `ApiClient` 接上真实网络后会直接抛 cleartext-blocked 的 `SocketException`。
+     **光把 IP 换成局域网地址解决不了这一条**——必须同时决定走明文（加
+     `network_security_config.xml` 放行调试域名）还是直接上 HTTPS。
 - 界面文案已全部硬编码中文；`MaterialApp` 未声明 zh locale（缺 `flutter_localizations`），
-  所以系统自带文案（日期选择器、粘贴提示等）在中文系统下仍显示英文
-- `intl` 依赖目前无人引用
+  所以 **Material 自带的文案**（日期/时间选择器、粘贴提示、超出文本菜单等）在中文系统下
+  仍显示英文。补本地化需先解决 `flutter_localizations` 把 `intl` 钉在 `^0.20.3`、
+  而本项目声明 `^0.19.0` 的版本冲突（`app.dart` 顶部有完整说明）。
+- `intl` 依赖目前无人引用（接入真实数据时需要）
+- release 签名未配置：`build.gradle.kts` 的 `release` 块借用 debug 密钥，
+  `flutter build apk --release` 会静默产出不可上架的 APK（见该文件内注释）
 - `flutter build apk --debug` 尚未在本机验证通过（Gradle 发行包下载受阻），需在有网环境补跑

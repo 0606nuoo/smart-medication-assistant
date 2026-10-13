@@ -107,7 +107,7 @@
 
 ### 4.3 Android 配置
 
-- `minSdkVersion` = **21**（Flutter 默认，不动）
+- `minSdkVersion` = **24**（Flutter 3.47 的默认值，由 `flutter.minSdkVersion` 带入）
 - `targetSdkVersion` = Flutter 默认
 - 不引入 `dynamic_color` 等需要新 API 的包
 
@@ -296,7 +296,7 @@ cd app && fvm use 3.47.6 --force
 
 会生成 `app/.fvmrc`（内容 `{"flutter": "3.47.6"}`）和 `app/.fvm/` 目录。
 
-`.fvm/.gitignore` 由 fvm 自动生成，按它推荐的方式提交：保留 `flutter_sdk` symlink + `VERSION` + `release` 文件 + `packages`；忽略 `versions/` 缓存和 `fvm_config.json` 本机私有状态。**仓库根的 `.gitignore` 不需要额外添加 fvm 规则**——builder 先 `cat .gitignore` 看是否已经覆盖；如果已有相同规则则不重复添加。
+`.fvm/flutter_sdk` **不入库**。它是指向本机绝对路径（如 `/home/<user>/fvm/versions/3.47.6`）的 symlink，提交后其他人的 clone 得到的是一个悬空链接；fvm 的默认推荐里包含它，前提是每台机器都装在同一路径，那不是可移植的条件。真正入库的是 `.fvmrc`（`{"flutter": "3.47.6"}`），`fvm use` 会在本机重新生成 symlink。`.fvm/version` 与 `.fvm/release` 保留入库；`versions/` 缓存和 `fvm_config.json` 本机私有状态忽略。规则写在 `app/.gitignore`（**仓库根的 `.gitignore` 不加 fvm 规则**——根目录那个文件同时管着后端 Python 侧，混进 Flutter 专属规则只会让两边都更难读）。
 
 ### 5.5 数据模型（与 `docs/api_design.md` 字段一一对应）
 
@@ -756,7 +756,7 @@ class ApiClient {
 详见仓库根 `docs/superpowers/specs/2026-10-11-flutter-base-scaffold-design.md` 的副本。
 
 - Flutter 版本：3.47.6（fvm 锁定，提交在 `.fvmrc`）
-- 目标平台：仅 Android（minSdk 21）
+- 目标平台：仅 Android（minSdk 24）
 - 包名：`com.smartmedication.assistant`
 - 状态管理：Provider
 - 主题：Material 3，老年人优化（系统字号 ×1.5，按钮 64×64 dp）
@@ -806,7 +806,7 @@ fvm flutter test
 - [ ] `cd app && fvm flutter test` 全绿
 - [ ] `cd app && fvm flutter build apk --debug` 产出 APK
 - [ ] `app/.fvmrc` 内容是 `{"flutter": "3.47.6"}`
-- [ ] `app/.fvm/` 已按 fvm 默认规则 git add（flutter_sdk symlink + VERSION + release 入库）
+- [ ] `app/.fvmrc` 与 `app/.fvm/version`、`app/.fvm/release` 已入库，`flutter_sdk` symlink **未**入库（见 §5.4）
 - [ ] `app/pubspec.yaml` 包含 `http`、`provider`、`intl`，**不含** §5.7 黑名单中的任何包
 - [ ] `app/lib/` 下的目录结构与 §5.3 一致
 - [ ] `app/pubspec.yaml` 的 `name` 字段是 `smart_medication_assistant`（不是 `assistant`）

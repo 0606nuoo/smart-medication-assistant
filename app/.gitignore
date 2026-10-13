@@ -47,21 +47,20 @@ app.*.map.json
 # Widget Preview related
 .widget_preview/
 
-# fvm (Flutter SDK version manager) — ignore version cache + local config,
-# keep the tracked symlink/version/release/packages files (per plan §"fvm gitignore")
+# fvm (Flutter SDK version manager) — 只提交可移植的 `.fvmrc` 与 `.fvm/version`、
+# `.fvm/release`;SDK symlink 与本机状态一律忽略。
+#
+# `.fvm/flutter_sdk` 是指向**本机绝对路径**(如 /home/<user>/fvm/versions/3.47.6)的
+# symlink。提交它会让其他人的 clone 得到一个悬空链接,而且 fvm 的默认推荐里包含它
+# 只在"每台机器都装在同一路径"时才成立。可移植的产物是 `.fvmrc`,`fvm use` 会在
+# 本机重新生成这个 symlink。
 
 # Root repo .gitignore has a generic `lib/` rule for Python site-packages;
 # re-include the Flutter app's lib/ directory using a pattern relative to this file.
 !lib/
 
-# FVM (Flutter Version Manager) - selective tracking per plan §"fvm gitignore"
+# FVM (Flutter Version Manager)
+.fvm/flutter_sdk
 .fvm/versions/
 .fvm/fvm_config.json
 .fvm/.tmp/
-
-# tracked (NOT ignored)
-!.fvm/flutter_sdk
-!.fvm/release
-!.fvm/version
-!.fvm/.gitignore
-!.fvm/packages
