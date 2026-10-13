@@ -16,6 +16,8 @@ class HomePage extends StatelessWidget {
     return Scaffold(
       appBar: AppBar(title: const Text('智能服药助手')),
       body: RefreshIndicator(
+        // 当前 mock 的内容高 ~715px < 视口,maxScrollExtent 为 0,永远过不了
+        // overscroll 阈值,这颗下拉刷新实际是死的;接上真实数据后自然复活。
         onRefresh: () => context.read<TodayPlanProvider>().load(),
         child: ListView(
           padding: const EdgeInsets.all(16),
@@ -54,8 +56,23 @@ class HomePage extends StatelessWidget {
 class _NextPlanCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
-    final next = context.watch<TodayPlanProvider>().today?.nextPlan;
+    final tp = context.watch<TodayPlanProvider>();
     final text = Theme.of(context).textTheme;
+    // 冷启动第一帧 today 还是 null,和"确实没有计划"在旧代码里是同一个分支,
+    // 于是并排渲染出「今日无服药计划」+「加载中…」——对一个有完整服药计划的
+    // 用户说错话的受众,假终态比慢一拍严重得多。所以把 loading 单独拎出来。
+    if (tp.loading && tp.today == null) {
+      // 加载完成但今天确实没有计划,是上面 `next == null` 那一支的事,别混。
+      return Card(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Center(
+            child: Text('加载中…', style: text.headlineSmall),
+          ),
+        ),
+      );
+    }
+    final next = tp.today?.nextPlan;
     if (next == null) {
       return Card(
         child: Padding(

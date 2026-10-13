@@ -3,8 +3,33 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:smart_medication_assistant/pages/plan_form_page.dart';
 import 'package:smart_medication_assistant/pages/reminder_page.dart';
 import 'package:smart_medication_assistant/pages/verify_image_page.dart';
+import 'package:smart_medication_assistant/theme/app_theme.dart';
 
 void main() {
+  // 老机型(320×568)上这一页原本是固定 Column + Spacer + 三个 64 按钮,
+  // 实测底部溢出 4px;更矮的 320×480 溢出 92px。release 模式不报错、按钮直接
+  // 看不见,而"拍照核对"是本页唯一的核药入口。下面按真实小屏尺寸钉住"不溢出"。
+  testWidgets('ReminderPage 在 320×568 小屏上不溢出', (tester) async {
+    tester.view.physicalSize = const Size(320, 568);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    // 必须挂 AppTheme:溢出是本分支自己的 ×1.5 字号撑出来的,
+    // 用默认 MaterialApp 的 14px 正文量不到那个溢出口。
+    await tester.pumpWidget(MaterialApp(
+      theme: AppTheme.light(),
+      home: const ReminderPage(planId: 3),
+    ));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    // 三个按钮都得能滚到并按得动
+    for (final label in ['已服用', '10分钟后提醒', '拍照核对']) {
+      await tester.scrollUntilVisible(find.text(label), 100,
+          scrollable: find.byType(Scrollable).first);
+      expect(find.text(label), findsOneWidget);
+    }
+  });
+
   testWidgets('ReminderPage 显示计划编号与三个动作按钮', (tester) async {
     await tester.pumpWidget(const MaterialApp(home: ReminderPage(planId: 3)));
     await tester.pumpAndSettle();

@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
+import 'package:smart_medication_assistant/models/records_group.dart';
+import 'package:smart_medication_assistant/models/today_plan.dart';
 import 'package:smart_medication_assistant/pages/home_page.dart';
 import 'package:smart_medication_assistant/pages/records_page.dart';
 import 'package:smart_medication_assistant/pages/settings_page.dart';
@@ -65,7 +67,9 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('已完成'), findsNWidgets(2));
     expect(find.text('待完成'), findsOneWidget);
-    // mock 里没有 delayed,不单独断言,免得有人删掉整条分支也测不出来。
+    // 反向断言:mock 里没有 delayed,所以这条断言保证 `_ => '待完成'` 的
+    // 兜底分支没有把任何一条错映射成"延迟完成"。fixture 将来新增 delayed 时
+    // 它会红,那时该改成 findsOneWidget 而不是删掉。
     expect(find.text('延迟完成'), findsNothing);
   });
 
@@ -81,4 +85,76 @@ void main() {
     expect(find.text('待完成'), findsOneWidget);
     expect(find.text('延迟完成'), findsOneWidget);
   });
+
+  // 下面两个分支此前完全没被覆盖,而"冷启动显示假终态"的 bug 正是从缺测试的
+  // 空隙里漏过去的:_NextPlanCard 的 next == null 与 RecordsPage 的 records.isEmpty。
+  // mock 数据永远非空,所以"空"分支只能用 getter 覆写的测试替身来驱动。
+  //
+  // 冷启动那一帧用真实的 `..load()` 驱动:`load()` 同步把 loading 置 true、
+  // 再 await 50ms 才填数据,所以只 pump 不 settle 就能稳定停在"正在加载"那一帧,
+  // 不需要造假 provider,也不会依赖计时。
+  testWidgets('HomePage 冷启动那一帧显示"加载中…"而不是"今日无服药计划"', (tester) async {
+    await tester.pumpWidget(_wrap(const HomePage()));
+    await tester.pump(); // 不 settle:停在 loading == true / today == null
+    expect(find.text('加载中…'), findsWidgets);
+    expect(find.text('今日无服药计划'), findsNothing,
+        reason: '还没加载不等于没有计划;对着老年用户说"今日无服药计划"是假终态');
+    // 加载完成后同一处必须换成真实内容
+    await tester.pumpAndSettle();
+    expect(find.text('今日无服药计划'), findsNothing);
+  });
+
+  testWidgets('HomePage 已加载但 nextPlan 为空时显示"今日无服药计划"', (tester) async {
+    await tester.pumpWidget(MultiProvider(
+      providers: [
+        ChangeNotifierProvider<TodayPlanProvider>.value(value: _EmptyTodayPlanProvider()),
+        ChangeNotifierProvider(create: (_) => RecordsProvider()..load()),
+      ],
+      child: const MaterialApp(home: HomePage()),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('今日无服药计划'), findsOneWidget);
+    // 上一条测的"加载中"和这一条测的"无计划"必须互斥,否则又退回假终态
+    expect(find.text('加载中…'), findsNothing);
+  });
+
+  testWidgets('RecordsPage 冷启动那一帧显示"加载中…"而不是"暂无记录"', (tester) async {
+    await tester.pumpWidget(_wrap(const RecordsPage()));
+    await tester.pump(); // 不 settle:停在 loading == true / records 为空
+    expect(find.text('加载中…'), findsWidgets);
+    expect(find.text('暂无记录'), findsNothing);
+    await tester.pumpAndSettle();
+    expect(find.text('暂无记录'), findsNothing);
+  });
+
+  testWidgets('RecordsPage 已加载但无记录时显示"暂无记录"', (tester) async {
+    await tester.pumpWidget(MultiProvider(
+      providers: [
+        ChangeNotifierProvider(create: (_) => TodayPlanProvider()..load()),
+        ChangeNotifierProvider<RecordsProvider>.value(value: _EmptyRecordsProvider()),
+      ],
+      child: const MaterialApp(home: RecordsPage()),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('暂无记录'), findsOneWidget);
+    expect(find.text('加载中…'), findsNothing);
+  });
+}
+
+/// "已加载、确实为空"的 RecordsProvider。
+/// Provider 不允许加方法、字段私有,所以只能覆写 getter;不改 mock fixture,
+/// `provider_test.dart` / `pages_test.dart` 的其余断言不受影响。
+class _EmptyRecordsProvider extends RecordsProvider {
+  @override
+  List<RecordsGroup> get records => const [];
+  @override
+  bool get loading => false;
+}
+
+/// "已加载、今天确实没有下一次服药"的 TodayPlanProvider。
+class _EmptyTodayPlanProvider extends TodayPlanProvider {
+  @override
+  TodayPlan? get today => const TodayPlan(date: '2026-10-11', nextPlan: null, plans: []);
+  @override
+  bool get loading => false;
 }
