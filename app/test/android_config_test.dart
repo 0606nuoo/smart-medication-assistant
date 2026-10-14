@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:smart_medication_assistant/config/api_config.dart';
 
 /// Android 侧的静态配置护栏。
 ///
@@ -10,6 +11,17 @@ import 'package:flutter_test/flutter_test.dart';
 ///
 /// 注意：这些断言一律写成**期望状态**，绝不反过来断言当前的坏行为，
 /// 否则等于把缺陷焊死。
+///
+/// 所有断言都先剥掉 `<!-- ... -->` 注释再检查。这两个配置文件注释写得很多，
+/// 而"把字符串留在注释里、真正属性却删掉"是最容易被 contains 放过的形状——
+/// 删掉 INTERNET 却留下一段解释它为什么存在的注释，测试照样是绿的。
+String stripXmlComments(String xml) =>
+    xml.replaceAll(RegExp(r'<!--[\s\S]*?-->'), '');
+
+/// 允许走明文的主机全集。少一个，本地联调直接不通；多一个，等于把服药数据
+/// 的明文通道交给了不该有的目标。
+const Set<String> devCleartextHosts = {'10.0.2.2', 'localhost', '127.0.0.1'};
+
 void main() {
   // `flutter test` 的工作目录是 app/。
   final manifest = File(
@@ -21,53 +33,156 @@ void main() {
   );
 
   group('Android 网络权限', () {
-    test(
-      'main manifest 必须声明 INTERNET 权限',
-      () {
-        expect(
-          manifest.readAsStringSync(),
-          contains('android.permission.INTERNET'),
-          reason:
-              'main/AndroidManifest.xml 没有声明 INTERNET。'
-              'src/debug/ 与 src/profile/ 各自声明了，但 release 构建只合并 main，'
-              '所以 `flutter build apk --release` 产出的 APK 根本没有网络权限——'
-              '这比明文 HTTP 被拦截更早一步失败。',
-        );
-      },
-    );
+    test('main manifest 必须声明 INTERNET 权限', () {
+      // 剥注释后再找，避免"注释里还留着权限名字"冒充已声明。
+      expect(
+        stripXmlComments(manifest.readAsStringSync()),
+        matches(RegExp(r'^\s*<uses-permission\b.*INTERNET', multiLine: true)),
+        reason:
+            'main/AndroidManifest.xml 没有真正声明 INTERNET 权限。'
+            'src/debug/ 与 src/profile/ 各自声明了，但 release 构建只合并 main，'
+            '所以 `flutter build apk --release` 产出的 APK 根本没有网络权限——'
+            '这比明文 HTTP 被拦截更早一步失败。',
+      );
+    });
 
-    test(
-      '明文 HTTP 必须默认拒绝，且只在开发期回环地址上豁免',
-      () {
-        expect(
-          networkSecurityConfig.existsSync(),
-          isTrue,
-          reason:
-              '缺少 android/app/src/main/res/xml/network_security_config.xml。'
-              '没有它时 Android 9+ 会全局拒绝明文，'
-              '而 ApiConfig.baseUrl 现在就是 http://10.0.2.2:8000。',
-        );
+    test('明文 HTTP 默认拒绝，且只在开发期回环地址上豁免', () {
+      expect(
+        networkSecurityConfig.existsSync(),
+        isTrue,
+        reason:
+            '缺少 android/app/src/main/res/xml/network_security_config.xml。'
+            '没有它时 Android 9+ 会全局拒绝明文，'
+            '而 ApiConfig.baseUrl 现在就是 http://10.0.2.2:8000。',
+      );
 
-        final config = networkSecurityConfig.readAsStringSync();
-        expect(
-          config,
-          contains('<base-config cleartextTrafficPermitted="false"'),
-          reason:
-              '网络安全配置里没有默认拒绝明文的 base-config。'
-              '这服药 App 的数据不该走明文，base-config 是兜底闸门；'
-              '一旦被删掉或改成 true，就等于给全站开了明文。',
-        );
+      final config = stripXmlComments(networkSecurityConfig.readAsStringSync());
 
-        expect(
-          manifest.readAsStringSync(),
-          contains('android:networkSecurityConfig="@xml/network_security_config"'),
-          reason:
-              'main/AndroidManifest.xml 的 <application> 没有引用 '
-              'android:networkSecurityConfig="...network_security_config"，'
-              '配置文件写了也不会生效。',
-        );
-      },
-    );
+      expect(
+        config,
+        contains('<base-config cleartextTrafficPermitted="false"'),
+        reason:
+            '网络安全配置里没有默认拒绝明文的 base-config。'
+            '这服药 App 的数据不该走明文，base-config 是兜底闸门；'
+            '一旦被删掉或改成 true，就等于给全站开了明文。',
+      );
+
+      // 豁免必须是"一个非空的、显式允许明文的 domain-config"。
+      // 只断言 base-config 是不够的：把 domain-config 整块删掉，本地联调全断，
+      // 而没有任何断言会响。
+      final cleartextBlock = RegExp(
+        r'<domain-config\b[^>]*cleartextTrafficPermitted="true"[^>]*>'
+        r'([\s\S]*?)</domain-config>',
+      ).firstMatch(config);
+
+      expect(
+        cleartextBlock,
+        isNotNull,
+        reason:
+            '没有找到 <domain-config cleartextTrafficPermitted="true"> 块。'
+            '开发期后端是明文 http（见 ApiConfig.baseUrl），'
+            '缺了豁免块 Android 9+ 会拒绝所有请求，本地根本连不上。',
+      );
+
+      final domains = RegExp(r'<domain\b[^>]*>([^<]*)</domain>')
+          .allMatches(cleartextBlock!.group(1)!)
+          .map((m) => m.group(1)!.trim())
+          .toSet();
+
+      expect(
+        domains.isNotEmpty,
+        isTrue,
+        reason: '明文豁免块是空的，等于没有豁免任何主机。',
+      );
+
+      // 关键的一条：豁免名单必须恰好是三个开发期回环地址。
+      // 往里加任何东西（哪怕"只是临时加一个内网 IP"）都会在这里变红，
+      // 这正是这服药 App 最不能悄悄发生的事。
+      expect(
+        domains.difference(devCleartextHosts),
+        isEmpty,
+        reason:
+            '明文豁免名单里出现了预期之外的主机：'
+            '${domains.difference(devCleartextHosts).toList()}。'
+            '服药 App 的数据不该走明文，往这个块里加主机等于把明文通道'
+            '永久留在 release 包里。'
+            '生产域名请走 HTTPS（加进 base-config 或证书固定），'
+            '不要加进这个 cleartext 块；'
+            '确实需要某个主机走明文时，请连同理由一起改这条测试。',
+      );
+
+      expect(
+        domains,
+        containsAll(devCleartextHosts),
+        reason:
+            '豁免名单缺少 ${devCleartextHosts.difference(domains).toList()}。'
+            '这些是开发期后端在用的回环地址，少了会直接联调不通。',
+      );
+
+      // includeSubdomains="true" 会把一个主机的整个子树（example.com 及其
+      // 所有子域）一起放进明文通道，实质上就是"偷偷变成全局放行"。
+      expect(
+        config,
+        isNot(contains('includeSubdomains="true"')),
+        reason:
+            '网络安全配置里出现了 includeSubdomains="true"。'
+            '它会让一个主机的整棵子树都走明文，'
+            '等价于把 scoped 豁免悄悄变成放行一大片主机。',
+      );
+
+      // 全局开关会随 release 包一起发布，绕过上面所有 scoped 限制。
+      expect(
+        stripXmlComments(manifest.readAsStringSync()),
+        isNot(contains('usesCleartextTraffic')),
+        reason:
+            'main/AndroidManifest.xml 出现了 android:usesCleartextTraffic。'
+            '那是全局明文开关，会随 release 包发布、覆盖 scoped 策略；'
+            '明文控制必须只经由 network_security_config.xml。',
+      );
+
+      expect(
+        stripXmlComments(manifest.readAsStringSync()),
+        matches(
+          RegExp(
+            r'android:networkSecurityConfig\s*=\s*'
+            r'"@xml/network_security_config"',
+          ),
+        ),
+        reason:
+            'main/AndroidManifest.xml 的 <application> 没有真正引用 '
+            'android:networkSecurityConfig="...network_security_config"，'
+            '配置文件写了也不会生效。',
+      );
+    });
+
+    test('ApiConfig.baseUrl 的主机必须在明文豁免名单里', () {
+      final config = stripXmlComments(networkSecurityConfig.readAsStringSync());
+      final block = RegExp(
+        r'<domain-config\b[^>]*cleartextTrafficPermitted="true"[^>]*>'
+        r'([\s\S]*?)</domain-config>',
+      ).firstMatch(config);
+
+      final exempt = RegExp(r'<domain\b[^>]*>([^<]*)</domain>')
+          .allMatches(block?.group(1) ?? '')
+          .map((m) => m.group(1)!.trim())
+          .toSet();
+
+      final host = Uri.parse(ApiConfig.baseUrl).host;
+
+      expect(
+        exempt,
+        contains(host),
+        reason:
+            'ApiConfig.baseUrl 现在指向 $host，但它不在 '
+            'network_security_config.xml 的明文豁免名单里'
+            '（当前只有 ${devCleartextHosts.toList()}），'
+            'Android 9+ 会以 cleartext 流量被拒。'
+            '如果 $host 是宿主局域网 IP，说明它现在**并没有**被豁免：'
+            '真机 Wi-Fi 直连内网 IP 是走不通的。'
+            '请改用 `adb reverse tcp:8000 tcp:8000` 配合 127.0.0.1，'
+            '或把该主机显式加进豁免块并在此处更新 devCleartextHosts。',
+      );
+    });
   });
 
   group('发布签名', () {
