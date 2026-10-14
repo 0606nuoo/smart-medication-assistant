@@ -1,44 +1,328 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:smart_medication_assistant/config/api_config.dart';
 import 'package:smart_medication_assistant/data/api_client.dart';
+import 'package:smart_medication_assistant/data/api_exception.dart';
+import 'package:smart_medication_assistant/data/mock/mock_records.dart';
+import 'package:smart_medication_assistant/data/mock/mock_today_plan.dart';
+import 'package:smart_medication_assistant/models/medication_plan.dart';
+import 'package:smart_medication_assistant/models/medication_record.dart';
+
+/// 造一个只会回固定 body 的 MockClient，并顺手记下它收到的请求。
+({http.Client client, List<http.Request> requests}) mockReturning(
+  Object body,
+  int statusCode,
+) {
+  final requests = <http.Request>[];
+  final client = MockClient((request) async {
+    requests.add(request);
+    return http.Response(jsonEncode(body), statusCode,
+        headers: {'content-type': 'application/json'});
+  });
+  return (client: client, requests: requests);
+}
 
 void main() {
-  late ApiClient client;
+  group('ApiClient 成功路径', () {
+    test('fetchTodayPlan 解析 200 + success:true 的业务信封', () async {
+      final mock = mockReturning(
+        {'success': true, 'message': '获取成功', 'data': mockTodayPlanJson},
+        200,
+      );
 
-  setUp(() {
-    client = ApiClient();
+      final plan =
+          await ApiClient(client: mock.client).fetchTodayPlan();
+
+      expect(plan.date, '2026-10-11');
+      expect(plan.plans, hasLength(3));
+      expect(plan.plans.first.planId, 1);
+      expect(plan.plans.first.time, '08:00');
+      expect(plan.plans.first.status, MedicationPlanStatus.completed);
+      expect(plan.plans.last.status, MedicationPlanStatus.pending);
+      expect(plan.nextPlan, isNotNull);
+      expect(plan.nextPlan!.title, '晚间服药');
+      expect(plan.nextPlan!.medicines, hasLength(2));
+      expect(plan.nextPlan!.medicines!.last.note, '饭后');
+    });
+
+    test('fetchTodayPlan 请求的是 baseUrl 下的 /plans/today', () async {
+      final mock = mockReturning(
+        {'success': true, 'message': '获取成功', 'data': mockTodayPlanJson},
+        200,
+      );
+
+      await ApiClient(client: mock.client).fetchTodayPlan();
+
+      expect(mock.requests, hasLength(1));
+      expect(mock.requests.single.method, 'GET');
+      expect(mock.requests.single.url.toString(),
+          '${ApiConfig.baseUrl}/plans/today');
+    });
+
+    test('fetchRecords 把 data 里的每个分组映射成 RecordsGroup', () async {
+      final mock = mockReturning(
+        {'success': true, 'message': '获取成功', 'data': mockRecordsJson},
+        200,
+      );
+
+      final groups = await ApiClient(client: mock.client).fetchRecords();
+
+      expect(groups, hasLength(2));
+      expect(groups.first.date, '2026-10-11');
+      expect(groups.first.records, hasLength(3));
+      expect(groups.first.records.first.time, '08:00');
+      expect(groups.first.records.first.title, '早间服药');
+      expect(groups.first.records.first.status, MedicationRecordStatus.completed);
+      // 计划已删除的记录:title 为 null,不能被解析崩。
+      expect(groups.last.records[1].title, isNull);
+      expect(groups.last.records[1].status, MedicationRecordStatus.delayed);
+    });
+
+    test('fetchRecords 请求的是 baseUrl 下的 /records', () async {
+      final mock = mockReturning(
+        {'success': true, 'message': '获取成功', 'data': mockRecordsJson},
+        200,
+      );
+
+      await ApiClient(client: mock.client).fetchRecords();
+
+      expect(mock.requests.single.method, 'GET');
+      expect(mock.requests.single.url.toString(), '${ApiConfig.baseUrl}/records');
+    });
+
+    test('data 为空列表时返回空列表,不是 null', () async {
+      final mock = mockReturning(
+        {'success': true, 'message': '获取成功', 'data': <Map<String, dynamic>>[]},
+        200,
+      );
+
+      expect(await ApiClient(client: mock.client).fetchRecords(), isEmpty);
+    });
   });
 
-  group('ApiClient (本轮空壳)', () {
-    test('fetchTodayPlan throws UnimplementedError with hint', () async {
+  group('ApiClient 业务失败（HTTP 200 + success:false）', () {
+    test('fetchTodayPlan 抛出带后端 message 的 ApiException', () async {
+      final mock = mockReturning(
+        {'success': false, 'message': '查询失败', 'data': null},
+        200,
+      );
+
       await expectLater(
-        client.fetchTodayPlan(),
-        throwsA(isA<UnimplementedError>().having(
-          (e) => e.message,
-          'message',
-          contains('mock'),
-        )),
+        ApiClient(client: mock.client).fetchTodayPlan(),
+        throwsA(isA<ApiException>()
+            .having((e) => e.message, 'message', contains('查询失败'))
+            .having((e) => e.statusCode, 'statusCode', 200)),
       );
     });
 
-    test('fetchRecords throws UnimplementedError with hint', () async {
+    test('fetchRecords 抛出带后端 message 的 ApiException', () async {
+      final mock = mockReturning(
+        {'success': false, 'message': '记录查询失败', 'data': null},
+        200,
+      );
+
       await expectLater(
-        client.fetchRecords(),
-        throwsA(isA<UnimplementedError>().having(
-          (e) => e.message,
-          'message',
-          contains('mock'),
-        )),
+        ApiClient(client: mock.client).fetchRecords(),
+        throwsA(isA<ApiException>()
+            .having((e) => e.message, 'message', contains('记录查询失败'))),
       );
     });
 
-    // 刻意不钉 10.0.2.2 这个字面量:它是模拟器专用的,真机要换局域网 IP,
-    // 把测试钉在这里等于给下一个改真机的人留一颗地雷。改为只断言"是一个
-    // 格式合法的绝对 http(s) URL"——空串或写坏的值照样会红。
-    test('baseUrl 是一个格式合法的绝对 http(s) URL', () {
-      expect(ApiConfig.baseUrl, isNotEmpty);
-      expect(ApiConfig.baseUrl,
-          anyOf(startsWith('http://'), startsWith('https://')));
+    test('200 但信封形状不对（不是 Map）也抛 ApiException，不漏原生异常',
+        () async {
+      final mock = mockReturning(<dynamic>['不是信封'], 200);
+
+      await expectLater(
+        ApiClient(client: mock.client).fetchTodayPlan(),
+        throwsA(isA<ApiException>()),
+      );
     });
+
+    test('200 但 data 形状不对时抛 ApiException，不漏 cast 异常', () async {
+      final mock = mockReturning(
+        {'success': true, 'message': '获取成功', 'data': '不是对象'},
+        200,
+      );
+
+      await expectLater(
+        ApiClient(client: mock.client).fetchTodayPlan(),
+        throwsA(isA<ApiException>()),
+      );
+    });
+  });
+
+  group('ApiClient 非 2xx（必须先判状态码再解业务信封）', () {
+    // 这一组是整个任务存在的理由：FastAPI 的 422/404 返回的是
+    // {"detail": ...}，不是 {success, message, data}。如果实现先解信封再判
+    // 状态，422 会被当成一个"success 字段缺失"的普通业务失败。
+
+    test('422 的 detail 列表不会被当成业务信封解析', () async {
+      final mock = mockReturning(
+        {
+          'detail': [
+            {
+              'loc': ['query', 'date'],
+              'msg': 'field required',
+              'type': 'value_error.missing',
+            }
+          ],
+        },
+        422,
+      );
+
+      await expectLater(
+        ApiClient(client: mock.client).fetchTodayPlan(),
+        throwsA(isA<ApiException>()
+            .having((e) => e.statusCode, 'statusCode', 422)
+            .having((e) => e.message, 'message', contains('422'))),
+      );
+    });
+
+    // 反向钉死：即使 422 的 body 里恰好带了一个能解析成功的合法信封，
+    // 也必须按状态码判定失败。少了"先判状态码"这一步的实现会在这个用例
+    // 里**成功返回**并让测试变红，而不是"以断言失败的样子"蒙混过关。
+    test('422 的 body 即使带着合法信封也仍然判失败', () async {
+      final mock = mockReturning(
+        {
+          'detail': [
+            {'loc': ['query'], 'msg': 'field required', 'type': 'missing'},
+          ],
+          'success': true,
+          'message': '获取成功',
+          'data': mockTodayPlanJson,
+        },
+        422,
+      );
+
+      await expectLater(
+        ApiClient(client: mock.client).fetchTodayPlan(),
+        throwsA(isA<ApiException>()
+            .having((e) => e.statusCode, 'statusCode', 422)),
+      );
+    });
+
+    test('fetchRecords 的 422 同样抛 ApiException', () async {
+      final mock = mockReturning(
+        {
+          'detail': [
+            {'loc': ['query'], 'msg': 'field required', 'type': 'missing'},
+          ],
+        },
+        422,
+      );
+
+      await expectLater(
+        ApiClient(client: mock.client).fetchRecords(),
+        throwsA(isA<ApiException>()
+            .having((e) => e.statusCode, 'statusCode', 422)),
+      );
+    });
+
+    test('404 的 {"detail":"Not Found"} 抛 ApiException', () async {
+      final mock = mockReturning({'detail': 'Not Found'}, 404);
+
+      await expectLater(
+        ApiClient(client: mock.client).fetchTodayPlan(),
+        throwsA(isA<ApiException>()
+            .having((e) => e.statusCode, 'statusCode', 404)
+            // 钉住"这是状态码分支的文案"：少了先判状态码这一步时，detail 里
+            // 没有 message，实现会退回到通用的"请求失败"文案。
+            .having((e) => e.message, 'message', contains('404'))),
+      );
+    });
+
+    test('404 的 body 即使带着合法信封也仍然判失败', () async {
+      final mock = mockReturning(
+        {
+          'detail': 'Not Found',
+          'success': true,
+          'message': '获取成功',
+          'data': mockTodayPlanJson,
+        },
+        404,
+      );
+
+      await expectLater(
+        ApiClient(client: mock.client).fetchTodayPlan(),
+        throwsA(isA<ApiException>()
+            .having((e) => e.statusCode, 'statusCode', 404)),
+      );
+    });
+
+    test('500 且 body 不是 JSON 也抛 ApiException', () async {
+      final client = MockClient((request) async => http.Response('<html>500</html>', 500));
+
+      await expectLater(
+        ApiClient(client: client).fetchTodayPlan(),
+        throwsA(isA<ApiException>()
+            .having((e) => e.statusCode, 'statusCode', 500)),
+      );
+    });
+
+    test('200 但 body 不是 JSON 也抛 ApiException', () async {
+      final client = MockClient((request) async => http.Response('not json', 200));
+
+      await expectLater(
+        ApiClient(client: client).fetchRecords(),
+        throwsA(isA<ApiException>()),
+      );
+    });
+  });
+
+  group('ApiClient 传输层失败（页面不该看到 dart:io / http 的原生异常）', () {
+    test('SocketException 被包装成 ApiException', () async {
+      final client = MockClient((request) async =>
+          throw const SocketException('Connection refused'));
+
+      await expectLater(
+        ApiClient(client: client).fetchTodayPlan(),
+        throwsA(isA<ApiException>()),
+      );
+    });
+
+    test('ClientException 被包装成 ApiException', () async {
+      final client = MockClient((request) async =>
+          throw http.ClientException('Connection closed', request.url));
+
+      await expectLater(
+        ApiClient(client: client).fetchRecords(),
+        throwsA(isA<ApiException>()),
+      );
+    });
+
+    test('TimeoutException 被包装成 ApiException', () async {
+      final client = MockClient((request) async =>
+          throw TimeoutException('timeout', const Duration(seconds: 5)));
+
+      await expectLater(
+        ApiClient(client: client).fetchTodayPlan(),
+        throwsA(isA<ApiException>()),
+      );
+    });
+
+    test('传输失败不携带状态码（statusCode 为 null）', () async {
+      final client = MockClient((request) async => throw http.ClientException('boom'));
+
+      await expectLater(
+        ApiClient(client: client).fetchTodayPlan(),
+        throwsA(isA<ApiException>()
+            .having((e) => e.statusCode, 'statusCode', isNull)
+            .having((e) => e.message, 'message', isNotEmpty)),
+      );
+    });
+  });
+
+  // 刻意不钉 10.0.2.2 这个字面量:它是模拟器专用的,真机要换局域网 IP,
+  // 把测试钉在这里等于给下一个改真机的人留一颗地雷。改为只断言"是一个
+  // 格式合法的绝对 http(s) URL"——空串或写坏的值照样会红。
+  test('baseUrl 是一个格式合法的绝对 http(s) URL', () {
+    expect(ApiConfig.baseUrl, isNotEmpty);
+    expect(ApiConfig.baseUrl,
+        anyOf(startsWith('http://'), startsWith('https://')));
   });
 }
