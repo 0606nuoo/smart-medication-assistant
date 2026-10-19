@@ -143,8 +143,10 @@ void main() {
       final futures = <Future<void>>[p.load()];
       await Future.wait(futures);
 
-      expect(p.error, isA<ApiException>());
-      expect((p.error! as ApiException).message, contains('查询失败'));
+      // `error` 的类型已经是 ApiException?，直接取 .message 即可，
+      // 不需要 `(p.error! as ApiException)` 那种运行时强转。
+      expect(p.error, isNotNull);
+      expect(p.error!.message, contains('查询失败'));
       expect(p.loading, isFalse);
       expect(p.today, isNull);
     });
@@ -171,8 +173,8 @@ void main() {
       final futures = <Future<void>>[p.load()];
       await Future.wait(futures);
 
-      expect(p.error, isA<ApiException>());
-      expect((p.error! as ApiException).message, contains('记录查询失败'));
+      expect(p.error, isNotNull);
+      expect(p.error!.message, contains('记录查询失败'));
       expect(p.loading, isFalse);
       expect(p.records, isEmpty);
     });
@@ -235,6 +237,65 @@ void main() {
     test('零参构造的 Provider dispose() 不抛异常（自建 client 被关掉）', () {
       expect(() => TodayPlanProvider().dispose(), returnsNormally);
       expect(() => RecordsProvider().dispose(), returnsNormally);
+    });
+  });
+
+  // `load()` 开头的 notifyListeners() 写在 try 外面，而 `on ApiException`
+  // 抓不到 FlutterError —— dispose() 之后再 load() 就会把
+  // "A TodayPlanProvider was used after being disposed" 当成未处理的异步
+  // 异常甩出去。今天还够不着（MultiProvider 在 MaterialApp 之上，Provider
+  // 只在整棵树拆除时才死），但 Task D 要加重试按钮，而 home_page.dart 已经
+  // 有 `onRefresh: () => context.read<TodayPlanProvider>().load()`：
+  // 用户在页面离开的一瞬间点一下，就正好撞上这条路。
+  group('dispose() 之后再 load() 不甩 FlutterError（Task D 重试按钮的前置条件）', () {
+    test('TodayPlan：dispose 之后 load 安静返回，不抛', () async {
+      final p = mockTodayPlanProvider();
+      await p.load();
+      p.dispose();
+
+      Object? caught;
+      try {
+        await p.load();
+      } catch (e) {
+        caught = e;
+      }
+      expect(caught, isNull,
+          reason: 'notifyListeners() 在 dispose 之后会抛 FlutterError，'
+              '而 load() 的 on ApiException 抓不到它');
+    });
+
+    test('Records：dispose 之后 load 安静返回，不抛', () async {
+      final p = mockRecordsProvider();
+      await p.load();
+      p.dispose();
+
+      Object? caught;
+      try {
+        await p.load();
+      } catch (e) {
+        caught = e;
+      }
+      expect(caught, isNull);
+    });
+
+    // 更隐蔽的一个：dispose() 发生在 load() 的 await **还在飞**的时候
+    // （点完重试立刻退出页面）。响应回来后 finally 里那次 notifyListeners()
+    // 照样会抛，所以光守住开头那一行不够。
+    test('load() 还在路上就 dispose，响应回来时也不抛', () async {
+      final mock = mockGatedTodayPlanClient();
+      final p = TodayPlanProvider(api: ApiClient(client: mock.client));
+
+      final futures = <Future<void>>[p.load()];
+      p.dispose();
+      mock.gate.complete();
+
+      Object? caught;
+      try {
+        await Future.wait(futures);
+      } catch (e) {
+        caught = e;
+      }
+      expect(caught, isNull);
     });
   });
 }

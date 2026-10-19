@@ -445,6 +445,50 @@ void main() {
     });
   });
 
+  // 响应头里**声明**的 charset 是可以撒谎的，而 `response.body` 恰恰是按
+  // 声明解码的 —— 声明成 iso-8859-1 时，一个 UTF-8 的中文 JSON 会**成功**
+  // 解析，只是每个字都变成乱码，全程不报任何错。老人看到的是
+  // "æéæè¯"，没有任何提示说明数据坏了。JSON 按规范就是 UTF-8，所以
+  // 实现必须绕开响应头、自己解字节。
+  group('ApiClient 不轻信响应头里声明的 charset', () {
+    test('声明成 iso-8859-1 的中文 JSON 仍按 UTF-8 解出原文', () async {
+      final client = MockClient((request) async => http.Response.bytes(
+            utf8.encode(jsonEncode({
+              'success': true,
+              'message': '获取成功',
+              'data': mockTodayPlanJson,
+            })),
+            200,
+            headers: {
+              'content-type': 'application/json; charset=iso-8859-1',
+            },
+          ));
+
+      final plan = await ApiClient(client: client).fetchTodayPlan();
+
+      expect(plan.nextPlan!.title, '晚间服药');
+      expect(plan.nextPlan!.medicines!.first.name, 'A类药物');
+      expect(plan.nextPlan!.medicines!.last.note, '饭后');
+    });
+
+    test('records 侧同样不受错误 charset 影响', () async {
+      final client = MockClient((request) async => http.Response.bytes(
+            utf8.encode(jsonEncode({
+              'success': true,
+              'message': '获取成功',
+              'data': mockRecordsJson,
+            })),
+            200,
+            headers: {'content-type': 'application/json; charset=gbk'},
+          ));
+
+      final groups = await ApiClient(client: client).fetchRecords();
+
+      expect(groups.first.records.first.title, '早间服药');
+      expect(groups.last.records.first.title, '早间服药');
+    });
+  });
+
   // 刻意不钉 10.0.2.2 这个字面量:它是模拟器专用的,真机要换局域网 IP,
   // 把测试钉在这里等于给下一个改真机的人留一颗地雷。改为只断言"是一个
   // 格式合法的绝对 http(s) URL"——空串或写坏的值照样会红。

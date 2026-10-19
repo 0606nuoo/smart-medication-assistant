@@ -31,20 +31,38 @@ class TodayPlanProvider extends ChangeNotifier {
 
   TodayPlan? _today;
   bool _loading = false;
-  Object? _error;
+  ApiException? _error;
+
+  /// dispose() 之后就不再 notify 了。见 [_notify] 与 [load]。
+  bool _disposed = false;
 
   TodayPlan? get today => _today;
   bool get loading => _loading;
-  Object? get error => _error;
+
+  /// 一定是 null 或一个可以直接展示给老人的 [ApiException]：赋值路径只有
+  /// `= null` 和 `on ApiException` 分支里的 `= e` 两处。
+  ///
+  /// 刻意不写成 `Object?`：写成那样，Task D 拿 `error!.message` 去拼中文
+  /// 提示时编译器不会拦着谁误赋一个别的类型，而一次误赋就会把一句英文
+  /// `TypeError` 糊到老人脸上 —— 正好是本任务要防的那类事故。
+  ApiException? get error => _error;
 
   Future<void> load() async {
+    // dispose() 之后再 load() 必须安静返回。`notifyListeners()` 写在 try
+    // 外面，dispose 之后调用会抛 "A TodayPlanProvider was used after being
+    // disposed" 的 FlutterError，而 `on ApiException` 抓不到它，会变成
+    // 未处理的异步异常。今天还够不着（MultiProvider 在 MaterialApp 之上，
+    // Provider 只在整棵树拆除时才死），但 Task D 要加重试按钮，而
+    // home_page.dart 已经有 `onRefresh: () => ...load()` —— 用户在页面
+    // 离开的一瞬间点一下，就正好撞上这条路。
+    if (_disposed) return;
     // `_loading = true` 必须在第一个 `await` **之前**同步置位：
     // app.dart 用 `TodayPlanProvider()..load()` 建 Provider，首帧就要看到
     // "加载中…"，晚一帧就是一张没有数据也没有加载态的空白首页。
     // 接上真实 HTTP 不影响这条：请求发生在下面的 `await` 里。
     _loading = true;
     _error = null;
-    notifyListeners();
+    _notify();
     try {
       _today = await _api.fetchTodayPlan();
     } on ApiException catch (e) {
@@ -54,8 +72,17 @@ class TodayPlanProvider extends ChangeNotifier {
       _error = e;
     } finally {
       _loading = false;
-      notifyListeners();
+      // 这一次 _notify 尤其关键：dispose() 可能正好发生在上面那个
+      // `await` 还在飞的时候（用户点完重试立刻退出页面）。
+      _notify();
     }
+  }
+
+  /// dispose() 之后 notifyListeners() 会抛 FlutterError。一律走这里，
+  /// 让"通知已经没人要了"变成安静的空操作。
+  void _notify() {
+    if (_disposed) return;
+    notifyListeners();
   }
 
   /// 只关**自建**的客户端。
@@ -69,6 +96,7 @@ class TodayPlanProvider extends ChangeNotifier {
   /// 上面的超时又不会取消悬着的请求，`close()` 是把它们一次性收掉的地方。
   @override
   void dispose() {
+    _disposed = true;
     if (_ownsApi) {
       _api.close();
     }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
@@ -99,3 +100,20 @@ http.Client mockFlakyClient(Object data, {required String failureMessage}) {
 /// [mockFlakyClient] 的今日计划版：先失败一次，之后回 [mockTodayPlanJson]。
 http.Client mockFlakyTodayPlanClient({String failureMessage = '查询失败'}) =>
     mockFlakyClient(mockTodayPlanJson, failureMessage: failureMessage);
+
+/// 响应要等 [gate] 被 complete 之后才回来的 MockClient，用来把
+/// "load() 还在路上" 这个中间态钉住 —— 比如"请求还没回来 Provider 就被
+/// dispose 了"这种场景，没有闸门是造不出来的。
+///
+/// gate complete 之后回的是 [mockTodayPlanJson]。
+({http.Client client, Completer<void> gate}) mockGatedTodayPlanClient() {
+  final gate = Completer<void>();
+  final client = MockClient((request) async {
+    await gate.future;
+    return jsonResponse(
+      {'success': true, 'message': '获取成功', 'data': mockTodayPlanJson},
+      200,
+    );
+  });
+  return (client: client, gate: gate);
+}

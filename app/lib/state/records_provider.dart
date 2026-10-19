@@ -22,20 +22,29 @@ class RecordsProvider extends ChangeNotifier {
 
   List<RecordsGroup> _records = const [];
   bool _loading = false;
-  Object? _error;
+  ApiException? _error;
+
+  /// dispose() 之后就不再 notify 了。见 [_notify] 与 [load]。
+  bool _disposed = false;
 
   List<RecordsGroup> get records => _records;
   bool get loading => _loading;
-  Object? get error => _error;
+
+  /// 一定是 null 或一个可以直接展示给老人的 [ApiException]，理由与
+  /// 代价见 TodayPlanProvider.error。
+  ApiException? get error => _error;
 
   Future<void> load() async {
+    // dispose() 之后再 load() 必须安静返回，理由见
+    // TodayPlanProvider.load 里对同一个问题的说明。
+    if (_disposed) return;
     // `_loading = true` 必须在第一个 `await` **之前**同步置位：
     // app.dart 用 `RecordsProvider()..load()` 建 Provider，记录页首帧就要看到
     // "加载中…"，晚一帧就是一张没有数据也没有加载态的空白页。
     // 接上真实 HTTP 不影响这条：请求发生在下面的 `await` 里。
     _loading = true;
     _error = null;
-    notifyListeners();
+    _notify();
     try {
       _records = await _api.fetchRecords();
     } on ApiException catch (e) {
@@ -45,13 +54,21 @@ class RecordsProvider extends ChangeNotifier {
       _error = e;
     } finally {
       _loading = false;
-      notifyListeners();
+      // dispose() 可能正好发生在上面那个 `await` 还在飞的时候。
+      _notify();
     }
+  }
+
+  /// dispose() 之后 notifyListeners() 会抛 FlutterError，一律安静跳过。
+  void _notify() {
+    if (_disposed) return;
+    notifyListeners();
   }
 
   /// 只关**自建**的客户端，理由见 TodayPlanProvider.dispose 的注释。
   @override
   void dispose() {
+    _disposed = true;
     if (_ownsApi) {
       _api.close();
     }

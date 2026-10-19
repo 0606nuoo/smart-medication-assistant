@@ -78,7 +78,12 @@ class ApiClient {
 
     final dynamic body;
     try {
-      body = jsonDecode(response.body);
+      // 刻意不用 `response.body`：它按响应头里**声明**的 charset 解码。声明错了
+      // （`charset=iso-8859-1` 之类）就会静默解出一串乱码 —— 实测一个
+      // `text/html; charset=iso-8859-1` 的 200 JSON 会**成功**解析出
+      // "æéæè¯"（"早间服药"的乱码），全程不报任何错，把垃圾中文直接端到
+      // 老人眼前。JSON 按规范就是 UTF-8，所以自己解字节，绕开响应头。
+      body = jsonDecode(utf8.decode(response.bodyBytes));
     } catch (_) {
       throw ApiException(
         '服务器返回的内容无法解析（${response.statusCode}）',
