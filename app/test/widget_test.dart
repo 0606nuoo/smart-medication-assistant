@@ -4,9 +4,22 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:smart_medication_assistant/app.dart';
 import 'package:smart_medication_assistant/theme/app_theme.dart';
 
+import 'support/mock_api.dart';
+
+/// 被测的应用壳，Provider 由 `mock_api.dart` 的 MockClient 供给。
+///
+/// 不用 `const SmartMedicationApp()`：那条路是生产路径，`..load()` 会发真实
+/// HTTP 请求，而 `flutter test` 里没有网络，`nextPlan` 永远是 null。
+/// 每次调用都新建 Provider —— ChangeNotifierProvider 在测试拆卸时会 dispose
+/// 它，复用同一个实例会让第二个用例拿到一个已释放的 Provider。
+Widget appUnderTest() => SmartMedicationApp(
+      todayPlanProvider: mockTodayPlanProvider(),
+      recordsProvider: mockRecordsProvider(),
+    );
+
 void main() {
   testWidgets('SmartMedicationApp 启动不抛异常, 可见"智能服药助手"', (tester) async {
-    await tester.pumpWidget(const SmartMedicationApp());
+    await tester.pumpWidget(appUnderTest());
     await tester.pumpAndSettle();
     expect(find.text('智能服药助手'), findsWidgets);
     // 切换到记录 tab 不抛
@@ -50,7 +63,7 @@ void main() {
   //    typography 带来的颜色,浅色模式下正文变白字白底(对比度约 1.02:1)。
   // 3) 主题里的 minimumSize 是否真的落到页面上那颗按钮上(spec §7 的 64×64)。
   testWidgets('本地化之后的字号仍然是 1.5 倍', (tester) async {
-    await tester.pumpWidget(const SmartMedicationApp());
+    await tester.pumpWidget(appUnderTest());
     await tester.pumpAndSettle();
     final ctx = tester.element(find.byType(NavigationBar));
     expect(Theme.of(ctx).textTheme.titleLarge!.fontSize, closeTo(33.0, 0.01));
@@ -66,7 +79,7 @@ void main() {
     expect(dark.textTheme.bodyMedium!.color, dark.colorScheme.onSurface);
     expect(dark.textTheme.bodyMedium!.inherit, isTrue);
 
-    await tester.pumpWidget(const SmartMedicationApp());
+    await tester.pumpWidget(appUnderTest());
     await tester.pumpAndSettle();
     final ctx = tester.element(find.byType(NavigationBar));
     expect(Theme.of(ctx).textTheme.bodyMedium!.color,
@@ -77,7 +90,7 @@ void main() {
   });
 
   testWidgets('首页的"查看提醒"按钮实际高度 ≥ 64', (tester) async {
-    await tester.pumpWidget(const SmartMedicationApp());
+    await tester.pumpWidget(appUnderTest());
     await tester.pumpAndSettle();
     final size = tester.getSize(find.widgetWithText(FilledButton, '查看提醒'));
     expect(size.height, greaterThanOrEqualTo(64));
