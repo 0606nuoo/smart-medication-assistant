@@ -143,7 +143,7 @@ void main() {
       );
     });
 
-    test('200 但 data 形状不对时抛 ApiException，不漏 cast 异常', () async {
+    test('200 但 data 不是对象时抛 ApiException', () async {
       final mock = mockReturning(
         {'success': true, 'message': '获取成功', 'data': '不是对象'},
         200,
@@ -151,6 +151,105 @@ void main() {
 
       await expectLater(
         ApiClient(client: mock.client).fetchTodayPlan(),
+        throwsA(isA<ApiException>().having((e) => e.statusCode, 'statusCode', 200)),
+      );
+    });
+  });
+
+  // 外层形状对了不代表内容能解析：TodayPlan.fromJson / RecordsGroup.fromJson
+  // 里面是一串硬 cast（as String / as List<dynamic>），字段缺失或类型漂移会
+  // 抛 _TypeError 而不是 ApiException。Task C 的 Provider 只 catch
+  // `on ApiException`，漏出去就是未处理异步异常 + 老人看到红屏。
+  group('ApiClient 解析失败也收敛成 ApiException（不漏 _TypeError）', () {
+    test('today 的 data 缺 date 时抛 ApiException，不是 _TypeError', () async {
+      final mock = mockReturning(
+        {'success': true, 'message': '获取成功', 'data': <String, dynamic>{}},
+        200,
+      );
+
+      await expectLater(
+        ApiClient(client: mock.client).fetchTodayPlan(),
+        throwsA(isA<ApiException>()
+            .having((e) => e.statusCode, 'statusCode', 200)
+            .having((e) => e.message, 'message', isNotEmpty)),
+      );
+    });
+
+    test('today 的 plans 不是列表时抛 ApiException', () async {
+      final mock = mockReturning(
+        {
+          'success': true,
+          'message': '获取成功',
+          'data': {'date': '2026-10-11', 'plans': 'nope'},
+        },
+        200,
+      );
+
+      await expectLater(
+        ApiClient(client: mock.client).fetchTodayPlan(),
+        throwsA(isA<ApiException>()),
+      );
+    });
+
+    test('today 的 next_plan 缺字段时抛 ApiException', () async {
+      final mock = mockReturning(
+        {
+          'success': true,
+          'message': '获取成功',
+          'data': {
+            'date': '2026-10-11',
+            'next_plan': {'plan_id': 3},
+            'plans': <Map<String, dynamic>>[],
+          },
+        },
+        200,
+      );
+
+      await expectLater(
+        ApiClient(client: mock.client).fetchTodayPlan(),
+        throwsA(isA<ApiException>()),
+      );
+    });
+
+    test('records 的 data 为 null 时抛 ApiException', () async {
+      final mock = mockReturning(
+        {'success': true, 'message': '获取成功', 'data': null},
+        200,
+      );
+
+      await expectLater(
+        ApiClient(client: mock.client).fetchRecords(),
+        throwsA(isA<ApiException>()
+            .having((e) => e.statusCode, 'statusCode', 200)),
+      );
+    });
+
+    test('records 的某个元素不是 Map 时抛 ApiException', () async {
+      final mock = mockReturning(
+        {'success': true, 'message': '获取成功', 'data': ['oops']},
+        200,
+      );
+
+      await expectLater(
+        ApiClient(client: mock.client).fetchRecords(),
+        throwsA(isA<ApiException>()),
+      );
+    });
+
+    test('records 的某个元素缺 records 字段时抛 ApiException', () async {
+      final mock = mockReturning(
+        {
+          'success': true,
+          'message': '获取成功',
+          'data': [
+            {'date': '2026-10-11'},
+          ],
+        },
+        200,
+      );
+
+      await expectLater(
+        ApiClient(client: mock.client).fetchRecords(),
         throwsA(isA<ApiException>()),
       );
     });
@@ -254,13 +353,16 @@ void main() {
       );
     });
 
+    // 这条同时钉住"状态码分支在 jsonDecode 之前"：body 根本不是 JSON，
+    // 如果实现先解 jsonDecode，就会得到"无法解析"的文案而不是状态码文案。
     test('500 且 body 不是 JSON 也抛 ApiException', () async {
       final client = MockClient((request) async => http.Response('<html>500</html>', 500));
 
       await expectLater(
         ApiClient(client: client).fetchTodayPlan(),
         throwsA(isA<ApiException>()
-            .having((e) => e.statusCode, 'statusCode', 500)),
+            .having((e) => e.statusCode, 'statusCode', 500)
+            .having((e) => e.message, 'message', contains('服务器暂时不可用'))),
       );
     });
 
@@ -314,6 +416,32 @@ void main() {
             .having((e) => e.statusCode, 'statusCode', isNull)
             .having((e) => e.message, 'message', isNotEmpty)),
       );
+    });
+
+    // 真实世界里最该防的传输失败：连接既不报错也不返回（弱 rural 信号、
+    // 电梯、门户 WiFi）。`http.Client` 自己没有超时，handler 永远不完成时
+    // future 就永远挂着，页面会一直转圈。这里钉住 ApiClient 自己带 .timeout。
+    //
+    // 为了让这条测试不必真等 15 秒，注入一个很短的 timeout。注意外层还挂了一个
+    // 5 秒的 .timeout：ApiClient 万一忘了自己的 .timeout，这个 future 永远不
+    // 完成，靠外层兜底在 5 秒处炸掉，而不是让整个测试跑到 flutter_test 的
+    // 默认 30 秒上限才红。
+    test('永不返回的请求会被超时打断，收敛成 statusCode 为 null 的 ApiException',
+        () async {
+      final never = Completer<http.Response>();
+      final client = MockClient((request) => never.future);
+
+      final Object? caught = await ApiClient(
+        client: client,
+        timeout: const Duration(milliseconds: 50),
+      )
+          .fetchTodayPlan()
+          .timeout(const Duration(seconds: 5))
+          .then<Object?>((_) => null, onError: (Object e) => e);
+
+      expect(caught, isA<ApiException>());
+      expect((caught as ApiException).statusCode, isNull);
+      expect(caught.message, isNotEmpty);
     });
   });
 

@@ -8,26 +8,47 @@ import '../models/today_plan.dart';
 import 'api_exception.dart';
 
 class ApiClient {
-  final http.Client _httpClient;
+  /// 单次请求的默认等待上限。`http.Client` 自己没有超时，弱信号下连接可能既不
+  /// 报错也不返回，页面会一直转圈。超时是传输层策略，统一放在这里，
+  /// 由每个 Provider 各自实现必然忘掉第四个接口。
+  static const Duration defaultTimeout = Duration(seconds: 15);
 
-  ApiClient({http.Client? client}) : _httpClient = client ?? http.Client();
+  final http.Client _httpClient;
+  final Duration _timeout;
+
+  /// [timeout] 只为测试可注入（否则测试要么真等 15 秒，要么得引入
+  /// `package:fake_async` 这个未声明的依赖）。生产代码一律用默认值。
+  ApiClient({http.Client? client, Duration? timeout})
+      : _httpClient = client ?? http.Client(),
+        _timeout = timeout ?? defaultTimeout;
 
   Future<TodayPlan> fetchTodayPlan() async {
     final dynamic data = await _getEnvelopeData('/plans/today');
     if (data is! Map<String, dynamic>) {
-      throw ApiException('今日计划数据格式不正确', statusCode: 200);
+      throw ApiException('今日计划数据格式不正确，请稍后重试', statusCode: 200);
     }
-    return TodayPlan.fromJson(data);
+    try {
+      return TodayPlan.fromJson(data);
+    } catch (_) {
+      // fromJson 里是一串硬 cast（as String / as List<dynamic>），后端字段
+      // 缺失或类型漂移会抛 _TypeError。Task C 的 Provider 只 catch
+      // `on ApiException`，漏出去就是未处理异步异常 + 老人看到红屏。
+      throw ApiException('今日计划数据格式不正确，请稍后重试', statusCode: 200);
+    }
   }
 
   Future<List<RecordsGroup>> fetchRecords() async {
     final dynamic data = await _getEnvelopeData('/records');
     if (data is! List) {
-      throw ApiException('服药记录数据格式不正确', statusCode: 200);
+      throw ApiException('服药记录数据格式不正确，请稍后重试', statusCode: 200);
     }
-    return data
-        .map((e) => RecordsGroup.fromJson(e as Map<String, dynamic>))
-        .toList();
+    try {
+      return data
+          .map((e) => RecordsGroup.fromJson(e as Map<String, dynamic>))
+          .toList();
+    } catch (_) {
+      throw ApiException('服药记录数据格式不正确，请稍后重试', statusCode: 200);
+    }
   }
 
   /// 发一次 GET，返回业务信封里的 `data`。
@@ -39,10 +60,12 @@ class ApiClient {
   Future<dynamic> _getEnvelopeData(String path) async {
     final http.Response response;
     try {
-      response = await _httpClient.get(Uri.parse('${ApiConfig.baseUrl}$path'));
+      response = await _httpClient
+          .get(Uri.parse('${ApiConfig.baseUrl}$path'))
+          .timeout(_timeout);
     } catch (_) {
       // SocketException / ClientException / TimeoutException 一律收敛成
-      // ApiException，页面不必 import dart:io。
+      // ApiException，页面不必 import dart:io 或 dart:async。
       throw const ApiException('网络连接失败，请检查网络后重试');
     }
 
