@@ -9,11 +9,16 @@ import 'package:smart_medication_assistant/pages/settings_page.dart';
 import 'package:smart_medication_assistant/state/records_provider.dart';
 import 'package:smart_medication_assistant/state/today_plan_provider.dart';
 
+import 'support/mock_api.dart';
+
+// Provider 现在走真实 HTTP，widget 测试里必须注入 MockClient ——
+// TestWidgetsFlutterBinding 的 HttpOverrides 会把真实请求打成 400。
+// 下面所有断言的值都没动：MockClient 回的 body 就是原来那两个 fixture。
 Widget _wrap(Widget child) {
   return MultiProvider(
     providers: [
-      ChangeNotifierProvider(create: (_) => TodayPlanProvider()..load()),
-      ChangeNotifierProvider(create: (_) => RecordsProvider()..load()),
+      ChangeNotifierProvider(create: (_) => mockTodayPlanProvider()..load()),
+      ChangeNotifierProvider(create: (_) => mockRecordsProvider()..load()),
     ],
     child: MaterialApp(home: child),
   );
@@ -108,7 +113,7 @@ void main() {
     await tester.pumpWidget(MultiProvider(
       providers: [
         ChangeNotifierProvider<TodayPlanProvider>.value(value: _EmptyTodayPlanProvider()),
-        ChangeNotifierProvider(create: (_) => RecordsProvider()..load()),
+        ChangeNotifierProvider(create: (_) => mockRecordsProvider()..load()),
       ],
       child: const MaterialApp(home: HomePage()),
     ));
@@ -130,7 +135,7 @@ void main() {
   testWidgets('RecordsPage 已加载但无记录时显示"暂无记录"', (tester) async {
     await tester.pumpWidget(MultiProvider(
       providers: [
-        ChangeNotifierProvider(create: (_) => TodayPlanProvider()..load()),
+        ChangeNotifierProvider(create: (_) => mockTodayPlanProvider()..load()),
         ChangeNotifierProvider<RecordsProvider>.value(value: _EmptyRecordsProvider()),
       ],
       child: const MaterialApp(home: RecordsPage()),

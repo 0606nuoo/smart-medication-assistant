@@ -102,4 +102,14 @@ class ApiClient {
     if (statusCode == 422) return '请求参数不正确（$statusCode）';
     return '服务器暂时不可用，请稍后重试（$statusCode）';
   }
+
+  /// 关闭底层 `http.Client`，释放它持有的连接。
+  ///
+  /// 只由**持有**本 ApiClient 的一方在生命周期末尾调用（目前是 Provider 的
+  /// `dispose()`）。把 client 借出去的调用方不该关它。
+  ///
+  /// 这一步不是为了"完整性"：`_getEnvelopeData` 里的 `.timeout()` 只是放弃
+  /// 等待，并不会取消已经发出去的那条 socket —— 弱网下那些请求会一直挂着到
+  /// 自己结束。`close()` 是目前唯一能把它们一次性掐掉的手段。
+  void close() => _httpClient.close();
 }

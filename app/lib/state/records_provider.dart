@@ -1,11 +1,25 @@
 import 'package:flutter/foundation.dart';
 
-import '../data/mock/mock_records.dart';
+import '../data/api_client.dart';
+import '../data/api_exception.dart';
 import '../models/records_group.dart';
 
 // load() 的结构刻意与 TodayPlanProvider 保持平行,便于左右对照;
 // 接入 ApiClient 的那一轮必须同时改两边,不要复制出第三份。
 class RecordsProvider extends ChangeNotifier {
+  /// [api] 为 null 时自己建一个 [ApiClient],并且**拥有**它(dispose 时关掉);
+  /// 传进来时只是借用,生命周期归调用方,见 [dispose]。
+  RecordsProvider({ApiClient? api})
+      : _api = api ?? ApiClient(),
+        _ownsApi = api == null;
+
+  /// 超时策略见 TodayPlanProvider._api 的注释：超时约束的是**一次**请求，
+  /// 不是 `load()` 的总耗时；`Future.timeout` 也只放弃等待、不取消底层请求。
+  final ApiClient _api;
+
+  /// [_api] 是否由本 Provider 创建。决定 [dispose] 能不能关它。
+  final bool _ownsApi;
+
   List<RecordsGroup> _records = const [];
   bool _loading = false;
   Object? _error;
@@ -15,21 +29,32 @@ class RecordsProvider extends ChangeNotifier {
   Object? get error => _error;
 
   Future<void> load() async {
+    // `_loading = true` 必须在第一个 `await` **之前**同步置位：
+    // app.dart 用 `RecordsProvider()..load()` 建 Provider，记录页首帧就要看到
+    // "加载中…"，晚一帧就是一张没有数据也没有加载态的空白页。
+    // 接上真实 HTTP 不影响这条：请求发生在下面的 `await` 里。
     _loading = true;
     _error = null;
     notifyListeners();
     try {
-      await Future<void>.delayed(const Duration(milliseconds: 50));
-      _records = mockRecordsJson
-          .map((e) => RecordsGroup.fromJson(e))
-          .toList(growable: false);
-    } catch (e) {
-      // 当前不可达:解析的是已知的 const mock 字面量,不会抛。
-      // 等 ApiClient 真正接管网络请求、返回体可失败时,该分支才可达,届时补测试。
+      _records = await _api.fetchRecords();
+    } on ApiException catch (e) {
+      // 只 catch ApiException：ApiClient 已把传输失败、超时、非 2xx、
+      // success:false、JSON 解析失败、数据结构不合法全部收敛成这一种。
+      // 漏出去的类型只可能是代码 bug，不该拿它的一句英文去糊弄老人。
       _error = e;
     } finally {
       _loading = false;
       notifyListeners();
     }
+  }
+
+  /// 只关**自建**的客户端，理由见 TodayPlanProvider.dispose 的注释。
+  @override
+  void dispose() {
+    if (_ownsApi) {
+      _api.close();
+    }
+    super.dispose();
   }
 }

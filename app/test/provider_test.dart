@@ -1,20 +1,25 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:smart_medication_assistant/data/api_client.dart';
+import 'package:smart_medication_assistant/data/api_exception.dart';
 import 'package:smart_medication_assistant/models/medication_plan.dart';
 import 'package:smart_medication_assistant/models/medication_record.dart';
 import 'package:smart_medication_assistant/state/records_provider.dart';
 import 'package:smart_medication_assistant/state/today_plan_provider.dart';
 
+import 'support/mock_api.dart';
+
 void main() {
   group('TodayPlanProvider', () {
     test('初始 state: today null, loading false, error null', () {
-      final p = TodayPlanProvider();
+      final p = mockTodayPlanProvider();
       expect(p.today, isNull);
       expect(p.loading, isFalse);
       expect(p.error, isNull);
     });
 
     test('load() 后 today 被填充,且 next_plan 嵌套结构解析正确', () async {
-      final p = TodayPlanProvider();
+      final p = mockTodayPlanProvider();
       await p.load();
       expect(p.today, isNotNull);
       expect(p.today!.date, isNotEmpty);
@@ -63,7 +68,7 @@ void main() {
     });
 
     test('load() 期间 loading=true,完成后 loading=false', () async {
-      final p = TodayPlanProvider();
+      final p = mockTodayPlanProvider();
       final futures = <Future<void>>[p.load()];
       expect(p.loading, isTrue);
       await Future.wait(futures);
@@ -73,11 +78,11 @@ void main() {
 
   group('RecordsProvider', () {
     test('初始 records empty', () {
-      expect(RecordsProvider().records, isEmpty);
+      expect(mockRecordsProvider().records, isEmpty);
     });
 
     test('load() 后 records 分组与每条记录都按 fixture 钉死', () async {
-      final p = RecordsProvider();
+      final p = mockRecordsProvider();
       await p.load();
 
       // 断言值全部取自 lib/data/mock/mock_records.dart 的实际内容。
@@ -113,7 +118,7 @@ void main() {
     });
 
     test('load() 期间 loading=true,完成后 loading=false 且 error null', () async {
-      final p = RecordsProvider();
+      final p = mockRecordsProvider();
       final futures = <Future<void>>[p.load()];
       expect(p.loading, isTrue);
       await Future.wait(futures);
@@ -121,4 +126,138 @@ void main() {
       expect(p.error, isNull);
     });
   });
+
+  // error 分支到这里才第一次真正可达：Provider 之前解析的是已知的 const mock
+  // 字面量，永远不会抛。接上 ApiClient 之后返回体真的可能失败，这组用例就是
+  // 当初两个 Provider 头部注释里承诺要补的那批。
+  //
+  // 对老人来说"转圈永远不停"比"报错"更糟：所以每条用例除了钉住 error 非空，
+  // 还要钉住 loading 一定回到 false（finally 复位），否则页面会一直假装在加载。
+  group('Provider 的 error 分支（真实网络之后第一次可达）', () {
+    test('TodayPlan 业务失败 success:false 时 error 非 null、loading 回 false',
+        () async {
+      final p = TodayPlanProvider(
+        api: ApiClient(client: mockBusinessFailureClient('查询失败')),
+      );
+
+      final futures = <Future<void>>[p.load()];
+      await Future.wait(futures);
+
+      expect(p.error, isA<ApiException>());
+      expect((p.error! as ApiException).message, contains('查询失败'));
+      expect(p.loading, isFalse);
+      expect(p.today, isNull);
+    });
+
+    test('TodayPlan 非 2xx 时 error 非 null、loading 回 false', () async {
+      final p = TodayPlanProvider(
+        api: ApiClient(client: mockErrorStatusClient(503)),
+      );
+
+      await p.load();
+
+      expect(p.error, isA<ApiException>()
+          .having((e) => e.statusCode, 'statusCode', 503));
+      expect(p.loading, isFalse);
+      expect(p.today, isNull);
+    });
+
+    test('Records 业务失败 success:false 时 error 非 null、loading 回 false',
+        () async {
+      final p = RecordsProvider(
+        api: ApiClient(client: mockBusinessFailureClient('记录查询失败')),
+      );
+
+      final futures = <Future<void>>[p.load()];
+      await Future.wait(futures);
+
+      expect(p.error, isA<ApiException>());
+      expect((p.error! as ApiException).message, contains('记录查询失败'));
+      expect(p.loading, isFalse);
+      expect(p.records, isEmpty);
+    });
+
+    test('Records 非 2xx 时 error 非 null、loading 回 false', () async {
+      final p = RecordsProvider(
+        api: ApiClient(client: mockErrorStatusClient(500)),
+      );
+
+      await p.load();
+
+      expect(p.error, isA<ApiException>()
+          .having((e) => e.statusCode, 'statusCode', 500));
+      expect(p.loading, isFalse);
+    });
+
+    // 重试（Task D 会加按钮）必须能清掉上一次的错误，否则老人重试成功后
+    // 页面还挂着上一轮的报错文案。
+    test('失败后重试成功：新一轮 load() 先清空 error，成功后 error 回到 null',
+        () async {
+      final p = TodayPlanProvider(
+        api: ApiClient(client: mockFlakyTodayPlanClient()),
+      );
+
+      await p.load();
+      expect(p.error, isNotNull);
+
+      final futures = <Future<void>>[p.load()];
+      expect(p.error, isNull, reason: '新一轮 load 开头必须把 error 清空');
+      await Future.wait(futures);
+      expect(p.error, isNull);
+      expect(p.today, isNotNull);
+    });
+  });
+
+  group('Provider.dispose() 的 http.Client 所有权', () {
+    test('注入的 client 不属于 Provider：dispose() 不得关掉它', () {
+      final client = _CloseRecordingClient();
+      final p = TodayPlanProvider(api: ApiClient(client: client));
+
+      p.dispose();
+
+      expect(client.isClosed, isFalse,
+          reason: 'client 是注入进来的，归调用方所有；从别人手里关掉它，'
+              '会让复用同一个 client 的别的调用方在半路上炸掉');
+    });
+
+    test('RecordsProvider 同样不关掉注入的 client', () {
+      final client = _CloseRecordingClient();
+      final p = RecordsProvider(api: ApiClient(client: client));
+
+      p.dispose();
+
+      expect(client.isClosed, isFalse);
+    });
+
+    // 自建的 client（`TodayPlanProvider()` 零参）必须被关掉，否则每开一次页面
+    // 就漏一个连接池。这一半只能间接验证：`http.Client` 没有可观测的关闭状态，
+    // 而 Provider 也没有暴露 `_api`，能钉住的就是"dispose 不抛"。
+    test('零参构造的 Provider dispose() 不抛异常（自建 client 被关掉）', () {
+      expect(() => TodayPlanProvider().dispose(), returnsNormally);
+      expect(() => RecordsProvider().dispose(), returnsNormally);
+    });
+  });
+}
+
+/// 记录自己有没有被 close 过的 MockClient。
+///
+/// `MockClient` 继承的 `BaseClient.close()` 是个空实现、不留痕迹，所以这里
+/// 覆写它把调用记下来，否则"Provider 有没有关掉 client"根本测不了。
+class _CloseRecordingClient extends http.BaseClient {
+  bool isClosed = false;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    if (isClosed) {
+      throw StateError('client 已经被 Provider 关掉了');
+    }
+    return http.StreamedResponse(
+      const Stream<List<int>>.empty(),
+      200,
+      request: request,
+    );
+  }
+
+  @override
+  void close() => isClosed = true;
 }
