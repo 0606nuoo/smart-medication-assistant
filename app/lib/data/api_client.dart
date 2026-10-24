@@ -15,12 +15,21 @@ class ApiClient {
 
   final http.Client _httpClient;
   final Duration _timeout;
+  final String _baseUrl;
 
   /// [timeout] 只为测试可注入（否则测试要么真等 15 秒，要么得引入
   /// `package:fake_async` 这个未声明的依赖）。生产代码一律用默认值。
-  ApiClient({http.Client? client, Duration? timeout})
+  ///
+  /// [baseUrl] 同理：默认取 [ApiConfig.baseUrl]（模拟器别名 `10.0.2.2`），
+  /// 生产代码一律不传。只有对接**真实后端**的集成测试需要指向
+  /// `http://127.0.0.1:8000`——那是宿主回环地址，不是模拟器别名。
+  /// 做成构造参数而不是改 [ApiConfig] 的编译期常量，是为了让
+  /// `android_config_test.dart` 那条"baseUrl 主机必须在明文豁免名单里"的
+  /// 护栏在集成测试运行时依然按生产值判定，不被测试参数悄悄改掉。
+  ApiClient({http.Client? client, Duration? timeout, String? baseUrl})
       : _httpClient = client ?? http.Client(),
-        _timeout = timeout ?? defaultTimeout;
+        _timeout = timeout ?? defaultTimeout,
+        _baseUrl = baseUrl ?? ApiConfig.baseUrl;
 
   Future<TodayPlan> fetchTodayPlan() async {
     final dynamic data = await _getEnvelopeData('/plans/today');
@@ -61,7 +70,7 @@ class ApiClient {
     final http.Response response;
     try {
       response = await _httpClient
-          .get(Uri.parse('${ApiConfig.baseUrl}$path'))
+          .get(Uri.parse('$_baseUrl$path'))
           .timeout(_timeout);
     } catch (_) {
       // SocketException / ClientException / TimeoutException 一律收敛成
