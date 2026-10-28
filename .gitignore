@@ -219,3 +219,6 @@ __marimo__/
 *.db
 # Superpowers plan scratch space
 .superpowers/
+
+#IDE
+.idea/
