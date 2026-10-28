@@ -7,8 +7,11 @@ const Map<String, dynamic> mockTodayPlanJson = {
     'status': 'pending',
     'medicines': [
       {'medicine_id': 1, 'name': 'A类药物', 'count': 1},
-      // 下面这条刻意带 note:api_design.md 的 /plans/today 示例省略了该字段,
-      // 真实接口是有的(见 POST /plans),这里用它跑通 Medicine.note 可选分支。
+      // 下面这条刻意带 note,用来跑通 Medicine.note 的可选分支。
+      // 注意:真实后端的 /plans/today **不返回** note(实测 2026-10-24,
+      // 响应里只有 medicine_id / name / count),只有 GET /plans/{id} 才带它。
+      // 这里保留该字段是为了让可选分支在开发期真正被跑到,不是声称
+      // /plans/today 会返回它。
       {'medicine_id': 2, 'name': 'B类药物', 'count': 2, 'note': '饭后'},
     ],
   },

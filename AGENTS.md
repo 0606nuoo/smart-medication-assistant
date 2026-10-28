@@ -1,7 +1,7 @@
 # AGENTS.md
 
 智能服药助手：Flutter App (Dart) + FastAPI (Python) + SQLite + AI 视觉模块。
-当前仓库只有后端实现可用；`app/` 与 `ai/` 目录是占位 README，无代码。
+后端与 Flutter 客户端均已可用；`ai/`（AI 视觉模块）仍是占位 README，无代码。
 
 ## 仓库结构
 
@@ -9,8 +9,14 @@
   - `main.py` — API 路由、Pydantic 模型
   - `database.py` — SQLite 连接、DDL、内联迁移
   - `tests/test_api.py` — 唯一测试模块
-- `docs/` — `api_design.md`（接口契约）、`page_design.md`、`requirements.md`
-- `app/` — Flutter 端占位（计划中）
+- `docs/` — `api_design.md`（接口契约）、`page_design.md`、`requirements.md`、`superpowers/`（设计与实施计划）
+- `app/` — Flutter 客户端（Android-only，fvm 锁 3.47.6）
+  - `lib/models/` — 数据模型与状态枚举，字段对应 `docs/api_design.md`
+  - `lib/data/` — `ApiClient`（真实 HTTP）与 `data/mock/`（const 假数据）
+  - `lib/state/` — 两个 Provider，**公开表面只有 `load()` + 四个 getter**
+  - `lib/pages/` — 3 个底部 tab 页 + 3 个 push 页
+  - `lib/theme/` — Material 3 主题，全局字号 ×1.5、按钮 64×64 dp
+  - `test/` — widget / 单元测试；`test/live_backend_test.dart` 默认跳过，需真实后端
 - `ai/` — AI 视觉模块占位（计划中）
 
 ## 开发命令
@@ -49,6 +55,18 @@ Windows PowerShell 下，如果使用已有 `.venv` 但尚未激活，可直接�
 
 如果 API 测试仍在启动阶段失败，检查本地套接字权限；沙箱可能阻塞 Windows asyncio 初始化所需的回环连接。在获准的执行环境重跑后再判断接口是否失败，不要为绕过环境限制改成连接现有数据库。
 
+Flutter 端的命令一律在 `app/` 下执行，并且**必须以 `fvm flutter` 开头**（fvm 锁 Flutter 3.47.6；裸 `flutter` 会用错版本）：
+
+```bash
+cd app
+fvm flutter pub get
+fvm flutter test          # 默认 hermetic；真后端集成测试默认跳过
+fvm flutter analyze
+fvm flutter build apk --debug
+```
+
+`app/test/live_backend_test.dart` 是唯一对着真后端跑的测试，默认 `skip`（依赖外部进程的套件不是套件）。开启方式见该文件头部。
+
 ## 关键陷阱
 
 - **首次导入或重新加载应用会触发 DB 初始化。** `main.py` 在模块顶层调用 `init_db()`，可创建数据库、执行迁移及回填旧记录。测试必须先用 `unittest.mock.patch.object(database, "DB_PATH", ...)` 指向临时文件，再导入 `backend.main`；不要在未 patch 时直接导入应用。
@@ -56,9 +74,38 @@ Windows PowerShell 下，如果使用已有 `.venv` 但尚未激活，可直接�
 - **开发服务器的 `--reload` 可能再次执行初始化。** 修改 Python 文件时，运行中的服务可能重载并对现有数据库执行迁移。区分“测试连接指向临时库”和“开发服务仍在使用现有库”，不要仅凭前者宣称现有数据库未变化。
 - **测试时间通过 `patch.object(main, "datetime", FixedDatetime)` 冻结**（固定到 2026-10-07 12:00，不随实际日期变化）。`main.py` 内继续使用 `datetime.now()`：这里引用的模块全局 `datetime` 正是被 patch 的对象。其他模块独立导入的 `datetime` 不受该 patch 影响，提取时钟逻辑时需要同步调整测试。
 - **测试启动真实 uvicorn 服务器**（端口 0，系统分配），通过 `urllib.request` 发 HTTP 请求。**不是** `fastapi.testclient.TestClient`。
-- **`app/` 与 `ai/` 暂时为空 README**，不要在它们下面创建无意义的脚手架，除非任务明确要求。
+- **`ai/` 暂时为空 README**，不要在它下面创建无意义的脚手架，除非任务明确要求。（`app/` 已有完整 Flutter 工程，见「仓库结构」。）
 - **没有 CI 配置、没有 pre-commit、没有 lint/format 工具配置**——不要假设存在这些。
 - **没有远程子模块、`.env` 示例、Dockerfile**——本地开发就是直接 `pip install` + `uvicorn`。
+
+## 本机环境注意事项
+
+这些是**机器级**的坑，不在仓库里，但会让第一次构建/启动的人白花几十分钟。按需查看，不必每次都读。
+
+- **`pip install` 在 PEP 668 系统上会被拒。** Arch 等发行版把系统 Python 标记为 `externally-managed-environment`，`python -m pip install fastapi uvicorn pydantic` 会直接失败。改用虚拟环境：
+
+  ```bash
+  python3 -m venv .venv && .venv/bin/python -m pip install fastapi uvicorn pydantic
+  ```
+
+- **Gradle 发行包要绕开 GitHub。** `services.gradle.org` 会 307 跳转到 GitHub，而 GitHub 在部分网络下不可达（表现为下载卡住、`.part` 文件不增长）。解法是**预置**到 wrapper 缓存目录，而不是改仓库里的 `gradle-wrapper.properties`——仓库里必须保持官方 URL，否则其他开发者会拉到镜像上的东西：
+
+  ```bash
+  D=~/.gradle/wrapper/dists/gradle-9.3.1-all/<hash>
+  curl -L -o "$D/gradle-9.3.1-all.zip" <镜像地址>
+  # 删掉同目录下的 .part 和 .lck，让 wrapper 自己校验并解压
+  ```
+
+- **构建卡死（机器 99% 空闲、零下载、永不结束）时，怀疑 Kotlin 编译守护进程的握手。** 症状：Gradle 的 worker 线程 park 在 `DefaultBuildControllers.awaitCompletion` 的 latch 上，Kotlin 守护进程在 `ServerSocket.accept` 等连接，两边碰不上头。解法是让编译在 Gradle 自己的 JVM 里进行（**机器级配置，不进仓库**）：
+
+  ```bash
+  # ~/.gradle/gradle.properties
+  kotlin.compiler.execution.strategy=in-process
+  ```
+
+  实测同一台机器上，从"无限等待"变成 8.2 秒。
+
+- **跑起来看看**的完整流程（模拟器 + 临时库后端 + `fvm flutter run`）见 `.claude/skills/run-app/SKILL.md`。
 
 ## 测试结构提示
 

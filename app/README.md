@@ -28,39 +28,64 @@ fvm flutter build apk --debug
 fvm flutter test
 ```
 
+`test/live_backend_test.dart` 是唯一对着**真后端**跑的测试，默认 `skip`
+（依赖外部进程的套件不是套件）。开启方式见该文件头部。
+
+想在本机把 App 跑起来看看（模拟器 + 临时库后端 + `fvm flutter run`），流程见
+仓库根的 `.claude/skills/run-app/SKILL.md`。
+
 ### 目录约定
 
 - `lib/models/` — 5 个数据模型 + 2 个状态枚举，字段与 `docs/api_design.md` 一一对应
-- `lib/data/` — `ApiClient`（本轮为空壳）与 `data/mock/` 下的 const mock 数据
+- `lib/data/` — `ApiClient`（真 HTTP）与 `data/mock/` 下的 const mock 数据
 - `lib/state/` — `TodayPlanProvider` / `RecordsProvider`，**只暴露 `load()`**
 - `lib/pages/` — 3 个底部 tab 页 + 3 个 push 页
 - `lib/theme/` — 主题（字号缩放走 `Typography.copyWith`，注意不要额外传 `textTheme:`，见 spec §5.2）
 
+## 接入真实后端（只读路径，2026-10-14）
+
+设计与实施记录见 `../docs/superpowers/specs/2026-10-14-flutter-backend-wiring-design.md` 与
+`../docs/superpowers/plans/2026-10-14-flutter-backend-wiring.md`。
+
 ### 当前状态
 
-本轮只交付脚手架。6 个页面都是占位实现，**未对接真实后端**：`ApiClient` 的方法抛
-`UnimplementedError`，页面读的是 `lib/data/mock/` 里的假数据。下一轮以 TDD 方式接入业务。
+**只读路径已接通真实后端**：`ApiClient` 真的发 HTTP 请求，接了
+`GET /plans/today` 与 `GET /records` 两个接口；两个 Provider 走 `ApiClient`，
+页面渲染的是真实数据，不再读 `lib/data/mock/` 里的假数据。
+
+- 所有失败路径（网络不通、超时、HTTP 非 2xx、`success:false`、JSON 解不开、
+  payload 畸形）都收敛成 `ApiException`，页面只 catch 这一种类型
+- 页面区分三态：**加载中 > 加载失败 > 内容**。加载失败时显示失败原因 + 「重试」
+  按钮，**不会**把"没取到"说成「今日无服药计划」/「暂无记录」
+- `lib/data/mock/` 下的 mock 数据**仍然保留**，作为纯函数的测试夹具（模型解析、
+  页面渲染），不再作为运行时数据源
+
+**写路径仍未接**：`POST /plans`、`PUT /plans/{id}`、`DELETE /plans/{id}`、
+`POST /records/confirm`、`POST /records/snooze` 都没有对应的客户端方法与 UI。
+「确认服药」「延后提醒」按钮目前不产生任何后端写入。
 
 已知待办：
 
-- `ApiConfig.baseUrl = 'http://10.0.2.2:8000'` 有**三个**独立问题，只解决地址一个都不解决：
+- ~~`ApiConfig.baseUrl` 的三个独立问题~~ **已解决前两个**：
   1. 该地址仅 Android 模拟器可达，真机需改成宿主机局域网 IP；
-  2. **release 构建压根没有网络权限**：`android/app/src/main/AndroidManifest.xml` 里
-     没有 `<uses-permission android:name="android.permission.INTERNET"/>`，只有
-     `src/debug/` 和 `src/profile/` 那两份声明了它。**已用真实产物确认**：
-     `aapt2 dump badging` 读 release APK 只有 `DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`，
-     而 debug APK 有 INTERNET。接真实后端前必须先把这条加进 main manifest。
-  3. 协议是**明文 HTTP**，而 main manifest 既没有 `usesCleartextTraffic`，
-     也没有 `network_security_config.xml`。Android 9（API 28）起默认禁止明文流量，
-     即使有了权限，`ApiClient` 也会抛 cleartext-blocked 的 `SocketException`。
-     必须同时决定走明文（加 `network_security_config.xml` 放行调试域名）还是直接上 HTTPS。
+  2. ~~release 构建没有网络权限~~ **已修**：`<uses-permission
+     android:name="android.permission.INTERNET"/>` 已加进
+     `android/app/src/main/AndroidManifest.xml`，并用 `aapt2 dump badging` 实测
+     确认 release APK 带上了该权限；
+  3. ~~明文 HTTP 被 Android 9+ 拦截~~ **已修**：新增
+     `android/app/src/main/res/xml/network_security_config.xml`，`base-config`
+     **默认拒绝**明文，只对 `10.0.2.2` / `localhost` / `127.0.0.1` 开
+     `domain-config`。**没有**用全局 `usesCleartextTraffic="true"`——那个属性
+     会跟着发布包出厂。
+     真机调试改用局域网 IP 时，明文豁免名单要同步加上该 IP。
 - 界面文案已全部硬编码中文；`MaterialApp` 未声明 zh locale（缺 `flutter_localizations`），
   所以 **Material 自带的文案**（日期/时间选择器、粘贴提示、超出文本菜单等）在中文系统下
   仍显示英文。补本地化需先解决 `flutter_localizations` 把 `intl` 钉在 `^0.20.3`、
   而本项目声明 `^0.19.0` 的版本冲突（`app.dart` 顶部有完整说明）。
   注意依赖不止 `RefreshIndicator`：`SnackBar` 与 `TextFormField` 同样依赖
   `MaterialLocalizations`，将来加 locale 时三个都要覆盖到。
-- `intl` 依赖目前无人引用（接入真实数据时需要）
+- `intl` 依赖目前仍无人引用（接真实数据后依然没用到——后端返回的日期/时间已是
+  `YYYY-MM-DD` / `HH:MM` 字符串，解析层不需要 `DateFormat`）
 - release 签名未配置：`build.gradle.kts` 的 `release` 块借用 debug 密钥。
   **已用真实产物确认**：`apksigner verify` 读 release APK 得到
   `CN=Android Debug`——debug 密钥是公开的，任何人都能签出同包名的更新覆盖安装，
