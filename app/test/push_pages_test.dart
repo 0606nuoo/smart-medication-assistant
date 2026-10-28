@@ -30,13 +30,27 @@ void main() {
     }
   });
 
-  testWidgets('ReminderPage 显示计划编号与三个动作按钮', (tester) async {
-    await tester.pumpWidget(const MaterialApp(home: ReminderPage(planId: 3)));
+  // 顶部那行标题:有计划名就显示"名字 + 时点"。
+  //
+  // 之前这里显示的是「现在是 计划 #3」——接上真实后端之后 planId 变成数据库
+  // 里的真实行号,把它摆给老年用户毫无意义(测试也顺带钉住"拿不到名字时
+  // 退回编号"这条兜底)。
+  testWidgets('ReminderPage 显示计划名称与时点,而不是数据库行号', (tester) async {
+    await tester.pumpWidget(const MaterialApp(
+      home: ReminderPage(planId: 3, planTitle: '晚间服药', planTime: '20:00'),
+    ));
     await tester.pumpAndSettle();
-    expect(find.text('现在是 计划 #3'), findsOneWidget);
+    expect(find.text('现在是 晚间服药 20:00'), findsOneWidget);
+    expect(find.text('现在是 计划 #3'), findsNothing);
     expect(find.text('已服用'), findsOneWidget);
     expect(find.text('10分钟后提醒'), findsOneWidget);
     expect(find.text('拍照核对'), findsOneWidget);
+  });
+
+  testWidgets('ReminderPage 拿不到计划名时退回显示计划编号', (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: ReminderPage(planId: 3)));
+    await tester.pumpAndSettle();
+    expect(find.text('现在是 计划 #3'), findsOneWidget);
   });
 
   testWidgets('ReminderPage "拍照核对" 打开同一 planId 的 VerifyImagePage', (tester) async {

@@ -29,8 +29,9 @@ class RecordsPage extends StatelessWidget {
     return Scaffold(
       appBar: AppBar(title: const Text('服药记录')),
       body: RefreshIndicator(
-        // 同 HomePage:当前 mock 内容比视口短,maxScrollExtent 为 0,
-        // 这颗下拉刷新实际点不动;接上真实数据后自然复活。
+        // 同 HomePage:内容比视口短时 maxScrollExtent 为 0,这颗下拉刷新点不动。
+        // 也就是说"已经加载成功之后没有重新拉数据的入口"(没有轮询,切 tab
+        // 也不会重新请求)。已知待办,不是本轮范围。
         onRefresh: () => context.read<RecordsProvider>().load(),
         child: ListView(
           padding: const EdgeInsets.all(16),

@@ -27,6 +27,10 @@ class RecordsProvider extends ChangeNotifier {
   /// dispose() 之后就不再 notify 了。见 [_notify] 与 [load]。
   bool _disposed = false;
 
+  /// 递增的请求序号,理由见 TodayPlanProvider._requestSeq：两次 load 重叠时,
+  /// 只有最新那次请求能改状态。
+  int _requestSeq = 0;
+
   List<RecordsGroup> get records => _records;
   bool get loading => _loading;
 
@@ -45,17 +49,25 @@ class RecordsProvider extends ChangeNotifier {
     _loading = true;
     _error = null;
     _notify();
+    // 本次请求的序号,理由见 TodayPlanProvider.load。
+    final int token = ++_requestSeq;
     try {
-      _records = await _api.fetchRecords();
+      final List<RecordsGroup> data = await _api.fetchRecords();
+      if (_disposed || token != _requestSeq) return;
+      _records = data;
     } on ApiException catch (e) {
       // 只 catch ApiException：ApiClient 已把传输失败、超时、非 2xx、
       // success:false、JSON 解析失败、数据结构不合法全部收敛成这一种。
       // 漏出去的类型只可能是代码 bug，不该拿它的一句英文去糊弄老人。
+      if (_disposed || token != _requestSeq) return;
       _error = e;
     } finally {
-      _loading = false;
-      // dispose() 可能正好发生在上面那个 `await` 还在飞的时候。
-      _notify();
+      // 只有最新那次请求能复位 _loading。
+      if (!_disposed && token == _requestSeq) {
+        _loading = false;
+        // dispose() 可能正好发生在上面那个 `await` 还在飞的时候。
+        _notify();
+      }
     }
   }
 

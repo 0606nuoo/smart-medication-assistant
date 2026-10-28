@@ -1,7 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/testing.dart';
 import 'package:provider/provider.dart';
+import 'package:smart_medication_assistant/data/api_client.dart';
 import 'package:smart_medication_assistant/data/api_exception.dart';
+import 'package:smart_medication_assistant/data/mock/mock_today_plan.dart';
 import 'package:smart_medication_assistant/models/records_group.dart';
 import 'package:smart_medication_assistant/models/today_plan.dart';
 import 'package:smart_medication_assistant/pages/home_page.dart';
@@ -97,8 +102,8 @@ void main() {
   // mock 数据永远非空,所以"空"分支只能用 getter 覆写的测试替身来驱动。
   //
   // 冷启动那一帧用真实的 `..load()` 驱动:`load()` 同步把 loading 置 true、
-  // 再 await 50ms 才填数据,所以只 pump 不 settle 就能稳定停在"正在加载"那一帧,
-  // 不需要造假 provider,也不会依赖计时。
+  // 再 await mockApiLatency(20ms)才填数据,所以只 pump 不 settle 就能稳定停在
+  // "正在加载"那一帧,不需要造假 provider,也不会依赖计时。
   testWidgets('HomePage 冷启动那一帧显示"加载中…"而不是"今日无服药计划"', (tester) async {
     await tester.pumpWidget(_wrap(const HomePage()));
     await tester.pump(); // 不 settle:停在 loading == true / today == null
@@ -211,6 +216,72 @@ void main() {
     await tester.pumpAndSettle();
     // 断言的是**可观察效果**(真的又拉了一次),不是"按钮存在"。
     expect(provider.loadCount, 1);
+  });
+
+  // 连点两下"重试"必须只发出一条请求。
+  //
+  // 页面上的 `_retry` 有一道 `if (provider.loading) return;` 的闸。删掉它，
+  // 整套测试依然全绿——这道闸当时没有任何测试钉住。闸本身是有必要的:
+  // `ApiClient` 的 `.timeout()` 只放弃等待、**不取消**底层请求,坏网络上
+  // 每多点一下,客户端里就多挂一条没人管的请求。
+  //
+  // 这里用**真实的 Provider**(不是覆写 `load()` 的假 Provider),这样
+  // `loading` 的同步置位、请求计数、闸门全都走的是生产代码路径。
+  testWidgets('连点两下"重试"不会叠出第二个请求', (tester) async {
+    final paths = <String>[];
+    // 第二条请求挂住不返回,模拟坏网络:请求发出去了,但迟迟没回。
+    final gate = Completer<void>();
+    final client = MockClient((request) async {
+      paths.add(request.url.path);
+      if (paths.length == 1) {
+        // 第一次返回业务失败,让页面进入错误态、「重试」按钮出现。
+        await Future<void>.delayed(mockApiLatency);
+        return jsonResponse(
+          {
+            'success': false,
+            'message': '网络连接失败，请检查网络后重试',
+            'data': null,
+          },
+          200,
+        );
+      }
+      await gate.future;
+      return jsonResponse(
+        {'success': true, 'message': '获取成功', 'data': mockTodayPlanJson},
+        200,
+      );
+    });
+    final provider = TodayPlanProvider(api: ApiClient(client: client));
+
+    await tester.pumpWidget(MultiProvider(
+      providers: [
+        ChangeNotifierProvider<TodayPlanProvider>.value(value: provider),
+        ChangeNotifierProvider(create: (_) => mockRecordsProvider()..load()),
+      ],
+      child: const MaterialApp(home: HomePage()),
+    ));
+
+    // 不 await:widget 测试的假时钟不会自己走,await 会直接死锁。
+    provider.load();
+    await tester.pumpAndSettle();
+    expect(find.text('重试'), findsOneWidget);
+    expect(paths.length, 1);
+
+    // 两次点击之间**不 pump**:按钮还在树上,onPressed 会被调两次。
+    // 这正是真人手抖时发生的事——两下点得太快,界面还没来得及重建。
+    await tester.tap(find.text('重试'));
+    await tester.tap(find.text('重试'));
+    // 只能 pump,不能 settle:请求挂着不回来,加载态的转圈动画永不停止。
+    await tester.pump();
+
+    expect(paths.length, 2,
+        reason: '连点两下"重试"只能发出一条请求;'
+            'ApiClient 的 .timeout() 不取消底层请求,多发一条就多挂一条。');
+
+    // 收尾:把挂着的请求放行。否则 ApiClient 里 `.timeout()` 建的那个 15 秒
+    // 定时器会一直挂着,测试框架会以"还有定时器没跑完"判失败。
+    gate.complete();
+    await tester.pumpAndSettle();
   });
 
   testWidgets('加载中时即使上一次失败过,也不显示错误态', (tester) async {

@@ -33,8 +33,11 @@ class HomePage extends StatelessWidget {
     return Scaffold(
       appBar: AppBar(title: const Text('智能服药助手')),
       body: RefreshIndicator(
-        // 当前 mock 的内容高 ~715px < 视口,maxScrollExtent 为 0,永远过不了
-        // overscroll 阈值,这颗下拉刷新实际是死的;接上真实数据后自然复活。
+        // 下拉刷新在内容不够一屏时点不动：maxScrollExtent 为 0,过不了 overscroll
+        // 阈值。接上真实数据后列表通常还是不够长——也就是说**"已经加载成功
+        // 之后没有任何办法重新拉数据"**(没有轮询,切 tab 也不会重新请求:
+        // 页面在 IndexedStack 里,Provider 只在构造时 load 一次)。
+        // 这是已知待办,不是本轮范围。
         onRefresh: () => context.read<TodayPlanProvider>().load(),
         child: ListView(
           padding: const EdgeInsets.all(16),
@@ -168,7 +171,11 @@ class _NextPlanCard extends StatelessWidget {
               onPressed: () {
                 Navigator.of(context).push(
                   MaterialPageRoute(
-                    builder: (_) => ReminderPage(planId: next.planId),
+                    builder: (_) => ReminderPage(
+                      planId: next.planId,
+                      planTitle: next.title,
+                      planTime: next.time,
+                    ),
                   ),
                 );
               },

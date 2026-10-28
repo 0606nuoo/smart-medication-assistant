@@ -4,7 +4,21 @@ import 'verify_image_page.dart';
 
 class ReminderPage extends StatelessWidget {
   final int planId;
-  const ReminderPage({super.key, required this.planId});
+
+  /// 计划名称。第二轮之前这里显示的是「计划 #$planId」——接上真实后端之后,
+  /// `planId` 变成了数据库里的真实行号,把它摆给老年用户毫无意义。
+  /// 拿不到名字时(理论上拿不到,首页一定有)退回显示计划编号。
+  final String? planTitle;
+
+  /// 服药时点,例如 "20:00"。有名字时一并显示,老人看的是"几点该吃药"。
+  final String? planTime;
+
+  const ReminderPage({
+    super.key,
+    required this.planId,
+    this.planTitle,
+    this.planTime,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -24,7 +38,7 @@ class ReminderPage extends StatelessWidget {
             children: [
               const SizedBox(height: 24),
               Text(
-                '现在是 计划 #$planId',
+                _headline(),
                 style: text.titleLarge,
                 textAlign: TextAlign.center,
               ),
@@ -69,5 +83,21 @@ class ReminderPage extends StatelessWidget {
         ),
       ),
     );
+  }
+
+  /// 顶部那行标题。
+  ///
+  /// 有计划名就显示"名字 + 时点"(老人关心的是几点吃哪味药),
+  /// 拿不到名字才退回计划编号——但**不**把数据库行号当成主要内容。
+  String _headline() {
+    final title = planTitle;
+    if (title == null || title.isEmpty) {
+      return '现在是 计划 #$planId';
+    }
+    final time = planTime;
+    if (time == null || time.isEmpty) {
+      return '现在是 $title';
+    }
+    return '现在是 $title $time';
   }
 }

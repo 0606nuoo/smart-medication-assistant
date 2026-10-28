@@ -22,6 +22,30 @@ String stripXmlComments(String xml) =>
 /// 的明文通道交给了不该有的目标。
 const Set<String> devCleartextHosts = {'10.0.2.2', 'localhost', '127.0.0.1'};
 
+/// 收集**所有** `<domain-config cleartextTrafficPermitted="true">` 块里的域名。
+///
+/// 早期版本这里用的是 `firstMatch`，也就是只看**第一个**明文豁免块。实测过：
+/// 再往配置文件里加一个明文块（哪怕放的是 `evil.example.com`），整套测试照样
+/// 全绿。而"再加一个块来放生产域名"恰恰是最自然的升级路径——等于给明文留了
+/// 一扇后门，护栏却还是绿的。
+///
+/// 所以这里必须把所有明文块的域名**并起来**再看：任何一个块里多出预期之外的
+/// 主机，整条断言就该红。
+Set<String> cleartextExemptHosts(String config) {
+  final hosts = <String>{};
+  for (final block in RegExp(
+    r'<domain-config\b[^>]*cleartextTrafficPermitted="true"[^>]*>'
+    r'([\s\S]*?)</domain-config>',
+  ).allMatches(config)) {
+    hosts.addAll(
+      RegExp(r'<domain\b[^>]*>([^<]*)</domain>')
+          .allMatches(block.group(1)!)
+          .map((m) => m.group(1)!.trim()),
+    );
+  }
+  return hosts;
+}
+
 void main() {
   // `flutter test` 的工作目录是 app/。
   final manifest = File(
@@ -70,24 +94,20 @@ void main() {
       // 豁免必须是"一个非空的、显式允许明文的 domain-config"。
       // 只断言 base-config 是不够的：把 domain-config 整块删掉，本地联调全断，
       // 而没有任何断言会响。
-      final cleartextBlock = RegExp(
-        r'<domain-config\b[^>]*cleartextTrafficPermitted="true"[^>]*>'
-        r'([\s\S]*?)</domain-config>',
-      ).firstMatch(config);
-
       expect(
-        cleartextBlock,
-        isNotNull,
+        RegExp(
+          r'<domain-config\b[^>]*cleartextTrafficPermitted="true"',
+        ).allMatches(config),
+        isNotEmpty,
         reason:
             '没有找到 <domain-config cleartextTrafficPermitted="true"> 块。'
             '开发期后端是明文 http（见 ApiConfig.baseUrl），'
             '缺了豁免块 Android 9+ 会拒绝所有请求，本地根本连不上。',
       );
 
-      final domains = RegExp(r'<domain\b[^>]*>([^<]*)</domain>')
-          .allMatches(cleartextBlock!.group(1)!)
-          .map((m) => m.group(1)!.trim())
-          .toSet();
+      // 注意是**所有**明文块的并集，不是第一个块——见 cleartextExemptHosts
+      // 的注释：多一个明文块就多一扇后门，只看第一个块等于没看。
+      final domains = cleartextExemptHosts(config);
 
       expect(
         domains.isNotEmpty,
@@ -98,6 +118,8 @@ void main() {
       // 关键的一条：豁免名单必须恰好是三个开发期回环地址。
       // 往里加任何东西（哪怕"只是临时加一个内网 IP"）都会在这里变红，
       // 这正是这服药 App 最不能悄悄发生的事。
+      // 注意这条覆盖的是**所有**明文块的并集：新加一个明文块来放生产域名，
+      // 同样会在这里变红——这正是它该有的行为。
       expect(
         domains.difference(devCleartextHosts),
         isEmpty,
@@ -107,7 +129,7 @@ void main() {
             '服药 App 的数据不该走明文，往这个块里加主机等于把明文通道'
             '永久留在 release 包里。'
             '生产域名请走 HTTPS（加进 base-config 或证书固定），'
-            '不要加进这个 cleartext 块；'
+            '不要加进 cleartext 块；'
             '确实需要某个主机走明文时，请连同理由一起改这条测试。',
       );
 
@@ -155,17 +177,33 @@ void main() {
       );
     });
 
+    // 这一条不读真实配置文件，只喂一段**合成**的 XML。
+    //
+    // 它钉的是 cleartextExemptHosts 自己的行为：只认第一个明文块是不够的——
+    // "再加一个块来放生产域名"是最自然的升级路径，等于给明文留了后门而
+    // 护栏还是绿的。这里用合成字符串验证，不去动真正的 manifest。
+    test('第二个明文块里的主机也会被抓出来', () {
+      const synthetic = '''
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">10.0.2.2</domain>
+    </domain-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">not-in-allowlist.example</domain>
+    </domain-config>
+</network-security-config>
+''';
+      final hosts = cleartextExemptHosts(stripXmlComments(synthetic));
+      expect(hosts, contains('not-in-allowlist.example'),
+          reason: '只认第一个明文块就等于给明文留了后门');
+      expect(hosts.difference(devCleartextHosts), isNotEmpty,
+          reason: '第二个块里的主机必须让"豁免名单恰好是三个开发地址"这条断言变红');
+    });
+
     test('ApiConfig.baseUrl 的主机必须在明文豁免名单里', () {
       final config = stripXmlComments(networkSecurityConfig.readAsStringSync());
-      final block = RegExp(
-        r'<domain-config\b[^>]*cleartextTrafficPermitted="true"[^>]*>'
-        r'([\s\S]*?)</domain-config>',
-      ).firstMatch(config);
-
-      final exempt = RegExp(r'<domain\b[^>]*>([^<]*)</domain>')
-          .allMatches(block?.group(1) ?? '')
-          .map((m) => m.group(1)!.trim())
-          .toSet();
+      final exempt = cleartextExemptHosts(config);
 
       final host = Uri.parse(ApiConfig.baseUrl).host;
 

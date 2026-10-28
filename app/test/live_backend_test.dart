@@ -17,16 +17,28 @@ import 'package:smart_medication_assistant/models/medication_record.dart';
 /// ## 怎么启用
 ///
 /// ```bash
-/// # 1) 起后端（临时库，别用 backend/medication.db）
+/// # 1) 起后端（**必须是临时库**，见下面的警告）
 /// # 2) 跑测试：
 /// SMA_LIVE_BACKEND=1 fvm flutter test test/live_backend_test.dart
 /// ```
 ///
 /// 可选环境变量：
 ///
-/// - `SMA_LIVE_BACKEND=1`：打开这个开关。取值 `1` / `true` / `yes` 都算开。
+/// - `SMA_LIVE_BACKEND=1`：打开这个开关。取值 `1` / `true` / `yes` / `on`
+///   都算开（大小写不敏感）。
 /// - `SMA_LIVE_BACKEND_BASE_URL`：后端地址，默认 `http://127.0.0.1:8000`
 ///   （宿主回环；模拟器里的 `10.0.2.2` 在宿主机上是不通的）。
+///
+/// ### ⚠️ 只对**临时库**的后端跑这个测试
+///
+/// 默认地址 `http://127.0.0.1:8000` 恰恰**就是**开发服务器的地址，而开发
+/// 服务器用的是仓库里的 `backend/medication.db`。这个测试会建计划、确认服药，
+/// 也就是**往真库里写数据**。而且它清不干净：后端没有 `DELETE /records`，
+/// 删除计划只是把 `records.plan_id` 置空（`ON DELETE SET NULL`），那条
+/// 「记录校验计划」的记录会永远留在 `GET /records` 里。
+///
+/// 所以：**先用临时库起后端**（见 `.claude/skills/run-app/SKILL.md`），
+/// 再跑这个测试。
 ///
 /// **默认跳过**是有意的：依赖外部进程的套件不是套件。CI 和普通开发者跑
 /// `fvm flutter test` 时，后端不一定在跑，这个文件必须安静地跳过。
@@ -49,9 +61,14 @@ const String _enableVar = 'SMA_LIVE_BACKEND';
 const String _baseUrlVar = 'SMA_LIVE_BACKEND_BASE_URL';
 
 /// 是否打开了"打真实后端"的开关。
+///
+/// 取值一律**先转小写**再比：`SMA_LIVE_BACKEND=True` / `Yes` / `ON` 这些
+/// 写法很常见，而大小写敏感会让整套文件静悄悄地跳过——`flutter test` 照样
+/// 打印一片绿，只是那几行 `~` 意味着"一条真实断言都没跑"。开着开关却
+/// 什么都没验，比没开更危险。
 bool get _liveEnabled {
-  final String? value = Platform.environment[_enableVar];
-  return value == '1' || value == 'true' || value == 'yes';
+  final String? value = Platform.environment[_enableVar]?.trim().toLowerCase();
+  return value == '1' || value == 'true' || value == 'yes' || value == 'on';
 }
 
 /// 后端地址。宿主上跑就用回环地址，别用模拟器别名。
@@ -301,6 +318,9 @@ void main() {
         expect(parsed.time, '21:47');
         expect(parsed.status, MedicationRecordStatus.completed);
       } finally {
+        // 删掉计划：记录会被置空 plan_id 但**保留**（后端没有 DELETE /records）。
+        // 那条「记录校验计划」会留在 GET /records 里 —— 这是没有删除接口时的
+        // 固有限制，只能靠"只对临时库跑"来兜住。
         await client.delete(Uri.parse('$_baseUrl/plans/$planId'));
         api.close();
       }

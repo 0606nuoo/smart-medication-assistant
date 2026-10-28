@@ -1,13 +1,26 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:smart_medication_assistant/data/api_client.dart';
 import 'package:smart_medication_assistant/data/api_exception.dart';
+import 'package:smart_medication_assistant/data/mock/mock_today_plan.dart';
 import 'package:smart_medication_assistant/models/medication_plan.dart';
 import 'package:smart_medication_assistant/models/medication_record.dart';
 import 'package:smart_medication_assistant/state/records_provider.dart';
 import 'package:smart_medication_assistant/state/today_plan_provider.dart';
 
 import 'support/mock_api.dart';
+
+/// 一份合法但日期不同的今日计划。
+///
+/// 复用真 fixture，只换 `date`——这样"哪一次请求的数据留下来了"可以直接
+/// 从 `today.date` 上读出来，不用去比对整棵 JSON。
+Map<String, dynamic> _planOn(String date) => {
+      ...mockTodayPlanJson,
+      'date': date,
+    };
 
 void main() {
   group('TodayPlanProvider', () {
@@ -237,6 +250,56 @@ void main() {
     test('零参构造的 Provider dispose() 不抛异常（自建 client 被关掉）', () {
       expect(() => TodayPlanProvider().dispose(), returnsNormally);
       expect(() => RecordsProvider().dispose(), returnsNormally);
+    });
+  });
+
+  // 两次 load() 重叠时，旧的那次完全可能比新的那次更晚返回。
+  //
+  // 没有请求序号的话，旧请求会用自己那份**过期**的数据覆盖新请求的数据，
+  // 而它的 `finally` 还会把 `_loading` 提前置回 false（此时新请求还在飞）——
+  // 页面于是提前退出加载态，掉进"既没在加载、也没报错、却仍然没有数据"。
+  //
+  // 这条路径今天够不着（重试按钮挡连点、下拉刷新点不动），但它和那条闸门是
+  // 同一类问题，所以把规则写死并钉住。
+  group('重叠的 load()：只有最新一次能改状态', () {
+    test('旧请求晚返回时不得覆盖新请求的数据', () async {
+      final firstGate = Completer<void>();
+      final secondGate = Completer<void>();
+      var call = 0;
+      final client = MockClient((request) async {
+        call++;
+        if (call == 1) {
+          await firstGate.future;
+          return jsonResponse(
+            {'success': true, 'message': '获取成功', 'data': _planOn('旧日期')},
+            200,
+          );
+        }
+        await secondGate.future;
+        return jsonResponse(
+          {'success': true, 'message': '获取成功', 'data': _planOn('新日期')},
+          200,
+        );
+      });
+      final p = TodayPlanProvider(api: ApiClient(client: client));
+
+      // 两次 load 叠在一起：先发的那条被 gate 住，后发的先回来。
+      final Future<void> first = p.load();
+      final Future<void> second = p.load();
+      expect(p.loading, isTrue);
+
+      secondGate.complete();
+      await second;
+      expect(p.today!.date, '新日期');
+      expect(p.loading, isFalse);
+
+      // 现在让**旧**的那条回来。它已经没有资格改状态了。
+      firstGate.complete();
+      await first;
+
+      expect(p.today!.date, '新日期',
+          reason: '过期请求的结果不得覆盖最新一次请求的数据');
+      expect(p.loading, isFalse);
     });
   });
 

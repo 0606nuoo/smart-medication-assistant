@@ -32,20 +32,24 @@ void main() {
       expect(MedicationRecordStatus.fromString('delayed'), MedicationRecordStatus.delayed);
     });
 
-    test('fromString on "unconfirmed" falls back to pending, not throws', () {
-      expect(MedicationRecordStatus.fromString('unconfirmed'), MedicationRecordStatus.pending);
+    // 后端**真的**会写出 'unconfirmed' 的记录(见 backend/tests/test_api.py 的
+    // add_record(plan, "unconfirmed")),GET /records 会原样返回它。悄悄降级成
+    // pending 会让"未确认"和"待完成"在界面上彻底分不开。
+    test('fromString maps "unconfirmed" to unconfirmed, not to pending', () {
+      expect(MedicationRecordStatus.fromString('unconfirmed'), MedicationRecordStatus.unconfirmed);
     });
 
     test('fromString on unknown string falls back to pending', () {
       expect(MedicationRecordStatus.fromString('???'), MedicationRecordStatus.pending);
     });
 
-    test('enum has exactly 3 cases (AGENTS 三态)', () {
-      expect(MedicationRecordStatus.values.length, 3);
+    test('enum has exactly 4 cases (与状态契约一致)', () {
+      expect(MedicationRecordStatus.values.length, 4);
       expect(MedicationRecordStatus.values, containsAll([
         MedicationRecordStatus.pending,
         MedicationRecordStatus.completed,
         MedicationRecordStatus.delayed,
+        MedicationRecordStatus.unconfirmed,
       ]));
     });
   });

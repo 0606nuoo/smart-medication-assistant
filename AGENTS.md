@@ -96,7 +96,19 @@ fvm flutter build apk --debug
   # 删掉同目录下的 .part 和 .lck，让 wrapper 自己校验并解压
   ```
 
+- **Flutter 引擎产物要走镜像。** Gradle 会从 `download.flutter.io` 拉 `io.flutter:flutter_embedding_*` 与各 ABI 的 `flutter_*_debug`，这些**不在 Gradle 的依赖缓存里**，第一次构建必然要下载。默认的 `storage.googleapis.com` 在部分网络下只有 ~90 KB/s（实测一个 1.6 MB 的包要 18 秒），镜像 `storage.flutter-io.cn` 是 1.9 MB/s。构建前设：
+
+  ```bash
+  export FLUTTER_STORAGE_BASE_URL=https://storage.flutter-io.cn
+  export PUB_HOSTED_URL=https://pub.flutter-io.cn
+  ```
+
+  **症状**：构建长时间零输出、`~/.gradle/caches` 大小不增长，Gradle 线程栈停在 `DownloadAction.execute` 读 SSL socket 上。注意它和下面的 Kotlin 死锁症状相似，区别在栈顶。
+
 - **构建卡死（机器 99% 空闲、零下载、永不结束）时，怀疑 Kotlin 编译守护进程的握手。** 症状：Gradle 的 worker 线程 park 在 `DefaultBuildControllers.awaitCompletion` 的 latch 上，Kotlin 守护进程在 `ServerSocket.accept` 等连接，两边碰不上头。解法是让编译在 Gradle 自己的 JVM 里进行（**机器级配置，不进仓库**）：
+
+  > 与上一条的「下载慢」症状相似，区别在栈顶：下载慢时线程栈停在
+  > `DownloadAction.execute`，死锁时停在 `DefaultBuildControllers.awaitCompletion`。
 
   ```bash
   # ~/.gradle/gradle.properties

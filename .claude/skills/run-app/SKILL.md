@@ -100,10 +100,18 @@ until [ "$(~/Android/Sdk/platform-tools/adb shell getprop sys.boot_completed | t
 
 ```bash
 cd /home/j0shua/Projects/smart-medication-assistant/app
-fvm flutter run
+FLUTTER_STORAGE_BASE_URL=https://storage.flutter-io.cn \
+  PUB_HOSTED_URL=https://pub.flutter-io.cn \
+  fvm flutter run
 ```
 
 **必须是 `fvm flutter`**——裸 `flutter` 会用错版本（本项目锁 3.47.6）。
+
+`FLUTTER_STORAGE_BASE_URL` 是**必须**的：Gradle 会从 `download.flutter.io`
+拉引擎产物（`io.flutter:flutter_embedding_*` 和各 ABI 的 `flutter_*_debug`），
+默认的 `storage.googleapis.com` 在本机只有 ~90 KB/s，一个 1.6 MB 的包要
+18 秒，几十个包就是几十分钟；镜像实测 1.9 MB/s。**第一次构建必然要下载这些
+东西**，它们不在 Gradle 的依赖缓存里。
 
 App 起来后连的是 `http://10.0.2.2:8000`（`ApiConfig.baseUrl`）。这个地址在
 `network_security_config.xml` 的明文豁免名单里，所以明文 HTTP 能通。
@@ -124,14 +132,21 @@ App 起来后连的是 `http://10.0.2.2:8000`（`ApiConfig.baseUrl`）。这个�
 
 ## 5. 验证错误态（这一步值得做）
 
-「加载失败」+「重试」是这一轮的核心产出，得亲眼看一次：
+「加载失败」+「重试」是这一轮的核心产出，得亲眼看一次。
+
+**顺序很重要**：已经加载成功之后**没有任何办法重新拉数据**——页面在
+`IndexedStack` 里，切 tab 不会重新请求；下拉刷新在列表不够一屏时
+`maxScrollExtent == 0`，也点不动。所以要看到错误态，必须让**冷启动**的
+那一次请求就失败：
 
 ```bash
-# 1) 杀掉后端
+# 1) 先杀掉后端
 kill <pid>            # 或 pkill -f sma-run/run_server.py
 
-# 2) App 里点一下「重试」/ 切 tab，页面应该变成「加载失败」+ 重试按钮，
+# 2) 冷启动 App：首帧那一次请求必然失败，页面应该变成「加载失败」+ 重试按钮，
 #    **绝不能**是「今日无服药计划」
+~/Android/Sdk/platform-tools/adb shell am force-stop com.smartmedication.assistant
+~/Android/Sdk/platform-tools/adb shell am start -n com.smartmedication.assistant/.MainActivity
 
 # 3) 重起后端，再点「重试」，数据应该回来
 /tmp/sma-run/venv/bin/python /tmp/sma-run/run_server.py &
@@ -154,10 +169,19 @@ kill <pid>            # 或 pkill -f sma-run/run_server.py
 - **Gradle 发行包**：`services.gradle.org` 会 307 跳到 GitHub，本机网络到不了
   GitHub，表现为下载卡住、`.part` 文件 0 字节。解法是从镜像**预置**到
   `~/.gradle/wrapper/dists/`，**不要**改仓库里的 `gradle-wrapper.properties`。
+- **Flutter 引擎产物要走镜像**：设
+  `FLUTTER_STORAGE_BASE_URL=https://storage.flutter-io.cn`（顺带
+  `PUB_HOSTED_URL=https://pub.flutter-io.cn`）。默认的
+  `storage.googleapis.com/download.flutter.io` 在本机只有 ~90 KB/s，实测
+  一个 1.6 MB 的 `flutter_embedding_debug` 要 18 秒；镜像 1.9 MB/s，快 20 倍。
+  **症状**：构建长时间"零输出、缓存目录不增长"，Gradle 线程栈停在
+  `DownloadAction.execute` 读 SSL socket 上。
 - **构建无限等待**：机器 99% 空闲、零下载、永不结束——是 composite build
   (`includeBuild(flutter_tools/gradle)`) 卡在 Gradle ↔ Kotlin 编译守护进程的
   握手上。解法：`~/.gradle/gradle.properties` 里设
   `kotlin.compiler.execution.strategy=in-process`（实测从无限等待变成 8.2 秒）。
+  注意这个症状和上面那条**下载慢**很像，区别是：下载慢时线程栈在
+  `DownloadAction`，死锁时线程栈在 `DefaultBuildControllers.awaitCompletion`。
 - **`adb` 不在 PATH**：`~/Android/Sdk/platform-tools/adb`，本机 `ANDROID_HOME`
   是空的。
 
