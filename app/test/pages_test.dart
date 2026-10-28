@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
+import 'package:smart_medication_assistant/data/api_exception.dart';
 import 'package:smart_medication_assistant/models/records_group.dart';
 import 'package:smart_medication_assistant/models/today_plan.dart';
 import 'package:smart_medication_assistant/pages/home_page.dart';
@@ -144,6 +145,115 @@ void main() {
     expect(find.text('暂无记录'), findsOneWidget);
     expect(find.text('加载中…'), findsNothing);
   });
+
+  // ---------------------------------------------------------------------------
+  // 加载失败态。
+  //
+  // 这一整组是为了钉死一件事：**没拿到**和**确实没有**必须是两句话。
+  // 之前两个页面都不读 `provider.error`,网络一失败就渲染「今日无服药计划」
+  // /「暂无记录」——那是在替老人断言"今天不用吃药"。假终态比慢一拍严重得多。
+  // ---------------------------------------------------------------------------
+
+  testWidgets('HomePage 加载失败时显示失败原因与重试按钮', (tester) async {
+    await tester.pumpWidget(MultiProvider(
+      providers: [
+        ChangeNotifierProvider<TodayPlanProvider>.value(
+          value: _FailedTodayPlanProvider(),
+        ),
+        ChangeNotifierProvider(create: (_) => mockRecordsProvider()..load()),
+      ],
+      child: const MaterialApp(home: HomePage()),
+    ));
+    await tester.pumpAndSettle();
+
+    // 失败原因原样透出 —— ApiException.message 已经是能直接给老人看的中文。
+    expect(find.text('网络连接失败，请检查网络后重试'), findsOneWidget);
+    expect(find.text('加载失败'), findsOneWidget);
+    expect(find.text('重试'), findsOneWidget);
+
+    // 最关键的一条：失败时**绝不能**出现「今日无服药计划」。
+    expect(find.text('今日无服药计划'), findsNothing,
+        reason: '没取到数据不等于今天没有计划;对老年用户说这句话是假终态');
+    expect(find.text('加载中…'), findsNothing);
+  });
+
+  testWidgets('RecordsPage 加载失败时显示失败原因,不显示"暂无记录"', (tester) async {
+    await tester.pumpWidget(MultiProvider(
+      providers: [
+        ChangeNotifierProvider(create: (_) => mockTodayPlanProvider()..load()),
+        ChangeNotifierProvider<RecordsProvider>.value(
+          value: _FailedRecordsProvider(),
+        ),
+      ],
+      child: const MaterialApp(home: RecordsPage()),
+    ));
+    await tester.pumpAndSettle();
+
+    expect(find.text('服药记录加载失败'), findsOneWidget);
+    expect(find.text('重试'), findsOneWidget);
+    expect(find.text('暂无记录'), findsNothing,
+        reason: '没取到记录不等于没有记录;「暂无记录」同样是关于用药情况的断言');
+  });
+
+  testWidgets('点"重试"确实重新发起一次加载', (tester) async {
+    final provider = _FailedTodayPlanProvider();
+    await tester.pumpWidget(MultiProvider(
+      providers: [
+        ChangeNotifierProvider<TodayPlanProvider>.value(value: provider),
+        ChangeNotifierProvider(create: (_) => mockRecordsProvider()..load()),
+      ],
+      child: const MaterialApp(home: HomePage()),
+    ));
+    await tester.pumpAndSettle();
+
+    expect(provider.loadCount, 0);
+    await tester.tap(find.text('重试'));
+    await tester.pumpAndSettle();
+    // 断言的是**可观察效果**(真的又拉了一次),不是"按钮存在"。
+    expect(provider.loadCount, 1);
+  });
+
+  testWidgets('加载中时即使上一次失败过,也不显示错误态', (tester) async {
+    await tester.pumpWidget(MultiProvider(
+      providers: [
+        ChangeNotifierProvider<TodayPlanProvider>.value(
+          value: _StaleErrorTodayPlanProvider(),
+        ),
+        ChangeNotifierProvider(create: (_) => mockRecordsProvider()..load()),
+      ],
+      child: const MaterialApp(home: HomePage()),
+    ));
+    // 只 pump 不 settle：加载态里的 CircularProgressIndicator 会一直转，
+    // pumpAndSettle() 永远等不到"没有待处理动画"，会挂死。
+    await tester.pump();
+
+    // loading 优先于 error:重试正在进行时,上一轮的失败原因不该还杵在屏幕上。
+    expect(find.text('加载中…'), findsOneWidget);
+    expect(find.text('加载失败'), findsNothing);
+    expect(find.text('上一次请求失败'), findsNothing);
+  });
+
+  testWidgets('既没在加载也没报错、却仍无数据时,不显示"加载中…"', (tester) async {
+    await tester.pumpWidget(MultiProvider(
+      providers: [
+        ChangeNotifierProvider<TodayPlanProvider>.value(
+          value: _NoDataYetTodayPlanProvider(),
+        ),
+        ChangeNotifierProvider(create: (_) => mockRecordsProvider()..load()),
+      ],
+      child: const MaterialApp(home: HomePage()),
+    ));
+    await tester.pumpAndSettle();
+
+    // 这一条是"旧代码那个 bug"的真正回归测试：旧写法是
+    // `tp.today?.date ?? '加载中…'`，只要 today 为 null 就渲染「加载中…」，
+    // **跟 loading 无关**——于是"没在加载"和"没取到"被混成一句话。
+    // 现在这三个状态必须互不相同。
+    expect(find.text('还没有取到今日计划数据'), findsOneWidget);
+    expect(find.text('加载中…'), findsNothing,
+        reason: '没在加载就不该说"加载中";这句话会把"没取到"和"在等"混为一谈');
+    expect(find.text('今日无服药计划'), findsNothing);
+  });
 }
 
 /// "已加载、确实为空"的 RecordsProvider。
@@ -162,4 +272,62 @@ class _EmptyTodayPlanProvider extends TodayPlanProvider {
   TodayPlan? get today => const TodayPlan(date: '2026-10-11', nextPlan: null, plans: []);
   @override
   bool get loading => false;
+}
+
+/// "请求失败"的 TodayPlanProvider。
+///
+/// `load()` 被覆写成只计数：页面的重试按钮会调它，测试要观察的就是
+/// "又发起了一次加载"这个**效果**，而不是"按钮存在"。真的去发请求会让
+/// 套件依赖网络，所以这里不发。
+class _FailedTodayPlanProvider extends TodayPlanProvider {
+  /// 页面重试按钮触发 `load()` 的次数。
+  int loadCount = 0;
+
+  @override
+  TodayPlan? get today => null;
+  @override
+  bool get loading => false;
+  @override
+  ApiException? get error =>
+      const ApiException('网络连接失败，请检查网络后重试');
+  @override
+  Future<void> load() async {
+    loadCount++;
+  }
+}
+
+/// "请求失败"的 RecordsProvider。
+class _FailedRecordsProvider extends RecordsProvider {
+  @override
+  List<RecordsGroup> get records => const [];
+  @override
+  bool get loading => false;
+  @override
+  ApiException? get error => const ApiException('服药记录加载失败');
+}
+
+/// "正在重试、而上一轮失败过"的 TodayPlanProvider。
+///
+/// 这是一个真实存在的中间态：重试时 `loading` 为 true，但上一次失败的
+/// `error` 还没被清掉。它用来钉死"loading 优先于 error"。
+class _StaleErrorTodayPlanProvider extends TodayPlanProvider {
+  @override
+  TodayPlan? get today => null;
+  @override
+  bool get loading => true;
+  @override
+  ApiException? get error => const ApiException('上一次请求失败');
+}
+
+/// "既没在加载、也没报错、却仍然没有数据"的 TodayPlanProvider。
+///
+/// 现实中到不了（Provider 一构造就 load()），但这个组合正是旧 bug 的
+/// 藏身处：`today == null` 时旧代码渲染「加载中…」，与 `loading` 无关。
+class _NoDataYetTodayPlanProvider extends TodayPlanProvider {
+  @override
+  TodayPlan? get today => null;
+  @override
+  bool get loading => false;
+  @override
+  ApiException? get error => null;
 }
