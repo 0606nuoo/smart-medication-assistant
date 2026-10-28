@@ -183,6 +183,45 @@ FastAPI + SQLite（既有后端）
   重试 → 起后端点重试恢复
 - `fvm flutter analyze` 0 error；`fvm flutter test` 全绿
 
+### 终审查出的问题（都已修）
+
+reviewer 跑了 98 次工具调用、对着**真后端**跑了 live 集成套件（4/4 过）、并
+在 `/tmp` 的副本上做了变异测试。结论：**没有阻断性缺陷**，但有 3 个
+should-fix 和若干 nit。
+
+| # | 问题 | 修法 |
+|---|---|---|
+| ① | 明文护栏只认**第一个** `domain-config cleartextTrafficPermitted="true"` 块。加一个明文块（最自然的升级路径）整套测试照样全绿 | 改成收集**所有**明文块的域名并集；补一条用**合成 XML**（不动真 manifest）钉住"第二个块里的主机也会被抓出来"的用例 |
+| ② | `_retry` 里 `if (provider.loading) return;` 这道闸**没有任何测试钉住**，删掉整套测试仍全绿 | 新增「连点两下"重试"不会叠出第二个请求」：真实 Provider + 计数 MockClient，两次点击之间不 pump |
+| ③ | `MedicationRecordStatus` 只有三态，把 `unconfirmed` 兜底成 `pending`；而后端**真的**会写出 `unconfirmed` 的记录（`backend/tests/test_api.py` 里有 `add_record(plan, "unconfirmed")`），新的 live 集成测试又把 `unconfirmed` 列进了记录的已知状态集——两个产物自相矛盾 | 枚举改成四态（与 AGENTS.md 的状态契约一致），界面仍把 `pending`/`unconfirmed` 都显示成「待完成」（两者都未完成） |
+| ④ | 重叠的 `load()` 会互相覆盖：旧的那次晚返回会用过期数据盖掉新数据，它的 `finally` 还会提前把 `_loading` 置回 `false` | 两个 Provider 加请求序号，只有最新一次请求能改状态；新增「旧请求晚返回时不得覆盖新请求的数据」 |
+| ⑤ | 提醒页把数据库行号摆给老人：「现在是 计划 #3」 | 改成「现在是 晚间服药 21:30」（计划名 + 时点），拿不到名字时才退回编号 |
+| ⑥ | 若干事实性错误与过时注释 | 逐条改正，见 commit `7512f93` 的正文 |
+
+**三条新测试都做过变异验证**（删掉对应实现 → 真的红，且红的原因是断言而不是
+编译错误）：
+
+- 删掉 `if (provider.loading) return;` → 「连点两下"重试"」红
+- 去掉请求序号判断 → 「旧请求晚返回时不得覆盖新请求的数据」红
+- 明文护栏的"第二个块"用例是**合成 XML**，不去改真的 manifest
+
+### 模拟器复验（对 git 版本，不是对工作树）
+
+从干净的 HEAD（`git status --short app/` 为空）重建 debug APK，装到模拟器，
+对着**临时库**后端（`10.0.2.2:8000`）逐条验：
+
+1. 首页显示的是真后端数据：2026-10-28、下一次服药 21:30 / C类药物 × 1、
+   08:00 已完成、13:00 已完成、21:30 待完成
+2. 记录页显示两条已确认剂量（早间服药 08:00、午间服药 13:00）
+3. **杀掉后端 + 冷启动** → 显示「加载失败」+「网络连接失败，请检查网络后重试」
+   +「重试」按钮，**没有**出现「今日无服药计划」
+4. 重起后端 + 点「重试」→ 数据回来了
+5. 提醒页显示「现在是 晚间服药 21:30」
+
+> 第 3 条必须**冷启动**：已经加载成功之后没有任何办法重新拉数据（页面在
+> `IndexedStack` 里，切 tab 不会重新请求；下拉刷新在列表不够一屏时
+> `maxScrollExtent == 0`，也点不动）。这是已知待办。
+
 ---
 
 ## 最终状态
@@ -190,7 +229,8 @@ FastAPI + SQLite（既有后端）
 | 项 | 结果 |
 |---|---|
 | `fvm flutter analyze` | No issues found! |
-| `fvm flutter test` | 97 passed / 5 skipped / 0 failed |
+| `fvm flutter test` | 101 passed / 5 skipped / 0 failed |
+| 真后端集成测试 | 4/4 通过（`SMA_LIVE_BACKEND=1`） |
 | 接通的接口 | `GET /plans/today`、`GET /records` |
 | 写路径 | 未接 |
 | release APK INTERNET | 已用 `aapt2 dump badging` 实测确认 |
@@ -198,8 +238,12 @@ FastAPI + SQLite（既有后端）
 **遗留待办：**
 
 - 写路径与其 UI（建计划 / 确认服药 / 延后提醒）
+- **已加载成功之后没有重新拉数据的入口**（无轮询、切实 tab 不刷新、下拉刷新
+  在短列表上点不动）——目前只有失败态有重试按钮
 - 中文本地化（`flutter_localizations` 把 `intl` 钉在 `^0.20.3`，本项目声明
   `^0.19.0`，冲突未解；注意依赖不止 `RefreshIndicator`，`SnackBar` 与
   `TextFormField` 同样依赖 `MaterialLocalizations`）
 - release 签名仍借用 debug 密钥
 - 真机调试需把 `ApiConfig.baseUrl` 改成宿主机局域网 IP（明文豁免名单也要跟着加）
+- 后端没有 `DELETE /records`：live 集成测试确认的那条记录会留在 `GET /records`
+  里（删计划只会把 `records.plan_id` 置空）。所以那个测试**只能对临时库跑**
