@@ -15,6 +15,14 @@ android {
         targetSdk = 37
         versionCode = 1
         versionName = "1.0.0"
+
+        // 后端地址。默认是模拟器访问宿主回环的别名 10.0.2.2:8000。
+        // 需要时用 -Psma.apiBaseUrl=http://127.0.0.1:8000 覆盖
+        // （真机联调用 `adb reverse tcp:8000 tcp:8000` 后走 127.0.0.1）。
+        // 覆盖值仍受明文豁免名单约束，护栏测试会盯着。
+        val apiBaseUrl = (project.findProperty("sma.apiBaseUrl") as String?)
+            ?: "http://10.0.2.2:8000"
+        buildConfigField("String", "API_BASE_URL", "\"$apiBaseUrl\"")
     }
 
     buildTypes {
@@ -30,6 +38,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     packaging {
@@ -50,6 +59,7 @@ dependencies {
     implementation("androidx.core:core-ktx:1.19.0")
     implementation("androidx.activity:activity-compose:1.13.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.11.0")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.0")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.0")
     implementation("androidx.navigation:navigation-compose:2.10.2")
     implementation("androidx.datastore:datastore-preferences:1.3.0")

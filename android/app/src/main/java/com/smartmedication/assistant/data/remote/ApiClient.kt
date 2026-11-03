@@ -19,6 +19,8 @@ import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import java.util.concurrent.TimeUnit
+import java.util.logging.Level
+import java.util.logging.Logger
 
 /**
  * 后端 HTTP 客户端。
@@ -72,6 +74,9 @@ class ApiClient(
         } catch (e: IOException) {
             // 连接失败 / 超时一律收敛成同一种中文提示，
             // 页面不需要认识 IOException 的脸。
+            // 但失败原因要留痕：连不上、被明文策略拦掉、超时……长得都像，
+            // 没有日志根本查不动。
+            LOGGER.log(Level.WARNING, "请求失败：$path", e)
             throw ApiException(MESSAGE_NETWORK_ERROR)
         }
 
@@ -131,6 +136,8 @@ class ApiClient(
     }
 
     companion object {
+        private val LOGGER: Logger = Logger.getLogger("SmaApi")
+
         /** 单次请求的默认等待上限。弱信号下连接可能既不报错也不返回，页面会一直转圈。 */
         val DEFAULT_TIMEOUT_SECONDS: Long = 15
 
