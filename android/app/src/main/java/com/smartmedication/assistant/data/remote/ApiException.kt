@@ -10,7 +10,7 @@ package com.smartmedication.assistant.data.remote
  * [message] 是可以直接展示给老人的中文。
  */
 class ApiException(
-    val message: String,
+    override val message: String,
     val statusCode: Int? = null,
 ) : Exception(message) {
 
