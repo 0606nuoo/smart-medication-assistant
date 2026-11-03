@@ -3,6 +3,9 @@ package com.smartmedication.assistant.di
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import com.smartmedication.assistant.alarm.ReminderScheduler
+import com.smartmedication.assistant.alarm.ReminderSync
+import com.smartmedication.assistant.data.prefs.SettingsStore
 import com.smartmedication.assistant.data.remote.ApiClient
 import com.smartmedication.assistant.data.repo.PlanRepository
 import com.smartmedication.assistant.data.repo.RecordRepository
@@ -25,6 +28,8 @@ import kotlinx.coroutines.flow.asSharedFlow
  * 也更好懂——这个容器就是"谁依赖谁"的一张完整地图。
  */
 class AppContainer(context: Context) {
+
+    private val appContext: Context = context.applicationContext
 
     private val httpClient: OkHttpClient = ApiClient.defaultHttpClient()
 
@@ -51,6 +56,22 @@ class AppContainer(context: Context) {
     fun notify(message: String) {
         _messages.tryEmit(message)
     }
+
+    /** 闹钟调度器。 */
+    val reminderScheduler: ReminderScheduler = ReminderScheduler(appContext)
+
+    /** 本地设置与闹钟快照缓存。 */
+    val settingsStore: SettingsStore = SettingsStore(appContext)
+
+    /**
+     * 从后端拉计划并重排闹钟。
+     *
+     * 计划变了就必须重排——否则"改了时间还按老时间响"、
+     * "删了计划还在响"都是必然的。
+     */
+    suspend fun syncReminders() {
+        ReminderSync.sync(appContext, apiClient, settingsStore)
+    }
 }
 
 /**
@@ -68,13 +89,17 @@ class SmaViewModelFactory(private val container: AppContainer) : ViewModelProvid
             RecordsViewModel(container.recordsRepository)
 
         modelClass.isAssignableFrom(PlanListViewModel::class.java) ->
-            PlanListViewModel(container.planRepository)
+            PlanListViewModel(container.planRepository, container::syncReminders)
 
         modelClass.isAssignableFrom(PlanFormViewModel::class.java) ->
-            PlanFormViewModel(container.planRepository)
+            PlanFormViewModel(container.planRepository, container::syncReminders)
 
         modelClass.isAssignableFrom(ReminderViewModel::class.java) ->
-            ReminderViewModel(container.planRepository, container.recordRepository)
+            ReminderViewModel(
+                container.planRepository,
+                container.recordRepository,
+                container.reminderScheduler,
+            )
 
         else -> throw IllegalArgumentException("未知的 ViewModel：${modelClass.name}")
     } as T

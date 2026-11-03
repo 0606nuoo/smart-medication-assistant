@@ -27,7 +27,10 @@ sealed interface FormState {
     data object Saved : FormState
 }
 
-class PlanFormViewModel(private val repository: PlanRepository) : ViewModel() {
+class PlanFormViewModel(
+    private val repository: PlanRepository,
+    private val syncReminders: suspend () -> Unit,
+) : ViewModel() {
 
     private val _title = MutableStateFlow("")
     val title: StateFlow<String> = _title.asStateFlow()
@@ -124,6 +127,8 @@ class PlanFormViewModel(private val repository: PlanRepository) : ViewModel() {
                 } else {
                     repository.updatePlan(id, title, normalizedTime, medicines)
                 }
+                // 计划变了就要重排闹钟，否则响的还是老时间。
+                runCatching { syncReminders() }
                 FormState.Saved
             } catch (e: ApiException) {
                 FormState.Failed(e.message)

@@ -18,8 +18,16 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import kotlinx.coroutines.flow.StateFlow
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalContext
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import android.Manifest
+import android.os.Build
+import com.smartmedication.assistant.alarm.NotificationHelper
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -65,12 +73,41 @@ private const val ROUTE_VERIFY = "verify/{planId}"
 private val TOP_LEVEL_ROUTES = TopLevelDestination.entries.map { it.route }.toSet()
 
 @Composable
-fun SmaApp(container: AppContainer) {
+fun SmaApp(
+    container: AppContainer,
+    openPlanId: StateFlow<Int>,
+    onPlanOpened: () -> Unit,
+) {
     val navController = rememberNavController()
     val factory = remember(container) { SmaViewModelFactory(container) }
 
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route
+
+    // 点通知进来：直接跳到那个计划的服药提醒页。
+    // key 必须是**值**而不是 StateFlow 对象——用对象做 key 时 effect 只在首次
+    // 组合时跑一次，通知进来（值变化）根本不会跳。
+    val planIdToOpen by openPlanId.collectAsState()
+    LaunchedEffect(planIdToOpen) {
+        if (planIdToOpen > 0) {
+            onPlanOpened()
+            navController.navigate("reminder/$planIdToOpen")
+        }
+    }
+
+    // 首次进入就问一次通知权限：这个 App 的全部价值就在"到点提醒"，
+    // 没有通知权限等于没有 App。拒绝也不影响使用（设置页里还能再开）。
+    val context = LocalContext.current
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { }
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !NotificationHelper.areNotificationsEnabled(context)
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
 
     val snackbarHostState = remember { SnackbarHostState() }
     LaunchedEffect(container) {

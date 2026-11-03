@@ -12,7 +12,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
-class PlanListViewModel(private val repository: PlanRepository) : ViewModel() {
+class PlanListViewModel(
+    private val repository: PlanRepository,
+    private val syncReminders: suspend () -> Unit,
+) : ViewModel() {
 
     private val controller = LoadController<List<PlanSummary>>(viewModelScope, repository::loadPlans)
 
@@ -37,6 +40,8 @@ class PlanListViewModel(private val repository: PlanRepository) : ViewModel() {
         viewModelScope.launch {
             try {
                 repository.deletePlan(planId)
+                // 删掉的计划不该再响。
+                runCatching { syncReminders() }
                 _message.value = "已删除服药计划"
                 controller.load()
             } catch (e: ApiException) {

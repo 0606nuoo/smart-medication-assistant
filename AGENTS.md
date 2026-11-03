@@ -1,43 +1,55 @@
 # AGENTS.md
 
-智能服药助手：Flutter App (Dart) + FastAPI (Python) + SQLite + AI 视觉模块。
-后端与 Flutter 客户端均已可用；`ai/`（AI 视觉模块）仍是占位 README，无代码。
+智能服药助手：**原生 Android 客户端（Kotlin + Jetpack Compose）+ FastAPI + SQLite**。
+后端是唯一事实来源，客户端联网读写；`ai/`（AI 视觉模块）仍是占位 README，无代码。
+
+> 2026-11 起前端已从 Flutter 换成原生 Kotlin。旧的 Flutter 工程完整归档在
+> `legacy/flutter-app/`（`git mv` 过去的，历史保留，仍可运行），**不再是主线**。
+> 它的测试与设计文档仍是原生端的对照参考。
 
 ## 仓库结构
 
-- `backend/` — FastAPI 服务与测试
+- `android/` — 原生 Android 客户端（Gradle 工程，单 module）
+  - `app/src/main/java/com/smartmedication/assistant/`
+    - `data/remote/` — `ApiClient`（手写 HTTP 客户端）、DTO
+    - `data/repo/` — 仓库层与 DTO→领域模型映射
+    - `domain/` — 领域模型、状态枚举、`TimeFormat`
+    - `alarm/` — 闹钟调度、通知、开机重建
+    - `ui/` — Compose 界面（每屏 = Screen + ViewModel）、主题、导航
+    - `di/` — 手工依赖容器 `AppContainer` + ViewModel 工厂
+  - `app/src/test/` — JVM 单测（MockWebServer 覆盖契约全部失败路径；护栏测试读 manifest）
+  - `app/src/androidTest/` — 仪器测试（需模拟器）
+- `backend/` — FastAPI 服务与测试（**一行未改**）
   - `main.py` — API 路由、Pydantic 模型
   - `database.py` — SQLite 连接、DDL、内联迁移
   - `tests/test_api.py` — 唯一测试模块
-- `docs/` — `api_design.md`（接口契约）、`page_design.md`、`requirements.md`、`superpowers/`（设计与实施计划）
-- `app/` — Flutter 客户端（Android-only，fvm 锁 3.47.6）
-  - `lib/models/` — 数据模型与状态枚举，字段对应 `docs/api_design.md`
-  - `lib/data/` — `ApiClient`（真实 HTTP）与 `data/mock/`（const 假数据）
-  - `lib/state/` — 两个 Provider，**公开表面只有 `load()` + 四个 getter**
-  - `lib/pages/` — 3 个底部 tab 页 + 3 个 push 页
-  - `lib/theme/` — Material 3 主题，全局字号 ×1.5、按钮 64×64 dp
-  - `test/` — widget / 单元测试；`test/live_backend_test.dart` 默认跳过，需真实后端
+- `docs/` — `api_design.md`（接口契约）、`page_design.md`、`requirements.md`、
+  `android_client_design.md`（原生端设计）、`superpowers/`（设计与实施计划）
+- `legacy/flutter-app/` — 归档的 Flutter 客户端（对照参考，非主线）
 - `ai/` — AI 视觉模块占位（计划中）
 
 ## 开发命令
 
-所有命令从仓库根目录执行，安装、启动和测试使用同一个 Python 虚拟环境。仓库**没有** `requirements.txt` / `pyproject.toml`。安装运行所需依赖：
+### 后端
+
+所有命令从仓库根目录执行，安装、启动和测试使用同一个 Python 虚拟环境。
+仓库**没有** `requirements.txt` / `pyproject.toml`。安装运行所需依赖：
 
 ```bash
-python -m pip install fastapi uvicorn pydantic
+python3 -m venv .venv && .venv/bin/python -m pip install fastapi uvicorn pydantic
 ```
 
 启动后端开发服务器：
 
 ```bash
-python -m uvicorn backend.main:app --reload
+.venv/bin/python -m uvicorn backend.main:app --reload
 # 监听 http://127.0.0.1:8000，文档在 /docs
 ```
 
-运行测试（现有测试使用标准库 `unittest`，继续使用该运行方式，不引入 pytest；其他运行器的兼容性尚未验证）：
+运行测试（现有测试使用标准库 `unittest`，继续使用该运行方式，不引入 pytest）：
 
 ```bash
-python -m unittest backend.tests.test_api -v
+.venv/bin/python -m unittest backend.tests.test_api -v
 ```
 
 Windows PowerShell 下，如果使用已有 `.venv` 但尚未激活，可直接指定解释器，避免误用全局 Python：
@@ -47,34 +59,87 @@ Windows PowerShell 下，如果使用已有 `.venv` 但尚未激活，可直接�
 .\.venv\Scripts\python.exe -m unittest backend.tests.test_api -v
 ```
 
-受限 Windows 沙箱中，如果默认临时目录报 `unable to open database file` 或清理时报权限错误，可以仅为本次测试把临时目录设为仓库根目录，仍使用自动清理的独立临时数据库：
+受限 Windows 沙箱中，如果默认临时目录报 `unable to open database file` 或清理时报权限错误，
+可以仅为本次测试把临时目录设为仓库根目录，仍使用自动清理的独立临时数据库：
 
 ```powershell
 .\.venv\Scripts\python.exe -c "import os, tempfile, runpy; tempfile.tempdir = os.getcwd(); runpy.run_module('unittest', run_name='__main__')" backend.tests.test_api -v
 ```
 
-如果 API 测试仍在启动阶段失败，检查本地套接字权限；沙箱可能阻塞 Windows asyncio 初始化所需的回环连接。在获准的执行环境重跑后再判断接口是否失败，不要为绕过环境限制改成连接现有数据库。
+如果 API 测试仍在启动阶段失败，检查本地套接字权限；沙箱可能阻塞 Windows asyncio 初始化所需的回环连接。
+在获准的执行环境重跑后再判断接口是否失败，不要为绕过环境限制改成连接现有数据库。
 
-Flutter 端的命令一律在 `app/` 下执行，并且**必须以 `fvm flutter` 开头**（fvm 锁 Flutter 3.47.6；裸 `flutter` 会用错版本）：
+### Android 客户端
+
+命令一律在 `android/` 下执行，**必须用仓库内的 `./gradlew`**（系统 `gradle` 只是用来
+生成 wrapper 的；wrapper 钉在 9.3.1，与本机已缓存的发行包一致）：
 
 ```bash
-cd app
-fvm flutter pub get
-fvm flutter test          # 默认 hermetic；真后端集成测试默认跳过
-fvm flutter analyze
-fvm flutter build apk --debug
+cd android
+./gradlew :app:assembleDebug          # 出 APK
+./gradlew :app:testDebugUnitTest      # JVM 单测（不需要模拟器）
+./gradlew :app:connectedDebugAndroidTest   # 仪器测试（需要模拟器）
 ```
 
-`app/test/live_backend_test.dart` 是唯一对着真后端跑的测试，默认 `skip`（依赖外部进程的套件不是套件）。开启方式见该文件头部。
+`local.properties` 里要有 `sdk.dir=/home/j0shua/Android/Sdk`（本机路径，已 gitignore）。
+
+**后端地址**默认 `http://10.0.2.2:8000`（模拟器访问宿主回环的别名），构建期可覆盖：
+
+```bash
+./gradlew :app:assembleDebug -Psma.apiBaseUrl=http://127.0.0.1:8000
+```
+
+覆盖值仍受明文豁免名单约束（有护栏测试盯着），详见「本机环境注意事项」。
 
 ## 关键陷阱
 
-- **首次导入或重新加载应用会触发 DB 初始化。** `main.py` 在模块顶层调用 `init_db()`，可创建数据库、执行迁移及回填旧记录。测试必须先用 `unittest.mock.patch.object(database, "DB_PATH", ...)` 指向临时文件，再导入 `backend.main`；不要在未 patch 时直接导入应用。
-- **数据库文件 `backend/medication.db` 被 `.gitignore`（`*.db`）忽略**，只表示不纳入 Git，并不表示可以随意删除或重建。测试只操作临时数据库；清空三张表和 `sqlite_sequence` 的操作也只能用于临时测试库。
-- **开发服务器的 `--reload` 可能再次执行初始化。** 修改 Python 文件时，运行中的服务可能重载并对现有数据库执行迁移。区分“测试连接指向临时库”和“开发服务仍在使用现有库”，不要仅凭前者宣称现有数据库未变化。
-- **测试时间通过 `patch.object(main, "datetime", FixedDatetime)` 冻结**（固定到 2026-10-07 12:00，不随实际日期变化）。`main.py` 内继续使用 `datetime.now()`：这里引用的模块全局 `datetime` 正是被 patch 的对象。其他模块独立导入的 `datetime` 不受该 patch 影响，提取时钟逻辑时需要同步调整测试。
-- **测试启动真实 uvicorn 服务器**（端口 0，系统分配），通过 `urllib.request` 发 HTTP 请求。**不是** `fastapi.testclient.TestClient`。
-- **`ai/` 暂时为空 README**，不要在它下面创建无意义的脚手架，除非任务明确要求。（`app/` 已有完整 Flutter 工程，见「仓库结构」。）
+### 客户端
+
+- **失败判定的顺序不能改**：先判 HTTP 状态码 → 自己按 UTF-8 严格解字节 → 再解业务信封
+  → 最后解析 payload。FastAPI 的 422/404 返回的是 `{"detail":...}` 而不是信封，
+  先解信封会把 422 误当成业务失败；响应头声明的 charset 不可信（声明错了会静默
+  解出乱码而不报错）。详见 `android/.../data/remote/ApiClient.kt` 的类注释。
+- **「没取到」≠「确实没有」**：界面状态机是 `加载中 > 加载失败 > 内容`。
+  还没加载时显示「今日无服药计划」，那是在替老人断言"今天不用吃药"——假终态比慢一拍
+  严重得多。`UiState`（`ui/components/UiState.kt`）就是这个语义的载体。
+- **时间必须补零**：后端挑"下一顿"用的是**字符串比较**（`row["time"] >= current_time`），
+  `"9:00"` 会排在 `"10:00"` 后面挑错。所有时间出入客户端一律过 `domain/TimeFormat.kt`。
+- **闹钟是后端数据的本地投影**：计划变了（新建/修改/删除/开机/进程启动）必须重排，
+  否则"改了时间还按老时间响""删了计划还在响"。
+- **系统重启后闹钟表是空的**：不重建就等于"重启手机后再也不提醒"。`BootReceiver` 负责
+  开机/改时间/应用更新后从后端拉计划重排。
+- **通知权限没授予就发不出通知**：`NotificationHelper.showReminder` 会静默跳过，
+  所以首次进入会申请 `POST_NOTIFICATIONS`，设置页里也能再开。
+- **material3 1.4.0 稳定版没有公开的 Expressive API**：`MaterialExpressiveTheme`、
+  `MotionScheme.expressive()`、expressive 圆角全是 `internal`，编译会直接报
+  "it is internal in file"。要用真正的 Expressive 得切 1.5.0-beta02（beta 版）。
+- **AGP 9 的内置 Kotlin 迁移**：当前用的是经典 DSL + 显式 `org.jetbrains.kotlin.android`
+  插件（`gradle.properties` 里 `android.newDsl=false`、`android.builtInKotlin=false`），
+  与 `legacy/flutter-app/android` 相同的已验证组合。AGP 会提示可以迁移到内置 Kotlin，
+  那次迁移会连带改 DSL 风格，别顺手改。
+
+### 后端
+
+- **首次导入或重新加载应用会触发 DB 初始化。** `main.py` 在模块顶层调用 `init_db()`，
+  可创建数据库、执行迁移及回填旧记录。测试必须先用
+  `unittest.mock.patch.object(database, "DB_PATH", ...)` 指向临时文件，再导入 `backend.main`；
+  不要在未 patch 时直接导入应用。
+- **数据库文件 `backend/medication.db` 被 `.gitignore`（`*.db`）忽略**，只表示不纳入 Git，
+  并不表示可以随意删除或重建。测试只操作临时数据库；清空三张表和 `sqlite_sequence` 的
+  操作也只能用于临时测试库。
+- **开发服务器的 `--reload` 可能再次执行初始化。** 修改 Python 文件时，运行中的服务
+  可能重载并对现有数据库执行迁移。区分"测试连接指向临时库"和"开发服务仍在使用现有库"，
+  不要仅凭前者宣称现有数据库未变化。
+- **测试时间通过 `patch.object(main, "datetime", FixedDatetime)` 冻结**
+  （固定到 2026-10-07 12:00，不随实际日期变化）。`main.py` 内继续使用 `datetime.now()`：
+  这里引用的模块全局 `datetime` 正是被 patch 的对象。其他模块独立导入的 `datetime`
+  不受该 patch 影响，提取时钟逻辑时需要同步调整测试。
+- **测试启动真实 uvicorn 服务器**（端口 0，系统分配），通过 `urllib.request` 发 HTTP 请求。
+  **不是** `fastapi.testclient.TestClient`。
+
+### 仓库
+
+- **`ai/` 暂时为空 README**，不要在它下面创建无意义的脚手架，除非任务明确要求。
 - **没有 CI 配置、没有 pre-commit、没有 lint/format 工具配置**——不要假设存在这些。
 - **没有远程子模块、`.env` 示例、Dockerfile**——本地开发就是直接 `pip install` + `uvicorn`。
 
@@ -82,55 +147,84 @@ fvm flutter build apk --debug
 
 这些是**机器级**的坑，不在仓库里，但会让第一次构建/启动的人白花几十分钟。按需查看，不必每次都读。
 
-- **`pip install` 在 PEP 668 系统上会被拒。** Arch 等发行版把系统 Python 标记为 `externally-managed-environment`，`python -m pip install fastapi uvicorn pydantic` 会直接失败。改用虚拟环境：
+- **模拟器到宿主机的 TCP 在本机是断的。** `10.0.2.2` 的 **ICMP 正常、TCP 被丢弃**
+  （表现为 `SocketTimeoutException: failed to connect to /10.0.2.2 (port 8000)`）。
+  解法是走 `adb reverse` 隧道，完全绕开模拟器的网络栈：
 
   ```bash
-  python3 -m venv .venv && .venv/bin/python -m pip install fastapi uvicorn pydantic
+  ~/Android/Sdk/platform-tools/adb reverse tcp:8000 tcp:8000
+  cd android && ./gradlew :app:assembleDebug -Psma.apiBaseUrl=http://127.0.0.1:8000
   ```
 
-- **Gradle 发行包要绕开 GitHub。** `services.gradle.org` 会 307 跳转到 GitHub，而 GitHub 在部分网络下不可达（表现为下载卡住、`.part` 文件不增长）。解法是**预置**到 wrapper 缓存目录，而不是改仓库里的 `gradle-wrapper.properties`——仓库里必须保持官方 URL，否则其他开发者会拉到镜像上的东西：
-
-  ```bash
-  D=~/.gradle/wrapper/dists/gradle-9.3.1-all/<hash>
-  curl -L -o "$D/gradle-9.3.1-all.zip" <镜像地址>
-  # 删掉同目录下的 .part 和 .lck，让 wrapper 自己校验并解压
-  ```
-
-- **Flutter 引擎产物要走镜像。** Gradle 会从 `download.flutter.io` 拉 `io.flutter:flutter_embedding_*` 与各 ABI 的 `flutter_*_debug`，这些**不在 Gradle 的依赖缓存里**，第一次构建必然要下载。默认的 `storage.googleapis.com` 在部分网络下只有 ~90 KB/s（实测一个 1.6 MB 的包要 18 秒），镜像 `storage.flutter-io.cn` 是 1.9 MB/s。构建前设：
-
-  ```bash
-  export FLUTTER_STORAGE_BASE_URL=https://storage.flutter-io.cn
-  export PUB_HOSTED_URL=https://pub.flutter-io.cn
-  ```
-
-  **症状**：构建长时间零输出、`~/.gradle/caches` 大小不增长，Gradle 线程栈停在 `DownloadAction.execute` 读 SSL socket 上。注意它和下面的 Kotlin 死锁症状相似，区别在栈顶。
-
-- **构建卡死（机器 99% 空闲、零下载、永不结束）时，怀疑 Kotlin 编译守护进程的握手。** 症状：Gradle 的 worker 线程 park 在 `DefaultBuildControllers.awaitCompletion` 的 latch 上，Kotlin 守护进程在 `ServerSocket.accept` 等连接，两边碰不上头。解法是让编译在 Gradle 自己的 JVM 里进行（**机器级配置，不进仓库**）：
-
-  > 与上一条的「下载慢」症状相似，区别在栈顶：下载慢时线程栈停在
-  > `DownloadAction.execute`，死锁时停在 `DefaultBuildControllers.awaitCompletion`。
+  `127.0.0.1` 在明文豁免名单里，所以这条路径是被护栏测试允许的。
+- **Android SDK 环境变量是空的**，`sdkmanager`/`adb`/`emulator` 都不在 PATH 上；
+  必须用绝对路径（`~/Android/Sdk/platform-tools/adb`），或靠 `local.properties` 的 `sdk.dir`。
+  **没有 cmdline-tools**，所以装不了新 SDK 包。已装：platform `android-36`、`android-37.0`
+  （正式版，非预览）、build-tools `36.0.0`、system-image `android-37.0`。
+- **模拟器**：`~/Android/Sdk/emulator/emulator -avd Medium_Phone_API_37.0 -no-window`
+  （KVM 可用，`/dev/kvm` 存在）。真机联调用 `adb reverse` + `127.0.0.1`；
+  后端要 `--host 0.0.0.0` 才能被 LAN 直连。
+- **`pip install` 在 PEP 668 系统上会被拒**（系统 Python 标记为
+  `externally-managed-environment`），必须用虚拟环境（见「开发命令」）。
+- **`~/.gradle/caches` 可能是空的**，第一次构建要现下载全部 AGP/Kotlin/AndroidX 依赖，
+  预留 10–20 分钟，别误判成卡死。网络已验证可达（google / maven central / plugins portal）。
+- **构建卡死（机器 99% 空闲、零下载、永不结束）时，怀疑 Kotlin 编译守护进程的握手。**
+  症状：Gradle 的 worker 线程 park 在 `DefaultBuildControllers.awaitCompletion` 的 latch 上，
+  Kotlin 守护进程在 `ServerSocket.accept` 等连接，两边碰不上头。解法是让编译在 Gradle
+  自己的 JVM 里进行（**机器级配置，不进仓库**）：
 
   ```bash
   # ~/.gradle/gradle.properties
   kotlin.compiler.execution.strategy=in-process
   ```
 
-  实测同一台机器上，从"无限等待"变成 8.2 秒。
+  > 与「下载慢」症状相似，区别在栈顶：下载慢时线程栈停在
+  > `DownloadAction.execute`，死锁时停在 `DefaultBuildControllers.awaitCompletion`。
 
-- **跑起来看看**的完整流程（模拟器 + 临时库后端 + `fvm flutter run`）见 `.claude/skills/run-app/SKILL.md`。
+- **Gradle 发行包要绕开 GitHub**（如果需要重新下载 wrapper）：`services.gradle.org` 会 307
+  跳转到 GitHub，而 GitHub 在部分网络下不可达。解法是**预置**到 wrapper 缓存目录，
+  而不是改仓库里的 `gradle-wrapper.properties`——仓库里必须保持官方 URL。
 
 ## 测试结构提示
 
+### 后端
+
 - `ApiTests.setUpClass`：临时 DB + 启动 uvicorn + 冻结时钟。
 - `ApiTests.setUp`：清空三张表 + `sqlite_sequence`，让 AUTOINCREMENT 从 1 重启。
-- 主要接口：`GET /plans/today`、`GET /plans`、`GET /plans/{plan_id}`、`POST /plans`、`PUT /plans/{plan_id}`、`DELETE /plans/{plan_id}`、`POST /records/confirm`、`POST /records/snooze`、`GET /records`。
-- 业务响应使用 `{success, message, data}`，包括计划不存在等失败，目前均返回 HTTP 200（见 `docs/api_design.md`）。FastAPI/Pydantic 参数校验失败保留 HTTP 422 和 `detail` 格式，已有测试验证这一行为。
-- `/plans/today` 的 GET 路由必须定义在 `/plans/{plan_id}` 之前，避免 `today` 被当作整数计划编号校验。
+- 主要接口：`GET /plans/today`、`GET /plans`、`GET /plans/{plan_id}`、`POST /plans`、
+  `PUT /plans/{plan_id}`、`DELETE /plans/{plan_id}`、`POST /records/confirm`、
+  `POST /records/snooze`、`GET /records`。
+- 业务响应使用 `{success, message, data}`，包括计划不存在等失败，目前均返回 HTTP 200
+  （见 `docs/api_design.md`）。FastAPI/Pydantic 参数校验失败保留 HTTP 422 和 `detail` 格式。
+- `/plans/today` 的 GET 路由必须定义在 `/plans/{plan_id}` 之前，避免 `today` 被当作
+  整数计划编号校验。
+
+### 客户端
+
+- `ApiClientTest` / `ApiClientWriteTest`：MockWebServer 覆盖契约的**全部失败路径**
+  （422/404/500、charset 欺骗、超时、连不上、畸形 payload、重复 confirm 的幂等语义）。
+- `AndroidConfigTest`：护栏——明文豁免名单必须恰好是三个回环地址、`INTERNET` 必须在
+  main manifest、baseUrl 的主机必须在豁免名单里。
+- `TimeFormatTest`：补零规则（后端按字符串比较挑下一顿，这是最容易踩的坑）。
+- 仪器测试（`androidTest/`）需要模拟器，默认不在单元测试里跑。
 
 ## 修改前先看
 
 - 接口契约以 `docs/api_design.md` 为准；如果改动与之冲突，**先更新文档**，再改代码与测试。
-- 简单新增字段：先检测 `PRAGMA table_info`，字段缺失时再 `ALTER TABLE ... ADD COLUMN`，不要为此复制替换整张表。修改外键等不能直接 ALTER 的结构时，才参考 `migrate_records_for_plan_deletion`，在同一事务内复制数据、替换表、保留自增序号，失败时回滚；迁移应可重复执行。
-- 状态契约包括 `pending`、`completed`、`delayed`、`unconfirmed`。`pending/unconfirmed` 都未完成；`delayed` 表示延迟完成，不能用于表达 snooze。`completed/delayed` 的重复 confirm 返回已有确认结果，不新增完成记录；snooze 则返回已确认的业务错误（见 `get_confirmed_record`）。数据库目前没有状态 CHECK 约束，不要擅自收紧既有状态。
-- 历史保留：`medicines.plan_id` 使用 `ON DELETE CASCADE`；`records.plan_id` 可空并使用 `ON DELETE SET NULL`。删除计划保留记录，历史查询不能依赖与 `plans` 的 INNER JOIN。
-- `records.plan_title` 是名称快照：confirm 和首次 snooze 新建记录时保存；重复操作、修改或删除计划均不覆盖。旧数据仅回填仍关联计划且快照为空的记录；无法恢复的名称保留 NULL，不猜测名称。
+- **契约以实现为准**：`docs/api_design.md` 与 `backend/main.py` 有两处不一致，客户端按实现建模：
+  - `/plans/today` 的 `next_plan.medicines` **不带 `note`**（只有 `GET /plans/{id}` 带）；
+  - `/records` 的 `time` 是 `HH:mm`，不是文档里写的完整时间戳。
+  改动后端契约时，**客户端 DTO 与契约测试要一起改**。
+- 简单新增字段：先检测 `PRAGMA table_info`，字段缺失时再 `ALTER TABLE ... ADD COLUMN`，
+  不要为此复制替换整张表。修改外键等不能直接 ALTER 的结构时，才参考
+  `migrate_records_for_plan_deletion`，在同一事务内复制数据、替换表、保留自增序号，
+  失败时回滚；迁移应可重复执行。
+- 状态契约包括 `pending`、`completed`、`delayed`、`unconfirmed`。`pending/unconfirmed`
+  都未完成；`delayed` 表示延迟完成，不能用于表达 snooze。`completed/delayed` 的重复
+  confirm 返回已有确认结果，不新增完成记录；snooze 则返回已确认的业务错误
+  （见 `get_confirmed_record`）。数据库目前没有状态 CHECK 约束，不要擅自收紧既有状态。
+- 历史保留：`medicines.plan_id` 使用 `ON DELETE CASCADE`；`records.plan_id` 可空并使用
+  `ON DELETE SET NULL`。删除计划保留记录，历史查询不能依赖与 `plans` 的 INNER JOIN。
+- `records.plan_title` 是名称快照：confirm 和首次 snooze 新建记录时保存；重复操作、
+  修改或删除计划均不覆盖。旧数据仅回填仍关联计划且快照为空的记录；无法恢复的名称
+  保留 NULL，不猜测名称。
