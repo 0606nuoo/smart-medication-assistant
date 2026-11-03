@@ -66,3 +66,68 @@ data class RecordsGroupDto(
     val date: String,
     val records: List<MedicationRecordDto>,
 )
+
+// ---------- 写路径的请求体 ----------
+
+@Serializable
+data class MedicineCreateDto(
+    val name: String,
+    val count: Int,
+    val note: String = "",
+)
+
+@Serializable
+data class PlanCreateDto(
+    val title: String,
+    /** `HH:mm`，必须补零 */
+    val time: String,
+    val medicines: List<MedicineCreateDto>,
+)
+
+@Serializable
+data class ConfirmRecordDto(
+    @SerialName("plan_id") val planId: Int,
+)
+
+@Serializable
+data class SnoozeRecordDto(
+    @SerialName("plan_id") val planId: Int,
+    /** 必须 > 0；不传时后端默认 10 分钟。 */
+    @SerialName("delay_minutes") val delayMinutes: Int = 10,
+)
+
+// ---------- 写路径的响应体 ----------
+
+@Serializable
+data class PlanSummaryDto(
+    @SerialName("plan_id") val planId: Int,
+    val title: String,
+    val time: String,
+)
+
+@Serializable
+data class PlanDetailDto(
+    @SerialName("plan_id") val planId: Int,
+    val title: String,
+    val time: String,
+    val medicines: List<MedicineDto>,
+)
+
+@Serializable
+data class PlanIdDto(
+    @SerialName("plan_id") val planId: Int,
+)
+
+@Serializable
+data class ConfirmResultDto(
+    @SerialName("plan_id") val planId: Int,
+    /** 重复确认时可能是 `delayed`（已存的状态），客户端不得覆盖 UI。 */
+    val status: String,
+    @SerialName("confirm_time") val confirmTime: String? = null,
+)
+
+@Serializable
+data class SnoozeResultDto(
+    @SerialName("plan_id") val planId: Int,
+    @SerialName("next_reminder_time") val nextReminderTime: String,
+)

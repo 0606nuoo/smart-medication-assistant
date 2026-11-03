@@ -25,6 +25,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.smartmedication.assistant.domain.model.RecordsGroup
 import com.smartmedication.assistant.ui.components.LoadErrorView
@@ -36,6 +37,13 @@ import com.smartmedication.assistant.ui.components.UiState
 fun RecordsScreen(viewModel: RecordsViewModel) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()
+
+    // 回到前台时静默刷新：计划可能刚在别处被改过，
+    // 用户看到旧数据会以为没保存成功。
+    LifecycleResumeEffect(Unit) {
+        viewModel.reloadSilently()
+        onPauseOrDispose { }
+    }
 
     Scaffold(
         topBar = { TopAppBar(title = { Text("服药记录") }) },

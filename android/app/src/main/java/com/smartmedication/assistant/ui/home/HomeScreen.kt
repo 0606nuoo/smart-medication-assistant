@@ -34,6 +34,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.smartmedication.assistant.domain.model.Plan
 import com.smartmedication.assistant.domain.model.TodayPlan
@@ -49,6 +50,13 @@ fun HomeScreen(
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()
+
+    // 回到前台时静默刷新：计划可能刚在别处被改过，
+    // 用户看到旧数据会以为没保存成功。
+    LifecycleResumeEffect(Unit) {
+        viewModel.reloadSilently()
+        onPauseOrDispose { }
+    }
 
     Scaffold(
         topBar = { TopAppBar(title = { Text("智能服药助手") }) },

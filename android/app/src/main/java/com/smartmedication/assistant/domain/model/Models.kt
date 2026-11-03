@@ -52,3 +52,33 @@ data class RecordsGroup(
     val date: String,
     val records: List<DoseRecord>,
 )
+
+/** `GET /plans` 的条目：只有 id、名称、时间。 */
+data class PlanSummary(
+    val id: Int,
+    val title: String,
+    val time: String,
+)
+
+/** `GET /plans/{id}` 的完整信息，含药物明细（这里**有** note）。 */
+data class PlanDetail(
+    val id: Int,
+    val title: String,
+    val time: String,
+    val medicines: List<Medicine>,
+)
+
+/** `POST /records/confirm` 的结果。 */
+data class ConfirmResult(
+    val planId: Int,
+    val status: DoseStatus,
+    /** 重复确认时是**原来的**确认时间，客户端不得覆盖。 */
+    val confirmTime: String?,
+)
+
+/** `POST /records/snooze` 的结果。 */
+data class SnoozeResult(
+    val planId: Int,
+    /** 下次提醒时刻，`yyyy-MM-dd HH:mm:ss`。 */
+    val nextReminderTime: String,
+)

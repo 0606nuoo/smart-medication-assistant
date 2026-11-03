@@ -1,5 +1,6 @@
 package com.smartmedication.assistant.ui.settings
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -21,7 +22,7 @@ import com.smartmedication.assistant.BuildConfig
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SettingsScreen() {
+fun SettingsScreen(onOpenPlans: () -> Unit) {
     Scaffold(
         topBar = { TopAppBar(title = { Text("设置") }) },
     ) { padding ->
@@ -33,7 +34,8 @@ fun SettingsScreen() {
             ListItem(
                 leadingContent = { Icon(Icons.Outlined.EditCalendar, contentDescription = null) },
                 headlineContent = { Text("服药计划") },
-                supportingContent = { Text("即将支持") },
+                supportingContent = { Text("查看与编辑服药计划") },
+                modifier = Modifier.clickable(onClick = onOpenPlans),
             )
             HorizontalDivider()
             ListItem(

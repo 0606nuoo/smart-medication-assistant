@@ -4,11 +4,19 @@ import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import com.smartmedication.assistant.data.remote.ApiClient
+import com.smartmedication.assistant.data.repo.PlanRepository
+import com.smartmedication.assistant.data.repo.RecordRepository
 import com.smartmedication.assistant.data.repo.RecordsRepository
 import com.smartmedication.assistant.data.repo.TodayRepository
 import com.smartmedication.assistant.ui.home.HomeViewModel
+import com.smartmedication.assistant.ui.plans.PlanFormViewModel
+import com.smartmedication.assistant.ui.plans.PlanListViewModel
 import com.smartmedication.assistant.ui.records.RecordsViewModel
+import com.smartmedication.assistant.ui.reminder.ReminderViewModel
 import okhttp3.OkHttpClient
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 
 /**
  * 手工依赖容器。
@@ -25,6 +33,24 @@ class AppContainer(context: Context) {
     val todayRepository: TodayRepository = TodayRepository(apiClient)
 
     val recordsRepository: RecordsRepository = RecordsRepository(apiClient)
+
+    val planRepository: PlanRepository = PlanRepository(apiClient)
+
+    val recordRepository: RecordRepository = RecordRepository(apiClient)
+
+    private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 4)
+
+    /**
+     * 应用级提示条的消息通道。
+     *
+     * 提示条要挂在**最外层** Scaffold 上：页面一被 pop 掉，它自己身上的
+     * SnackbarHost 也就跟着没了，"已服用"这句话老人根本看不到。
+     */
+    val messages: SharedFlow<String> = _messages.asSharedFlow()
+
+    fun notify(message: String) {
+        _messages.tryEmit(message)
+    }
 }
 
 /**
@@ -40,6 +66,15 @@ class SmaViewModelFactory(private val container: AppContainer) : ViewModelProvid
 
         modelClass.isAssignableFrom(RecordsViewModel::class.java) ->
             RecordsViewModel(container.recordsRepository)
+
+        modelClass.isAssignableFrom(PlanListViewModel::class.java) ->
+            PlanListViewModel(container.planRepository)
+
+        modelClass.isAssignableFrom(PlanFormViewModel::class.java) ->
+            PlanFormViewModel(container.planRepository)
+
+        modelClass.isAssignableFrom(ReminderViewModel::class.java) ->
+            ReminderViewModel(container.planRepository, container.recordRepository)
 
         else -> throw IllegalArgumentException("未知的 ViewModel：${modelClass.name}")
     } as T

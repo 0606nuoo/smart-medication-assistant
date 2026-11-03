@@ -1,16 +1,24 @@
 package com.smartmedication.assistant.data.repo
 
+import com.smartmedication.assistant.data.remote.ConfirmResultDto
 import com.smartmedication.assistant.data.remote.MedicationRecordDto
 import com.smartmedication.assistant.data.remote.MedicineDto
+import com.smartmedication.assistant.data.remote.PlanDetailDto
 import com.smartmedication.assistant.data.remote.PlanDto
+import com.smartmedication.assistant.data.remote.PlanSummaryDto
 import com.smartmedication.assistant.data.remote.RecordsGroupDto
+import com.smartmedication.assistant.data.remote.SnoozeResultDto
 import com.smartmedication.assistant.data.remote.TodayPlanDto
 import com.smartmedication.assistant.data.remote.TodayStatusEntryDto
 import com.smartmedication.assistant.domain.DoseStatus
+import com.smartmedication.assistant.domain.model.ConfirmResult
 import com.smartmedication.assistant.domain.model.DoseRecord
 import com.smartmedication.assistant.domain.model.Medicine
 import com.smartmedication.assistant.domain.model.Plan
+import com.smartmedication.assistant.domain.model.PlanDetail
+import com.smartmedication.assistant.domain.model.PlanSummary
 import com.smartmedication.assistant.domain.model.RecordsGroup
+import com.smartmedication.assistant.domain.model.SnoozeResult
 import com.smartmedication.assistant.domain.model.TodayEntry
 import com.smartmedication.assistant.domain.model.TodayPlan
 
@@ -59,4 +67,28 @@ internal fun MedicationRecordDto.toDomain(): DoseRecord = DoseRecord(
 internal fun RecordsGroupDto.toDomain(): RecordsGroup = RecordsGroup(
     date = date,
     records = records.map { it.toDomain() },
+)
+
+internal fun PlanSummaryDto.toDomain(): PlanSummary = PlanSummary(
+    id = planId,
+    title = title,
+    time = time,
+)
+
+internal fun PlanDetailDto.toDomain(): PlanDetail = PlanDetail(
+    id = planId,
+    title = title,
+    time = time,
+    medicines = medicines.map { it.toDomain() },
+)
+
+internal fun ConfirmResultDto.toDomain(): ConfirmResult = ConfirmResult(
+    planId = planId,
+    status = DoseStatus.fromWire(status),
+    confirmTime = confirmTime,
+)
+
+internal fun SnoozeResultDto.toDomain(): SnoozeResult = SnoozeResult(
+    planId = planId,
+    nextReminderTime = nextReminderTime,
 )

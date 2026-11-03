@@ -22,4 +22,7 @@ class HomeViewModel(repository: TodayRepository) : ViewModel() {
     fun load() = controller.load()
 
     fun refresh() = controller.refresh()
+
+    /** 页面回到前台时的静默刷新：不闪加载态，失败时保留旧内容。 */
+    fun reloadSilently() = controller.reloadSilently()
 }

@@ -48,6 +48,31 @@ class LoadController<T>(
         startLoad()
     }
 
+    /**
+     * 静默刷新：页面重新回到前台时用。
+     *
+     * 与 [load] 的区别有两条：
+     * - **不回到 Loading 态**。已经显示着内容时切个 tab 就闪一下转圈，是倒退。
+     * - **失败时保留旧内容**。用户正在看的数据比一次网络抖动更重要，
+     *   没有理由把整页换成错误页——只有本来就没有内容时才显示失败。
+     */
+    fun reloadSilently() {
+        if (loadJob?.isActive == true) return
+        val token = ++requestSeq
+        loadJob = scope.launch {
+            try {
+                val data = fetch()
+                if (token != requestSeq) return@launch
+                _state.value = UiState.Ready(data)
+            } catch (e: ApiException) {
+                if (token != requestSeq) return@launch
+                if (_state.value !is UiState.Ready) {
+                    _state.value = UiState.Error(e.message)
+                }
+            }
+        }
+    }
+
     private fun startLoad() {
         val token = ++requestSeq
         _state.value = UiState.Loading
