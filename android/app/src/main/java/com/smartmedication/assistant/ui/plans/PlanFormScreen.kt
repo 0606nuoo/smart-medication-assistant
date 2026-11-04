@@ -21,8 +21,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TimePicker
@@ -42,6 +40,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.smartmedication.assistant.domain.TimeFormat
+import com.smartmedication.assistant.ui.components.LoadingView
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -49,14 +48,15 @@ fun PlanFormScreen(
     viewModel: PlanFormViewModel,
     onBack: () -> Unit,
     planId: Int?,
-    onSaved: () -> Unit,
+    onSaved: (String?) -> Unit,
+    onNotify: (String) -> Unit,
 ) {
     val title by viewModel.title.collectAsStateWithLifecycle()
     val time by viewModel.time.collectAsStateWithLifecycle()
     val medicines by viewModel.medicines.collectAsStateWithLifecycle()
     val formState by viewModel.formState.collectAsStateWithLifecycle()
+    val loading by viewModel.loading.collectAsStateWithLifecycle()
 
-    val snackbarHostState = remember { SnackbarHostState() }
     var showTimePicker by remember { mutableStateOf(false) }
 
     LaunchedEffect(planId) {
@@ -66,16 +66,21 @@ fun PlanFormScreen(
     LaunchedEffect(formState) {
         when (val current = formState) {
             is FormState.Invalid -> {
-                snackbarHostState.showSnackbar(current.message)
+                onNotify(current.message)
                 viewModel.consumeError()
             }
 
             is FormState.Failed -> {
-                snackbarHostState.showSnackbar(current.message)
+                onNotify(current.message)
                 viewModel.consumeError()
             }
 
-            FormState.Saved -> onSaved()
+            is FormState.Saved -> {
+                // 复位：否则旋转屏幕会让这个 effect 重跑，再 pop 一次。
+                viewModel.consumeSaved()
+                onSaved(current.warning)
+            }
+
             else -> Unit
         }
     }
@@ -87,8 +92,16 @@ fun PlanFormScreen(
                 navigationIcon = { BackButton(onBack) },
             )
         },
-        snackbarHost = { SnackbarHost(snackbarHostState) },
     ) { padding ->
+        // 计划详情还在路上时不让编辑：否则用户先填的东西会被加载回来的值冲掉。
+        if (loading) {
+            LoadingView(
+                Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+            )
+            return@Scaffold
+        }
         Column(
             modifier = Modifier
                 .fillMaxSize()

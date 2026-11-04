@@ -9,26 +9,23 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
-import com.smartmedication.assistant.ui.components.BackButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.smartmedication.assistant.domain.model.PlanDetail
+import com.smartmedication.assistant.ui.components.BackButton
 import com.smartmedication.assistant.ui.components.LoadErrorView
 import com.smartmedication.assistant.ui.components.LoadingView
 import com.smartmedication.assistant.ui.components.UiState
@@ -51,8 +48,7 @@ fun ReminderScreen(
 ) {
     val planState by viewModel.plan.collectAsStateWithLifecycle()
     val action by viewModel.action.collectAsStateWithLifecycle()
-
-    val snackbarHostState = remember { SnackbarHostState() }
+    val snoozeMinutes by viewModel.snoozeMinutes.collectAsStateWithLifecycle()
 
     // 计划详情要按 id 现拉：提醒页可能从通知进入（只有 planId），
     // 也可能从首页进入（数据可能已经变了），后端才是唯一事实来源。
@@ -86,7 +82,6 @@ fun ReminderScreen(
                 navigationIcon = { BackButton(onBack) },
             )
         },
-        snackbarHost = { SnackbarHost(snackbarHostState) },
     ) { padding ->
         when (val current = planState) {
             is UiState.Loading -> LoadingView(
@@ -103,8 +98,9 @@ fun ReminderScreen(
                     .padding(padding),
             )
 
-            is UiState.Ready -> ReminderContent(
+            is UiState.Ready -> ReminderContent(  // 内容组合子见下
                 plan = current.data,
+                snoozeMinutes = snoozeMinutes,
                 busy = action == ActionState.Working,
                 onConfirm = viewModel::confirm,
                 onSnooze = { viewModel.snooze() },
@@ -116,8 +112,9 @@ fun ReminderScreen(
 }
 
 @Composable
-private fun ReminderContent(
-    plan: com.smartmedication.assistant.domain.model.PlanDetail,
+internal fun ReminderContent(
+    plan: PlanDetail,
+    snoozeMinutes: Int,
     busy: Boolean,
     onConfirm: () -> Unit,
     onSnooze: () -> Unit,
@@ -172,7 +169,7 @@ private fun ReminderContent(
                 .fillMaxWidth()
                 .height(64.dp),
         ) {
-            Text("10分钟后提醒")
+            Text("${snoozeMinutes}分钟后提醒")
         }
         Spacer(Modifier.height(16.dp))
         FilledTonalButton(
@@ -181,7 +178,6 @@ private fun ReminderContent(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(64.dp),
-            colors = ButtonDefaults.filledTonalButtonColors(),
         ) {
             Text("拍照核对")
         }

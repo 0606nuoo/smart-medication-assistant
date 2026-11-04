@@ -3,12 +3,16 @@ package com.smartmedication.assistant.alarm
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import com.smartmedication.assistant.data.prefs.SettingsStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 /**
  * 服药提醒的闹钟接收器。
  *
- * 收到广播 → 发通知 → 把这个计划的**明天**同一时刻再排一次
- * （计划每天重复，所以响完要续上）。
+ * 收到广播 → 发通知 → 把这个计划**明天**同一时刻再排一次
+ * （计划每天重复，所以响完要续上；今天这一顿标记为已处理，不再打扰）。
  */
 class ReminderReceiver : BroadcastReceiver() {
 
@@ -21,19 +25,35 @@ class ReminderReceiver : BroadcastReceiver() {
         val medicines = intent.getStringArrayExtra(AlarmContracts.EXTRA_PLAN_MEDICINES)
             ?.toList()
             .orEmpty()
+        val isSnooze = intent.action == ReminderScheduler.ACTION_SNOOZE
 
-        NotificationHelper.showReminder(context, planId, title, time, medicines)
+        NotificationHelper.showReminder(
+            context = context,
+            planId = planId,
+            title = title,
+            time = time,
+            medicines = medicines,
+            isSnooze = isSnooze,
+        )
 
-        if (intent.action == ReminderScheduler.ACTION_DAILY) {
-            // 每日提醒响完，续上明天的同一时刻。
-            ReminderScheduler(context).scheduleDaily(
-                PlanSnapshot(
-                    id = planId,
-                    title = title,
-                    time = time,
-                    medicines = medicines,
+        if (isSnooze) return
+
+        // 每日提醒：今天这一顿算处理过了，把闹钟挪到明天。
+        val appContext = context.applicationContext
+        val pendingResult = goAsync()
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                ReminderScheduler(appContext, SettingsStore(appContext)).markHandledToday(
+                    PlanSnapshot(
+                        id = planId,
+                        title = title,
+                        time = time,
+                        medicines = medicines,
+                    )
                 )
-            )
+            } finally {
+                pendingResult.finish()
+            }
         }
     }
 }

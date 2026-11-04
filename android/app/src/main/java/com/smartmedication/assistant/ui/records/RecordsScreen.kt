@@ -27,6 +27,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.smartmedication.assistant.domain.DoseStatus
+import com.smartmedication.assistant.domain.model.DoseRecord
 import com.smartmedication.assistant.domain.model.RecordsGroup
 import com.smartmedication.assistant.ui.components.LoadErrorView
 import com.smartmedication.assistant.ui.components.LoadingView
@@ -55,26 +57,66 @@ fun RecordsScreen(viewModel: RecordsViewModel) {
                 .fillMaxSize()
                 .padding(padding),
         ) {
-            when (val current = state) {
-                is UiState.Loading -> LoadingView(Modifier.fillMaxSize())
-
-                is UiState.Error -> LoadErrorView(
-                    message = current.message,
-                    onRetry = { viewModel.load() },
-                    modifier = Modifier.fillMaxSize(),
-                )
-
-                is UiState.Ready -> RecordsContent(current.data)
-            }
+            RecordsContent(
+                state = state,
+                onRetry = { viewModel.load() },
+            )
         }
     }
 }
 
+/**
+ * 记录页的三态内容。抽出来是为了能在仪器测试里直接喂各种状态。
+ */
 @Composable
-private fun RecordsContent(groups: List<RecordsGroup>) {
+internal fun RecordsContent(
+    state: UiState<List<RecordsGroup>>,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    when (val current = state) {
+        is UiState.Loading -> LoadingView(modifier.fillMaxSize())
+
+        is UiState.Error -> LoadErrorView(
+            message = current.message,
+            onRetry = onRetry,
+            modifier = modifier.fillMaxSize(),
+        )
+
+        is UiState.Ready -> RecordList(current.data, modifier)
+    }
+}
+
+/**
+ * 把同一天同一时刻的多条记录折叠成一条。
+ *
+ * snooze 之后再 confirm，后端会留下**两条**同日记录（一条 pending、一条 completed，
+ * 见 `backend/tests/test_api.py` 的 snooze→confirm 用例）。原样显示就是
+ * "08:00 待完成"和"08:00 已完成"两行，老人会以为要吃两次。
+ * 折叠后取状态最好的那条。
+ */
+private fun List<DoseRecord>.foldByTime(): List<DoseRecord> =
+    groupBy { it.time }
+        .map { (_, records) -> records.maxBy { it.status.displayPriority } }
+        .sortedBy { it.time }
+
+/** 同一条记录有多条时，哪条的状态最"好"（最该展示给用户）。 */
+private val DoseStatus.displayPriority: Int
+    get() = when (this) {
+        DoseStatus.COMPLETED -> 3
+        DoseStatus.DELAYED -> 2
+        DoseStatus.PENDING -> 1
+        DoseStatus.UNCONFIRMED -> 0
+    }
+
+@Composable
+private fun RecordList(
+    groups: List<RecordsGroup>,
+    modifier: Modifier = Modifier,
+) {
     if (groups.isEmpty()) {
         Column(
-            modifier = Modifier.fillMaxSize(),
+            modifier = modifier.fillMaxSize(),
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
@@ -84,14 +126,14 @@ private fun RecordsContent(groups: List<RecordsGroup>) {
     }
 
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
+        modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
     ) {
         items(groups, key = { it.date }) { group ->
             Column {
                 Text(group.date, style = MaterialTheme.typography.titleLarge)
                 Spacer(Modifier.height(8.dp))
-                group.records.forEach { record ->
+                group.records.foldByTime().forEach { record ->
                     ListItem(
                         leadingContent = {
                             Icon(Icons.Filled.Medication, contentDescription = null)

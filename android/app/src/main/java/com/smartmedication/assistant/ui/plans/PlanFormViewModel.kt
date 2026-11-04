@@ -22,9 +22,15 @@ data class MedicineForm(
 sealed interface FormState {
     data object Editing : FormState
     data object Saving : FormState
+
+    /** 校验没过：还没保存。 */
     data class Invalid(val message: String) : FormState
+
+    /** 保存失败：没保存成功。 */
     data class Failed(val message: String) : FormState
-    data object Saved : FormState
+
+    /** 保存成功。[warning] 非空表示"存上了，但闹钟没排成功"——要说给用户听。 */
+    data class Saved(val warning: String? = null) : FormState
 }
 
 class PlanFormViewModel(
@@ -47,9 +53,20 @@ class PlanFormViewModel(
     /** 编辑模式下的计划 id；null 表示新建。 */
     private var planId: Int? = null
 
+    /** 正在从后端拉计划详情。表单在它完成前不让编辑。 */
+    private val _loading = MutableStateFlow(false)
+    val loading: StateFlow<Boolean> = _loading.asStateFlow()
+
+    /** 只加载一次：旋转屏幕时 LaunchedEffect 会重跑，重跑就会把用户填的冲掉。 */
+    private var started = false
+
     fun start(existingPlanId: Int?) {
+        if (started) return
+        started = true
         planId = existingPlanId
         if (existingPlanId == null) return
+
+        _loading.value = true
         viewModelScope.launch {
             try {
                 val plan = repository.loadPlan(existingPlanId)
@@ -60,6 +77,8 @@ class PlanFormViewModel(
                 }.ifEmpty { listOf(MedicineForm()) }
             } catch (e: ApiException) {
                 _formState.value = FormState.Failed(e.message)
+            } finally {
+                _loading.value = false
             }
         }
     }
@@ -120,24 +139,41 @@ class PlanFormViewModel(
 
         _formState.value = FormState.Saving
         viewModelScope.launch {
-            _formState.value = try {
+            try {
                 val id = planId
                 if (id == null) {
                     repository.createPlan(title, normalizedTime, medicines)
                 } else {
                     repository.updatePlan(id, title, normalizedTime, medicines)
                 }
-                // 计划变了就要重排闹钟，否则响的还是老时间。
-                runCatching { syncReminders() }
-                FormState.Saved
             } catch (e: ApiException) {
-                FormState.Failed(e.message)
+                _formState.value = FormState.Failed(e.message)
+                return@launch
             }
+
+            // 计划变了就要重排闹钟，否则响的还是老时间。
+            // **重排失败要说给用户听**：静默吞掉的话，用户看到"保存成功"，
+            // 提醒却还是老时间——比明确报错更糟。
+            val warning = try {
+                syncReminders()
+                null
+            } catch (e: ApiException) {
+                "计划已保存，但提醒没有重新安排，请到设置里检查"
+            }
+            _formState.value = FormState.Saved(warning)
         }
     }
 
+    /** 播报完错误后复位。 */
     fun consumeError() {
         if (_formState.value is FormState.Invalid || _formState.value is FormState.Failed) {
+            _formState.value = FormState.Editing
+        }
+    }
+
+    /** 播报完"已保存"后复位：否则旋转屏幕会再 pop 一次。 */
+    fun consumeSaved() {
+        if (_formState.value is FormState.Saved) {
             _formState.value = FormState.Editing
         }
     }

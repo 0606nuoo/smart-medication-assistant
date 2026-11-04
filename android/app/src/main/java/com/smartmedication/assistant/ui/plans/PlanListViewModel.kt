@@ -40,13 +40,23 @@ class PlanListViewModel(
         viewModelScope.launch {
             try {
                 repository.deletePlan(planId)
-                // 删掉的计划不该再响。
-                runCatching { syncReminders() }
-                _message.value = "已删除服药计划"
-                controller.load()
             } catch (e: ApiException) {
                 _message.value = e.message
+                return@launch
             }
+
+            // 删掉的计划不该再响。取消闹钟失败要说给用户听，
+            // 不能静默——否则用户以为删干净了，其实还会被提醒。
+            val warning = try {
+                syncReminders()
+                null
+            } catch (e: ApiException) {
+                "计划已删除，但提醒没有取消，请到设置里检查"
+            }
+
+            // 用静默刷新：load() 在有请求在飞时会被直接跳过，列表会暂时还显示着已删的计划。
+            controller.reloadSilently()
+            _message.value = warning ?: "已删除服药计划"
         }
     }
 

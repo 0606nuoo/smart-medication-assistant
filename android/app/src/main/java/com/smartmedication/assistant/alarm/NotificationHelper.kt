@@ -45,6 +45,7 @@ object NotificationHelper {
         title: String,
         time: String,
         medicines: List<String>,
+        isSnooze: Boolean = false,
     ) {
         if (!areNotificationsEnabled(context)) return
 
@@ -60,11 +61,14 @@ object NotificationHelper {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
+        // 标题为空（快照损坏或兜底排的闹钟）时给一句能看懂的话，
+        // 老人不该收到一条没有计划名的提醒。
+        val planName = title.ifBlank { "服药计划" }
         val medicineText = medicines.joinToString("\n")
         val notification = NotificationCompat.Builder(context, AlarmContracts.CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("该服药了")
-            .setContentText("$title $time")
+            .setContentTitle(if (isSnooze) "该服药了（稍后提醒）" else "该服药了")
+            .setContentText("$planName $time".trim())
             .setStyle(NotificationCompat.BigTextStyle().bigText(medicineText))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_REMINDER)

@@ -1,0 +1,270 @@
+package com.smartmedication.assistant.ui
+
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.unit.dp
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.smartmedication.assistant.domain.DoseStatus
+import com.smartmedication.assistant.domain.model.Medicine
+import com.smartmedication.assistant.domain.model.Plan
+import com.smartmedication.assistant.domain.model.PlanDetail
+import com.smartmedication.assistant.domain.model.RecordsGroup
+import com.smartmedication.assistant.domain.model.DoseRecord
+import com.smartmedication.assistant.domain.model.TodayEntry
+import com.smartmedication.assistant.domain.model.TodayPlan
+import com.smartmedication.assistant.ui.components.UiState
+import com.smartmedication.assistant.ui.home.HomeContent
+import com.smartmedication.assistant.ui.records.RecordsContent
+import com.smartmedication.assistant.ui.reminder.ReminderContent
+import com.smartmedication.assistant.ui.theme.SmaTheme
+import org.junit.Assert.assertEquals
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/**
+ * 三个屏的界面测试。
+ *
+ * 只钉最要紧的几条：**三态语义**、**重试真的重试**、**按钮够大**、**小屏不溢出**、
+ * **状态文案映射**。这些是最容易回归、又最影响老人使用的。
+ */
+@RunWith(AndroidJUnit4::class)
+class ScreensTest {
+
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    // ---------- 三态语义 ----------
+
+    @Test
+    fun 加载中不得显示今日无服药计划() {
+        composeRule.setContent {
+            SmaTheme {
+                HomeContent(state = UiState.Loading, onRetry = {}, onOpenReminder = {})
+            }
+        }
+
+        composeRule.onNodeWithText("加载中…").assertIsDisplayed()
+        composeRule.onNodeWithText("今日无服药计划").assertDoesNotExist()
+    }
+
+    @Test
+    fun 加载失败显示原因和重试按钮() {
+        composeRule.setContent {
+            SmaTheme {
+                HomeContent(
+                    state = UiState.Error("网络连接失败，请检查网络后重试"),
+                    onRetry = {},
+                    onOpenReminder = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("加载失败").assertIsDisplayed()
+        composeRule.onNodeWithText("网络连接失败，请检查网络后重试").assertIsDisplayed()
+        composeRule.onNodeWithText("重试").assertIsDisplayed()
+        // 失败时更不能出现"今天没有计划"。
+        composeRule.onNodeWithText("今日无服药计划").assertDoesNotExist()
+    }
+
+    @Test
+    fun 真的拿到了空数据才显示今日无服药计划() {
+        composeRule.setContent {
+            SmaTheme {
+                HomeContent(
+                    state = UiState.Ready(TodayPlan(date = "2026-11-04", nextPlan = null, entries = emptyList())),
+                    onRetry = {},
+                    onOpenReminder = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("今日无服药计划").assertIsDisplayed()
+        composeRule.onNodeWithText("加载中…").assertDoesNotExist()
+    }
+
+    @Test
+    fun 记录页加载中不得显示暂无记录() {
+        composeRule.setContent {
+            SmaTheme {
+                RecordsContent(state = UiState.Loading, onRetry = {})
+            }
+        }
+
+        composeRule.onNodeWithText("加载中…").assertIsDisplayed()
+        composeRule.onNodeWithText("暂无记录").assertDoesNotExist()
+    }
+
+    @Test
+    fun 记录页空数据才显示暂无记录() {
+        composeRule.setContent {
+            SmaTheme {
+                RecordsContent(state = UiState.Ready(emptyList()), onRetry = {})
+            }
+        }
+
+        composeRule.onNodeWithText("暂无记录").assertIsDisplayed()
+    }
+
+    // ---------- 重试真的重试 ----------
+
+    @Test
+    fun 点重试会重新加载() {
+        var retried = 0
+        composeRule.setContent {
+            SmaTheme {
+                HomeContent(
+                    state = UiState.Error("网络连接失败，请检查网络后重试"),
+                    onRetry = { retried++ },
+                    onOpenReminder = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("重试").performClick()
+        composeRule.waitForIdle()
+
+        assertEquals(1, retried)
+    }
+
+    // ---------- 内容 ----------
+
+    @Test
+    fun 首页显示下一次服药与药物清单() {
+        val plan = Plan(
+            id = 1,
+            title = "晚间服药",
+            time = "20:00",
+            medicines = listOf(
+                Medicine(id = 1, name = "A类药物", count = 1, note = null),
+                Medicine(id = 2, name = "B类药物", count = 2, note = null),
+            ),
+            status = DoseStatus.PENDING,
+        )
+        composeRule.setContent {
+            SmaTheme {
+                HomeContent(
+                    state = UiState.Ready(
+                        TodayPlan(
+                            date = "2026-11-04",
+                            nextPlan = plan,
+                            entries = listOf(TodayEntry(1, "20:00", DoseStatus.PENDING)),
+                        )
+                    ),
+                    onRetry = {},
+                    onOpenReminder = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("2026-11-04").assertIsDisplayed()
+        composeRule.onNodeWithText("下一次服药").assertIsDisplayed()
+        // "20:00" 会出现在两处（下次服药卡片 + 今日状态列表），断言其一即可。
+        composeRule.onAllNodesWithText("20:00").onFirst().assertIsDisplayed()
+        composeRule.onNodeWithText("A类药物 × 1").assertIsDisplayed()
+        composeRule.onNodeWithText("B类药物 × 2").assertIsDisplayed()
+    }
+
+    @Test
+    fun 状态文案映射正确() {
+        composeRule.setContent {
+            SmaTheme {
+                RecordsContent(
+                    state = UiState.Ready(
+                        listOf(
+                            RecordsGroup(
+                                date = "2026-11-04",
+                                records = listOf(
+                                    DoseRecord("08:00", "早间服药", DoseStatus.COMPLETED),
+                                    DoseRecord("13:00", "午间服药", DoseStatus.DELAYED),
+                                    DoseRecord("20:00", "晚间服药", DoseStatus.PENDING),
+                                    DoseRecord("21:00", "睡前服药", DoseStatus.UNCONFIRMED),
+                                ),
+                            )
+                        )
+                    ),
+                    onRetry = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("已完成").assertIsDisplayed()
+        composeRule.onNodeWithText("延迟完成").assertIsDisplayed()
+        // pending 与 unconfirmed 在界面上都显示「待完成」。
+        composeRule.onAllNodesWithText("待完成").assertCountEquals(2)
+    }
+
+    // ---------- 按钮与尺寸 ----------
+
+    @Test
+    fun 提醒页三个按钮都不小于64dp() {
+        composeRule.setContent {
+            SmaTheme {
+                ReminderContent(
+                    plan = PlanDetail(
+                        id = 1,
+                        title = "晚间服药",
+                        time = "20:00",
+                        medicines = listOf(Medicine(1, "A类药物", 1, null)),
+                    ),
+                    snoozeMinutes = 10,
+                    busy = false,
+                    onConfirm = {},
+                    onSnooze = {},
+                    onOpenVerify = {},
+                )
+            }
+        }
+
+        composeRule.onNode(hasText("已服用") and hasClickAction())
+            .assertHeightIsAtLeast(64.dp)
+        composeRule.onNode(hasText("10分钟后提醒") and hasClickAction())
+            .assertHeightIsAtLeast(64.dp)
+        composeRule.onNode(hasText("拍照核对") and hasClickAction())
+            .assertHeightIsAtLeast(64.dp)
+    }
+
+    @Test
+    fun 小屏上提醒页不溢出且按钮都能滚到() {
+        composeRule.setContent {
+            SmaTheme {
+                // 320×568 是常见的小屏尺寸（Flutter 版就钉过这个尺寸）。
+                Box(Modifier.size(320.dp, 568.dp)) {
+                    ReminderContent(
+                        plan = PlanDetail(
+                            id = 1,
+                            title = "晚间服药",
+                            time = "20:00",
+                            medicines = listOf(
+                                Medicine(1, "A类药物", 1, null),
+                                Medicine(2, "B类药物", 2, null),
+                            ),
+                        ),
+                        snoozeMinutes = 10,
+                        busy = false,
+                        onConfirm = {},
+                        onSnooze = {},
+                        onOpenVerify = {},
+                    )
+                }
+            }
+        }
+
+        // 三个按钮都能滚到可见——「拍照核对」是本页唯一的核药入口。
+        composeRule.onNodeWithText("已服用").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("10分钟后提醒").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("拍照核对").performScrollTo().assertIsDisplayed()
+    }
+}

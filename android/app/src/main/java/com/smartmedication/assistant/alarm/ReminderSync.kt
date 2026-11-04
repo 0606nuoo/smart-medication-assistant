@@ -21,13 +21,13 @@ object ReminderSync {
     /**
      * 拉全部计划，排好闹钟，并把结果写进本地快照。
      *
-     * `GET /plans` 只给 id/名称/时间，药物明细要逐个 `GET /plans/{id}` 才拿得到。
-     * 详情拉失败就退化成"只有名称和时间"——通知少一行字，比整个提醒发不出去强。
+     * 顺序很重要：**先排闹钟，后写快照**。反过来的话，DataStore 写失败
+     * （磁盘满、IO 异常）会让这一次同步一个闹钟都排不上。
      */
     suspend fun sync(context: Context, api: ApiClient, store: SettingsStore) {
         val snapshots = fetchSnapshots(api)
+        ReminderScheduler(context, store).rescheduleAll(snapshots)
         store.saveCachedPlans(snapshots)
-        ReminderScheduler(context).rescheduleAll(snapshots)
     }
 
     /**
@@ -38,7 +38,7 @@ object ReminderSync {
     suspend fun rescheduleFromCache(context: Context, store: SettingsStore) {
         val cached = store.cachedPlans()
         if (cached.isEmpty()) return
-        ReminderScheduler(context).rescheduleAll(cached)
+        ReminderScheduler(context, store).rescheduleAll(cached)
     }
 
     suspend fun fetchSnapshots(api: ApiClient): List<PlanSnapshot> = coroutineScope {

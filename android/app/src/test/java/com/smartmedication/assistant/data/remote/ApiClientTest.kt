@@ -278,26 +278,29 @@ class ApiClientTest {
 
     @Test
     fun `响应头声明 iso-8859-1 时仍按 UTF-8 解出原文`() = runBlocking {
+        // 中文必须放在**会被解析的字段**里：早间服药的 title。
+        // 放在 message 里没用——那个字段不会进 DTO，断言不到中文，
+        // 这条测试就变成了"测空气"：按 latin-1 解码照样能过。
         enqueueJson(
-            """{"success":true,"message":"早间服药","data":{"date":"2026-10-11","next_plan":null,"plans":[]}}""",
+            """{"success":true,"message":"早间服药","data":{"date":"2026-10-11","next_plan":{"plan_id":1,"title":"早间服药","time":"08:00","status":"pending","medicines":[]},"plans":[]}}""",
             contentType = "text/html; charset=iso-8859-1"
         )
 
         val today = client.fetchTodayPlan()
 
-        assertEquals("2026-10-11", today.date)
+        assertEquals("早间服药", today.nextPlan?.title)
     }
 
     @Test
     fun `响应头声明 gbk 时仍按 UTF-8 解出原文`() = runBlocking {
         enqueueJson(
-            """{"success":true,"message":"晚间服药","data":{"date":"2026-10-11","next_plan":null,"plans":[]}}""",
+            """{"success":true,"message":"晚间服药","data":{"date":"2026-10-11","next_plan":{"plan_id":2,"title":"晚间服药","time":"20:00","status":"pending","medicines":[]},"plans":[]}}""",
             contentType = "application/json; charset=gbk"
         )
 
         val today = client.fetchTodayPlan()
 
-        assertEquals("2026-10-11", today.date)
+        assertEquals("晚间服药", today.nextPlan?.title)
     }
 
     // ---------- 传输层 ----------

@@ -38,14 +38,19 @@ class LoadController<T>(
     /** 首次加载 / 重试。不带下拉刷新的动画。 */
     fun load() {
         if (loadJob?.isActive == true) return
-        startLoad()
+        startLoad(showLoading = true)
     }
 
-    /** 下拉刷新。 */
+    /**
+     * 下拉刷新。
+     *
+     * **已经有内容时不清空画面**——下拉刷新应该只转那个小指示器，
+     * 整页变成"加载中…"会让用户以为数据没了，而且指示器本身也看不见了。
+     */
     fun refresh() {
         if (loadJob?.isActive == true) return
         _isRefreshing.value = true
-        startLoad()
+        startLoad(showLoading = _state.value !is UiState.Ready)
     }
 
     /**
@@ -58,24 +63,12 @@ class LoadController<T>(
      */
     fun reloadSilently() {
         if (loadJob?.isActive == true) return
-        val token = ++requestSeq
-        loadJob = scope.launch {
-            try {
-                val data = fetch()
-                if (token != requestSeq) return@launch
-                _state.value = UiState.Ready(data)
-            } catch (e: ApiException) {
-                if (token != requestSeq) return@launch
-                if (_state.value !is UiState.Ready) {
-                    _state.value = UiState.Error(e.message)
-                }
-            }
-        }
+        startLoad(showLoading = false, keepContentOnError = true)
     }
 
-    private fun startLoad() {
+    private fun startLoad(showLoading: Boolean, keepContentOnError: Boolean = false) {
         val token = ++requestSeq
-        _state.value = UiState.Loading
+        if (showLoading) _state.value = UiState.Loading
         loadJob = scope.launch {
             try {
                 val data = fetch()
@@ -85,6 +78,7 @@ class LoadController<T>(
                 // 只 catch ApiException：其余异常只可能是代码 bug，
                 // 不该拿英文糊弄老人，也不该被当成"网络失败"掩盖过去。
                 if (token != requestSeq) return@launch
+                if (keepContentOnError && _state.value is UiState.Ready) return@launch
                 _state.value = UiState.Error(e.message)
             } finally {
                 if (token == requestSeq) _isRefreshing.value = false

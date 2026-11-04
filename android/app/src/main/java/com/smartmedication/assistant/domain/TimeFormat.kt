@@ -21,10 +21,4 @@ object TimeFormat {
     }
 
     fun isValid(value: String): Boolean = normalize(value) != null
-
-    /** 当前时刻的 `HH:mm`（本地时区）。 */
-    fun nowTime(): String {
-        val now = java.time.LocalTime.now()
-        return "%02d:%02d".format(now.hour, now.minute)
-    }
 }

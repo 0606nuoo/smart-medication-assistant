@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.smartmedication.assistant.alarm.PlanSnapshot
 import com.smartmedication.assistant.alarm.ReminderScheduler
+import com.smartmedication.assistant.data.prefs.SettingsStore
 import com.smartmedication.assistant.data.remote.ApiException
 import com.smartmedication.assistant.data.repo.PlanRepository
 import com.smartmedication.assistant.data.repo.RecordRepository
@@ -14,9 +15,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import java.time.LocalDateTime
-import java.time.ZoneId
-import java.time.format.DateTimeFormatter
 
 /**
  * 服药提醒页的状态。
@@ -35,10 +33,14 @@ class ReminderViewModel(
     private val planRepository: PlanRepository,
     private val recordRepository: RecordRepository,
     private val scheduler: ReminderScheduler,
+    private val store: SettingsStore,
 ) : ViewModel() {
 
     /** 当前提醒的计划 id。放在最前面声明：下面的 lambda 会在加载时才读它。 */
     private var currentPlanId: Int = 0
+
+    /** 当前计划详情，snooze 排闹钟时用来带药名。 */
+    private var currentPlan: PlanDetail? = null
 
     private val controller = LoadController<PlanDetail>(viewModelScope) {
         planRepository.loadPlan(currentPlanId)
@@ -46,16 +48,12 @@ class ReminderViewModel(
 
     val plan: StateFlow<UiState<PlanDetail>> = controller.state
 
-    /** 当前计划详情，snooze 排闹钟时用来带药名。 */
-    private var currentPlan: PlanDetail? = null
-
     private val _action = MutableStateFlow<ActionState>(ActionState.Idle)
     val action: StateFlow<ActionState> = _action.asStateFlow()
 
-    fun load(planId: Int) {
-        currentPlanId = planId
-        controller.load()
-    }
+    /** 稍后提醒的分钟数（用户在设置里可改）。 */
+    private val _snoozeMinutes = MutableStateFlow(DEFAULT_SNOOZE_MINUTES)
+    val snoozeMinutes: StateFlow<Int> = _snoozeMinutes.asStateFlow()
 
     init {
         viewModelScope.launch {
@@ -63,45 +61,49 @@ class ReminderViewModel(
                 if (state is UiState.Ready) currentPlan = state.data
             }
         }
+        viewModelScope.launch {
+            _snoozeMinutes.value = store.snoozeMinutes()
+        }
+    }
+
+    fun load(planId: Int) {
+        currentPlanId = planId
+        controller.load()
     }
 
     /** 重试：重新拉当前计划的详情。 */
     fun retry() = controller.load()
 
-    /** 已服用。重复确认时展示后端返回的既有结果，不覆盖、不新增。 */
+    /**
+     * 已服用。
+     *
+     * 重复确认时展示后端返回的既有结果，不覆盖、不新增。
+     * 同时把本地状态收干净：撤掉稍后提醒的闹钟，今天这一顿标记为已处理
+     * （每日闹钟挪到明天）——否则会提醒一个用户刚吃过的药。
+     */
     fun confirm() = runAction {
         val result = recordRepository.confirm(currentPlanId)
+        scheduler.cancelSnooze(currentPlanId)
+        currentPlan?.let { scheduler.markHandledToday(it.toSnapshot()) }
         "已确认服药（${result.status.label}）"
     }
 
-    /** 稍后提醒。已确认过时后端会返回业务失败，原样透出。 */
-    fun snooze(delayMinutes: Int = 10) = runAction {
-        val result = recordRepository.snooze(currentPlanId, delayMinutes)
-        // 后端给了下次提醒时刻，本地按它排一个一次性闹钟。
-        scheduleSnoozeAlarm(result.nextReminderTime)
-        "将在 $delayMinutes 分钟后再次提醒"
-    }
-
-    /** 把后端返回的「yyyy-MM-dd HH:mm:ss」换算成毫秒时间戳。 */
-    private fun parseServerTime(value: String): Long? = runCatching {
-        LocalDateTime.parse(value, SERVER_TIME_FORMAT)
-            .atZone(ZoneId.systemDefault())
-            .toInstant()
-            .toEpochMilli()
-    }.getOrNull()
-
-    private fun scheduleSnoozeAlarm(nextReminderTime: String) {
-        val triggerAt = parseServerTime(nextReminderTime) ?: return
-        val plan = currentPlan
-        scheduler.scheduleSnooze(
-            PlanSnapshot(
-                id = currentPlanId,
-                title = plan?.title.orEmpty(),
-                time = plan?.time.orEmpty(),
-                medicines = plan?.medicines?.map { "${it.name} × ${it.count}" }.orEmpty(),
-            ),
-            triggerAt,
-        )
+    /**
+     * 稍后提醒。已确认过时后端会返回业务失败，原样透出。
+     */
+    fun snooze() = runAction {
+        val minutes = _snoozeMinutes.value
+        recordRepository.snooze(currentPlanId, minutes)
+        // 排闹钟用**本机时钟**：后端返回的 next_reminder_time 是服务端本地时间的
+        // 裸字符串，按本机时区解释会差一个时区（后端 UTC + 手机 CST → 差 8 小时）。
+        // 延迟是相对量，"本机 now + 延迟"最稳。
+        currentPlan?.let { plan ->
+            scheduler.scheduleSnooze(
+                plan.toSnapshot(),
+                System.currentTimeMillis() + minutes * 60_000L,
+            )
+        }
+        "将在 $minutes 分钟后再次提醒"
     }
 
     private fun runAction(block: suspend () -> String) {
@@ -116,13 +118,19 @@ class ReminderViewModel(
         }
     }
 
-    companion object {
-        private val SERVER_TIME_FORMAT: DateTimeFormatter =
-            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
-    }
-
     /** 动作结果播报完毕后复位，避免旋转屏幕后重复弹 SnackBar。 */
     fun consumeAction() {
         _action.value = ActionState.Idle
+    }
+
+    private fun PlanDetail.toSnapshot(): PlanSnapshot = PlanSnapshot(
+        id = id,
+        title = title,
+        time = time,
+        medicines = medicines.map { "${it.name} × ${it.count}" },
+    )
+
+    companion object {
+        const val DEFAULT_SNOOZE_MINUTES = 10
     }
 }

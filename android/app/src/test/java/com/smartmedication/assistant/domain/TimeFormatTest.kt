@@ -47,9 +47,4 @@ class TimeFormatTest {
         assertTrue(TimeFormat.isValid("9:00"))
         assertFalse(TimeFormat.isValid("24:00"))
     }
-
-    @Test
-    fun `当前时刻是零填充的 HH mm`() {
-        assertTrue(TimeFormat.nowTime().matches(Regex("^([01]\\d|2[0-3]):[0-5]\\d$")))
-    }
 }

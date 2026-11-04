@@ -16,10 +16,10 @@ import com.smartmedication.assistant.ui.plans.PlanFormViewModel
 import com.smartmedication.assistant.ui.plans.PlanListViewModel
 import com.smartmedication.assistant.ui.records.RecordsViewModel
 import com.smartmedication.assistant.ui.reminder.ReminderViewModel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.receiveAsFlow
 import okhttp3.OkHttpClient
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.SharedFlow
-import kotlinx.coroutines.flow.asSharedFlow
 
 /**
  * 手工依赖容器。
@@ -43,25 +43,27 @@ class AppContainer(context: Context) {
 
     val recordRepository: RecordRepository = RecordRepository(apiClient)
 
-    private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    /** 本地设置与闹钟所需的本地状态。 */
+    val settingsStore: SettingsStore = SettingsStore(appContext)
+
+    /** 闹钟调度器。 */
+    val reminderScheduler: ReminderScheduler = ReminderScheduler(appContext, settingsStore)
 
     /**
      * 应用级提示条的消息通道。
      *
      * 提示条要挂在**最外层** Scaffold 上：页面一被 pop 掉，它自己身上的
      * SnackbarHost 也就跟着没了，"已服用"这句话老人根本看不到。
+     *
+     * 用 Channel 而不是 SharedFlow：SharedFlow 的缓冲区满了会**静默丢弃**新消息，
+     * 而提示条恰恰不能丢。
      */
-    val messages: SharedFlow<String> = _messages.asSharedFlow()
+    private val messageChannel = Channel<String>(Channel.UNLIMITED)
+    val messages: Flow<String> = messageChannel.receiveAsFlow()
 
     fun notify(message: String) {
-        _messages.tryEmit(message)
+        messageChannel.trySend(message)
     }
-
-    /** 闹钟调度器。 */
-    val reminderScheduler: ReminderScheduler = ReminderScheduler(appContext)
-
-    /** 本地设置与闹钟快照缓存。 */
-    val settingsStore: SettingsStore = SettingsStore(appContext)
 
     /**
      * 从后端拉计划并重排闹钟。
@@ -99,6 +101,7 @@ class SmaViewModelFactory(private val container: AppContainer) : ViewModelProvid
                 container.planRepository,
                 container.recordRepository,
                 container.reminderScheduler,
+                container.settingsStore,
             )
 
         else -> throw IllegalArgumentException("未知的 ViewModel：${modelClass.name}")

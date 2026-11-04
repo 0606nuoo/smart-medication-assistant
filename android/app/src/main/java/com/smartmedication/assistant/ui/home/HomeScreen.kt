@@ -68,31 +68,53 @@ fun HomeScreen(
                 .fillMaxSize()
                 .padding(padding),
         ) {
-            when (val current = state) {
-                is UiState.Loading -> LoadingView(Modifier.fillMaxSize())
-
-                is UiState.Error -> LoadErrorView(
-                    message = current.message,
-                    onRetry = { viewModel.load() },
-                    modifier = Modifier.fillMaxSize(),
-                )
-
-                is UiState.Ready -> HomeContent(
-                    today = current.data,
-                    onOpenReminder = onOpenReminder,
-                )
-            }
+            HomeContent(
+                state = state,
+                onRetry = { viewModel.load() },
+                onOpenReminder = onOpenReminder,
+            )
         }
     }
 }
 
+/**
+ * 首页的三态内容。
+ *
+ * 抽出来是为了能在仪器测试里直接喂各种状态——
+ * 三态语义（加载中 > 失败 > 内容）是最容易回归的设计决定。
+ */
 @Composable
-private fun HomeContent(
+internal fun HomeContent(
+    state: UiState<TodayPlan>,
+    onRetry: () -> Unit,
+    onOpenReminder: (Plan) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    when (val current = state) {
+        is UiState.Loading -> LoadingView(modifier.fillMaxSize())
+
+        is UiState.Error -> LoadErrorView(
+            message = current.message,
+            onRetry = onRetry,
+            modifier = modifier.fillMaxSize(),
+        )
+
+        is UiState.Ready -> TodayContent(
+            today = current.data,
+            onOpenReminder = onOpenReminder,
+            modifier = modifier,
+        )
+    }
+}
+
+@Composable
+private fun TodayContent(
     today: TodayPlan,
     onOpenReminder: (Plan) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
+        modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
