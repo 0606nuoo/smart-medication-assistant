@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Compose 负责真正的配色，这里只给窗口一个无 ActionBar 的底色，避免启动瞬间闪白/闪黑。 -->
+    <style name="Theme.Sma" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@android:color/white</item>
+    </style>
+</resources>
