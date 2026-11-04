@@ -10,7 +10,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Medication
+import androidx.compose.material.icons.outlined.Medication
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -30,8 +30,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.smartmedication.assistant.domain.DoseStatus
 import com.smartmedication.assistant.domain.model.DoseRecord
 import com.smartmedication.assistant.domain.model.RecordsGroup
+import com.smartmedication.assistant.ui.theme.Dimens
 import com.smartmedication.assistant.ui.components.LoadErrorView
 import com.smartmedication.assistant.ui.components.LoadingView
+import com.smartmedication.assistant.ui.components.StatusLabel
 import com.smartmedication.assistant.ui.components.UiState
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -127,16 +129,16 @@ private fun RecordList(
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
+        contentPadding = PaddingValues(Dimens.ScreenPadding),
     ) {
         items(groups, key = { it.date }) { group ->
             Column {
                 Text(group.date, style = MaterialTheme.typography.titleLarge)
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(Dimens.SpaceSm))
                 group.records.foldByTime().forEach { record ->
                     ListItem(
                         leadingContent = {
-                            Icon(Icons.Filled.Medication, contentDescription = null)
+                            Icon(Icons.Outlined.Medication, contentDescription = null)
                         },
                         headlineContent = {
                             // 计划被删掉时，名称快照可能取不回来。
@@ -146,7 +148,7 @@ private fun RecordList(
                             Text(record.time)
                         },
                         trailingContent = {
-                            Text(record.status.label, style = MaterialTheme.typography.bodyMedium)
+                            StatusLabel(record.status)
                         },
                     )
                     HorizontalDivider()

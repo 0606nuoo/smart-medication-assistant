@@ -136,7 +136,25 @@ cd android
   （该权限仅限闹钟/日历类应用），自测分发不受影响。
 - **material3 1.4.0 稳定版没有公开的 Expressive API**：`MaterialExpressiveTheme`、
   `MotionScheme.expressive()`、expressive 圆角全是 `internal`，编译会直接报
-  "it is internal in file"。要用真正的 Expressive 得切 1.5.0-beta02（beta 版）。
+  "it is internal in file"。要用真正的 Expressive 得切 1.5.0-beta02（beta 版）——
+  **视觉定稿时决定不切**：服药提醒的价值在"到点必响"，不在观感，而 beta 的 API 还会变。
+- **状态色是扩展出来的，不是色板自带的**：M3 基线色板没有 success / warning 角色
+  （`primary` 是紫、`tertiary` 是粉褐）。绿/琥珀在 `ui/theme/StatusPalette.kt`，
+  **原始值是纯 Kotlin 的 Int**（不引 Compose，好让单测直接算对比度），
+  对比度由 `StatusContrastTest` 钉住（浅/深底各 ≥ 4.5:1，WCAG AA）——**改色值前先跑那个测试**。
+- **按钮最小高度 64dp 是对老人的承诺**，不是随手定的数（归档的 Flutter 版钉过并有测试断言）。
+  用 `ui/components/BigButtons.kt` 的四个包装（`SmaButton` / `SmaOutlinedButton` /
+  `SmaTonalButton` / `SmaTextButton`），**别再每处写 `.height(64.dp)`**——写十遍就漏一遍。
+  对话框里的按钮不套（64dp 高的弹窗按钮会变成怪物）。
+- **字号缩放只作用于文字**：走 `LocalDensity` 的 fontScale，`sp` 会变、**`dp` 不会**。
+  所以按钮的 64dp 在任何档位下都是 64dp，缩放不会让触控目标变形。
+- **提示条只能有一个**：`SnackbarHost` 挂在最外层 `SmaApp` 的 Scaffold 上。
+  页面里再挂一个，同一条提示会因为所在路由不同而出现在不同地方。
+- **启动图标不是可有可无的**：原来用的是 Flutter 模板默认的 logo，现在是自适应图标
+  （矢量前景 + `mipmap-anydpi-v26`）。`minSdk 26` → 不需要 legacy PNG 兜底。
+- **计划时间不合法时不要留白**：后端不校验 `time`，直接调 API 能建出 `time=""` 的计划。
+  首页「下一次服药」卡片遇到非法时间要显示「时间未设置」（error 色），
+  空白看着像"没加载出来"。闹钟调度那边已经会跳过这类计划（排不了）。
 - **AGP 9 的内置 Kotlin 迁移**：当前用的是经典 DSL + 显式 `org.jetbrains.kotlin.android`
   插件（`gradle.properties` 里 `android.newDsl=false`、`android.builtInKotlin=false`），
   与 `legacy/flutter-app/android` 相同的已验证组合。AGP 会提示可以迁移到内置 Kotlin，

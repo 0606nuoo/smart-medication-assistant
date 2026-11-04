@@ -19,6 +19,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -26,6 +27,8 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TimePicker
 import androidx.compose.material3.TopAppBar
 import com.smartmedication.assistant.ui.components.BackButton
+import com.smartmedication.assistant.ui.components.SmaButton
+import com.smartmedication.assistant.ui.components.SmaTextButton
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -41,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.smartmedication.assistant.domain.TimeFormat
 import com.smartmedication.assistant.ui.components.LoadingView
+import com.smartmedication.assistant.ui.theme.Dimens
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -107,7 +111,7 @@ fun PlanFormScreen(
                 .fillMaxSize()
                 .padding(padding)
                 .verticalScroll(rememberScrollState())
-                .padding(24.dp),
+                .padding(Dimens.FormPadding),
         ) {
             OutlinedTextField(
                 value = title,
@@ -117,7 +121,7 @@ fun PlanFormScreen(
                 modifier = Modifier.fillMaxWidth(),
             )
 
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(Dimens.SpaceMd))
 
             OutlinedTextField(
                 value = time,
@@ -129,16 +133,17 @@ fun PlanFormScreen(
                 modifier = Modifier.fillMaxWidth(),
             )
 
-            Spacer(Modifier.height(8.dp))
-            TextButton(onClick = { showTimePicker = true }) {
+            Spacer(Modifier.height(Dimens.SpaceSm))
+            // 页面级的主动作也要够大：原来 TextButton 默认才 40dp。
+            SmaTextButton(onClick = { showTimePicker = true }) {
                 Text("选择时间")
             }
 
-            Spacer(Modifier.height(16.dp))
-            Text("药物", style = androidx.compose.material3.MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(Dimens.SpaceMd))
+            Text("药物", style = MaterialTheme.typography.titleMedium)
 
             medicines.forEachIndexed { index, medicine ->
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(Dimens.SpaceSm))
                 MedicineRow(
                     medicine = medicine,
                     onChange = { viewModel.onMedicineChange(index, it) },
@@ -147,24 +152,22 @@ fun PlanFormScreen(
                 )
             }
 
-            Spacer(Modifier.height(8.dp))
-            TextButton(onClick = viewModel::addMedicine) {
+            Spacer(Modifier.height(Dimens.SpaceSm))
+            SmaTextButton(onClick = viewModel::addMedicine) {
                 Icon(Icons.Outlined.Add, contentDescription = null)
-                Spacer(Modifier.width(8.dp))
+                Spacer(Modifier.width(Dimens.SpaceSm))
                 Text("添加药物")
             }
 
-            Spacer(Modifier.height(24.dp))
-            Button(
+            Spacer(Modifier.height(Dimens.SpaceLg))
+            SmaButton(
                 onClick = viewModel::save,
                 enabled = formState != FormState.Saving,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(64.dp),
+                modifier = Modifier.fillMaxWidth(),
             ) {
                 Text("保存计划")
             }
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(Dimens.SpaceLg))
         }
     }
 
@@ -199,7 +202,7 @@ private fun MedicineRow(
                 singleLine = true,
                 modifier = Modifier.weight(1f),
             )
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.width(Dimens.SpaceSm))
             OutlinedTextField(
                 value = medicine.count,
                 onValueChange = { value ->
@@ -215,12 +218,12 @@ private fun MedicineRow(
                     Icon(
                         Icons.Outlined.Delete,
                         contentDescription = "删除该药物",
-                        tint = androidx.compose.material3.MaterialTheme.colorScheme.error,
+                        tint = MaterialTheme.colorScheme.error,
                     )
                 }
             }
         }
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(Dimens.SpaceSm))
         OutlinedTextField(
             value = medicine.note,
             onValueChange = { value -> onChange { it.copy(note = value) } },

@@ -18,7 +18,6 @@ import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItem
@@ -31,16 +30,18 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.smartmedication.assistant.domain.TimeFormat
 import com.smartmedication.assistant.domain.model.Plan
 import com.smartmedication.assistant.domain.model.TodayPlan
 import com.smartmedication.assistant.ui.components.LoadErrorView
 import com.smartmedication.assistant.ui.components.LoadingView
+import com.smartmedication.assistant.ui.components.SmaTonalButton
+import com.smartmedication.assistant.ui.components.StatusLabel
 import com.smartmedication.assistant.ui.components.UiState
+import com.smartmedication.assistant.ui.theme.Dimens
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -115,20 +116,20 @@ private fun TodayContent(
 ) {
     LazyColumn(
         modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+        contentPadding = PaddingValues(Dimens.ScreenPadding),
+        verticalArrangement = Arrangement.spacedBy(Dimens.SpaceXs),
     ) {
         item {
             Text(today.date, style = MaterialTheme.typography.titleMedium)
         }
         item {
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(Dimens.SpaceMd))
             NextPlanCard(next = today.nextPlan, onOpenReminder = onOpenReminder)
         }
         item {
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(Dimens.SpaceLg))
             Text("今日服药状态", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(Dimens.SpaceSm))
         }
         if (today.entries.isEmpty()) {
             item {
@@ -141,10 +142,10 @@ private fun TodayContent(
                         Icon(Icons.Outlined.Medication, contentDescription = null)
                     },
                     headlineContent = {
-                        Text(entry.time, fontWeight = FontWeight.SemiBold)
+                        Text(entry.time, style = MaterialTheme.typography.titleMedium)
                     },
                     trailingContent = {
-                        Text(entry.status.label, style = MaterialTheme.typography.bodyMedium)
+                        StatusLabel(entry.status)
                     },
                 )
                 HorizontalDivider()
@@ -169,7 +170,7 @@ private fun NextPlanCard(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(24.dp),
+                    .padding(Dimens.FormPadding),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Text(
@@ -191,23 +192,34 @@ private fun NextPlanCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(24.dp),
+                .padding(Dimens.FormPadding),
         ) {
             Text("下一次服药", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(8.dp))
-            Text(next.time, style = MaterialTheme.typography.displaySmall)
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(Dimens.SpaceSm))
+            // 时间不合法时不能留白——空白看着像"没加载出来"，
+            // 其实是这个计划的时间有问题（后端不校验 time，客户端表单会拦）。
+            // 说清楚比留白强。
+            if (TimeFormat.isValid(next.time)) {
+                Text(next.time, style = MaterialTheme.typography.displaySmall)
+            } else {
+                Text(
+                    "时间未设置",
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+            Spacer(Modifier.height(Dimens.SpaceMd))
             next.medicines.forEach { medicine ->
                 Text(
                     "${medicine.name} × ${medicine.count}",
                     style = MaterialTheme.typography.titleLarge,
-                    modifier = Modifier.padding(vertical = 4.dp),
+                    modifier = Modifier.padding(vertical = Dimens.SpaceXs),
                 )
             }
-            Spacer(Modifier.height(16.dp))
-            FilledTonalButton(onClick = { onOpenReminder(next) }) {
+            Spacer(Modifier.height(Dimens.SpaceMd))
+            SmaTonalButton(onClick = { onOpenReminder(next) }) {
                 Icon(Icons.Outlined.NotificationsActive, contentDescription = null)
-                Spacer(Modifier.width(8.dp))
+                Spacer(Modifier.width(Dimens.SpaceSm))
                 Text("查看提醒")
             }
         }

@@ -18,6 +18,14 @@ import com.smartmedication.assistant.R
  */
 object NotificationHelper {
 
+    /**
+     * 通知呼吸灯的颜色：M3 基线紫的 `primary`。
+     *
+     * 渠道一旦创建就**改不了**（`createNotificationChannel` 对已存在的渠道
+     * 只更新名字和描述），所以换颜色得改渠道 id、让系统新建一个。
+     */
+    private const val NotificationLightColor = 0xFF6750A4.toInt()
+
     fun createChannel(context: Context) {
         val channel = NotificationChannel(
             AlarmContracts.CHANNEL_ID,
@@ -27,6 +35,9 @@ object NotificationHelper {
             description = "到点提醒您按时服药"
             enableVibration(true)
             enableLights(true)
+            // 呼吸灯的颜色：M3 基线紫。
+            // 原来开了灯却不给颜色，系统只能用默认色调——老人分不出这是服药提醒。
+            setLightColor(NotificationLightColor)
             setShowBadge(true)
         }
         context.getSystemService(NotificationManager::class.java).createNotificationChannel(channel)

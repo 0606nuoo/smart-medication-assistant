@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.Refresh
-import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -20,6 +19,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.smartmedication.assistant.ui.theme.Dimens
 
 /** 加载中。三块内容缺一不可：转圈、"加载中…"文案。 */
 @Composable
@@ -27,14 +27,14 @@ fun LoadingView(modifier: Modifier = Modifier) {
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(vertical = 32.dp),
+            .padding(vertical = Dimens.SpaceXl),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         CircularProgressIndicator(
             modifier = Modifier.size(48.dp),
             strokeWidth = 4.dp,
         )
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(Dimens.SpaceMd))
         Text("加载中…", style = MaterialTheme.typography.titleMedium)
     }
 }
@@ -53,7 +53,7 @@ fun LoadErrorView(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(vertical = 24.dp),
+            .padding(vertical = Dimens.SpaceLg),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
@@ -63,18 +63,19 @@ fun LoadErrorView(
             modifier = Modifier.size(56.dp),
             tint = MaterialTheme.colorScheme.error,
         )
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(Dimens.SpaceMd))
         Text("加载失败", style = MaterialTheme.typography.headlineSmall)
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(Dimens.SpaceMd))
         Text(
             text = message,
             style = MaterialTheme.typography.titleMedium,
             textAlign = TextAlign.Center,
         )
-        Spacer(Modifier.height(24.dp))
-        Button(onClick = onRetry) {
+        Spacer(Modifier.height(Dimens.SpaceLg))
+        // 「重试」是老人唯一的补救入口，必须够大——原来只有 M3 默认的 40dp。
+        SmaButton(onClick = onRetry) {
             Icon(Icons.Outlined.Refresh, contentDescription = null)
-            Spacer(Modifier.size(8.dp))
+            Spacer(Modifier.size(Dimens.SpaceSm))
             Text("重试")
         }
     }

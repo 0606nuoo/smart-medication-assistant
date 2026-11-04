@@ -9,19 +9,19 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import com.smartmedication.assistant.ui.components.BackButton
+import com.smartmedication.assistant.ui.components.SmaButton
+import com.smartmedication.assistant.ui.components.SmaTextButton
+import com.smartmedication.assistant.ui.theme.Dimens
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.unit.dp
 
 /**
  * 药片核对页（占位）。
@@ -45,13 +45,13 @@ fun VerifyImageScreen(onBack: () -> Unit) {
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .padding(24.dp),
+                .padding(Dimens.FormPadding),
         ) {
             Text(
                 text = "请将本次准备的药片摆好",
                 style = MaterialTheme.typography.titleLarge,
             )
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(Dimens.SpaceLg))
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -65,26 +65,22 @@ fun VerifyImageScreen(onBack: () -> Unit) {
                     textAlign = TextAlign.Center,
                 )
             }
-            Spacer(Modifier.height(24.dp))
-            Button(
+            Spacer(Modifier.height(Dimens.SpaceLg))
+            SmaButton(
                 onClick = {},
                 enabled = false,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(64.dp),
+                modifier = Modifier.fillMaxWidth(),
             ) {
                 Text("拍照")
             }
-            Spacer(Modifier.height(12.dp))
-            TextButton(
+            Spacer(Modifier.height(Dimens.SpaceMd))
+            SmaTextButton(
                 onClick = onBack,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(64.dp),
+                modifier = Modifier.fillMaxWidth(),
             ) {
                 Text("返回")
             }
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(Dimens.SpaceLg))
         }
     }
 }

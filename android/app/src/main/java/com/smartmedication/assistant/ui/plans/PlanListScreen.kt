@@ -2,6 +2,7 @@ package com.smartmedication.assistant.ui.plans
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -16,6 +17,7 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
@@ -23,8 +25,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -53,17 +53,20 @@ fun PlanListScreen(
     onBack: () -> Unit,
     onCreate: () -> Unit,
     onEdit: (Int) -> Unit,
+    onNotify: (String) -> Unit,
 ) {
     val plansState by viewModel.plans.collectAsStateWithLifecycle()
     val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()
     val message by viewModel.message.collectAsStateWithLifecycle()
 
-    val snackbarHostState = remember { SnackbarHostState() }
     var pendingDelete by remember { mutableStateOf<PlanSummary?>(null) }
 
+    // 提示条走**全局**那一个（挂在 SmaApp 的最外层 Scaffold 上）。
+    // 原来这里自己挂了一个 SnackbarHost，同一条提示会因为所在路由不同
+    // 而出现在不同地方——用户在计划页看到的和首页看到的不是一个位置。
     LaunchedEffect(message) {
         message?.let {
-            snackbarHostState.showSnackbar(it)
+            onNotify(it)
             viewModel.consumeMessage()
         }
     }
@@ -82,7 +85,6 @@ fun PlanListScreen(
                 navigationIcon = { BackButton(onBack) },
             )
         },
-        snackbarHost = { SnackbarHost(snackbarHostState) },
         floatingActionButton = {
             FloatingActionButton(onClick = onCreate) {
                 Icon(Icons.Outlined.Add, contentDescription = "新建服药计划")
@@ -120,10 +122,17 @@ fun PlanListScreen(
             title = { Text("删除服药计划") },
             text = { Text("确定删除「${target.title}」吗？已产生的服药记录会保留。") },
             confirmButton = {
-                TextButton(onClick = {
-                    viewModel.delete(target.id)
-                    pendingDelete = null
-                }) {
+                // 破坏性动作要用 error 色——同一行的删除图标就是红的，
+                // 按钮却是默认色，不一致。
+                TextButton(
+                    onClick = {
+                        viewModel.delete(target.id)
+                        pendingDelete = null
+                    },
+                    colors = ButtonDefaults.textButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error,
+                    ),
+                ) {
                     Text("删除")
                 }
             },
@@ -157,7 +166,7 @@ private fun PlanListContent(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = androidx.compose.foundation.layout.PaddingValues(
+        contentPadding = PaddingValues(
             start = 16.dp,
             end = 16.dp,
             top = 16.dp,

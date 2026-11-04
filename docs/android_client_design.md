@@ -191,11 +191,73 @@ planId → {
 > `MaterialExpressiveTheme` / `MotionScheme.expressive()` / expressive 圆角
 > **全是 `internal`**，公开可用的只有经典的 `MaterialTheme(colorScheme, shapes, typography)`。
 > 真正的 Expressive 公开 API 在 material3 **1.5.0-beta02**（beta 版）。
-> 是否切过去，等视觉定稿时带截图讨论。
+> **定稿决定：不切**（2026-11-04）——服药提醒的核心价值是"到点必响"，不在观感；
+> 而 beta 版的 API 还会变，为观感引入构建风险不划算。
+
+### 6.1 视觉定稿结论（2026-11-04，Phase 6）
+
+| 项 | 决定 | 实现 |
+|---|---|---|
+| 配色 | **M3 基线紫**，不启用 Monet | `lightColorScheme()` / `darkColorScheme()`（无参） |
+| 字号 | **M3 默认字阶** + 设置里三档缩放（1.0 / 1.15 / 1.3） | `Typography()` 不覆盖；`LocalDensity` 覆盖 fontScale |
+| 材质 | **material3 1.4.0 稳定版** | 不切 beta |
+| 状态呈现 | **文字 + 颜色 + 图标** | `ui/components/StatusLabel.kt` |
+| 按钮最小高度 | **64dp**（页面级） | `ui/components/BigButtons.kt` |
+| 间距 | 4 / 8 / 16 / 24 / 32 一条刻度 | `ui/theme/Dimens.kt` |
+
+### 6.2 状态色
+
+M3 基线色板**没有** success / warning 角色（`primary` 是紫、`tertiary` 是粉褐），
+所以扩展了两个（`ui/theme/ExtensionColors.kt`）：
+
+| 状态 | 图标 | 颜色 |
+|---|---|---|
+| 已完成 | 实心对勾 | 绿（扩展色 `success`） |
+| 待完成 | 空心圆 | `onSurfaceVariant`（色板自带） |
+| 延迟完成 | 时钟 | 琥珀（扩展色 `warning`） |
+| 未确认 | 同「待完成」 | 同「待完成」 |
+
+`pending` 与 `unconfirmed` **必须长得一样**——状态契约里两者都显示「待完成」，
+同样文字配两个不同图标反而更让人困惑。
+
+颜色的原始值在 `ui/theme/StatusPalette.kt`（纯 Kotlin，不引 Compose），
+**对比度由 `StatusContrastTest` 钉住**：作为正文颜色压在 M3 基线的 surface 上时
+必须 ≥ 4.5:1（WCAG AA），浅色底与深色底各测一遍。
+这条是归档的 Flutter 版有、原生版丢掉的承诺（Flutter 版在 `contrast_test.dart` 里）。
+
+### 6.3 按钮的 64dp 承诺
+
+**64×64dp 是本项目对老年用户的承诺**，不是随手定的数：归档的 Flutter 版把
+`FilledButton` / `OutlinedButton` / `TextButton` 的 `minimumSize` 全部钉在 64×64，
+还写了测试断言。
+
+迁移到 Compose 后这条规则丢了一半——只有提醒页那几个按钮是 64dp，
+首页「查看提醒」、加载失败的「重试」、表单的「选择时间」「添加药物」
+都还是 M3 默认的 40dp。其中**「重试」是老人唯一的补救入口**，最不该小。
+
+现在由 `ui/components/BigButtons.kt` 的四个包装统一（`SmaButton` /
+`SmaOutlinedButton` / `SmaTonalButton` / `SmaTextButton`），
+不用再每处自己写 `.height(64.dp)`——写十遍就漏一遍。
+
+**对话框里的按钮不套**：64dp 高的弹窗按钮会变成怪物，而且弹窗本来就短，撑不开。
+
+### 6.4 字号缩放只作用于文字
 
 面向老人的设计原则（`docs/page_design.md`：大字体、大按钮、少层级、状态明显、
-结果有反馈）是**产品要求**，具体字号与按钮尺寸在视觉定稿阶段逐项确定，
-实现上**显式写死**在 `Typography` 里，不做运行时缩放。
+结果有反馈）是**产品要求**。字号用 M3 默认字阶，靠**设置里的三档缩放**实现，
+而不是改写字阶：
+
+- 档位定义在 `ui/settings/SettingsScreen.kt`（标准 1.0 / 大 1.15 / 特大 1.3）；
+- 档位值存在 DataStore（`font_scale`）；
+- 应用时在 `ui/navigation/SmaApp.kt` 用 `CompositionLocalProvider` 覆盖
+  `LocalDensity` 的 **fontScale**（`Density(density, fontScale)`）。
+
+为什么覆盖 `LocalDensity` 而不是逐个改 `Typography`：`Typography` 里每个尺寸都是
+**sp**，覆盖 fontScale 会让**所有** sp 一起缩放，不会漏掉某个样式；
+逐个改 `Typography` 的话，加了新样式就忘了改，早晚出现"按钮里比正文还小"的怪事。
+
+缩放只作用于 **sp（文字）**，**dp（控件尺寸）不变**——
+所以按钮的 64dp 最小高度在任何档位下都是 64dp，缩放不会让触控目标变形。
 
 ## 7. 验收
 

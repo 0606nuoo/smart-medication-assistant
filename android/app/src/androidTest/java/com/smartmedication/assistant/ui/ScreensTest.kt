@@ -24,6 +24,7 @@ import com.smartmedication.assistant.domain.model.RecordsGroup
 import com.smartmedication.assistant.domain.model.DoseRecord
 import com.smartmedication.assistant.domain.model.TodayEntry
 import com.smartmedication.assistant.domain.model.TodayPlan
+import com.smartmedication.assistant.ui.components.LoadErrorView
 import com.smartmedication.assistant.ui.components.UiState
 import com.smartmedication.assistant.ui.home.HomeContent
 import com.smartmedication.assistant.ui.records.RecordsContent
@@ -233,6 +234,57 @@ class ScreensTest {
         composeRule.onNode(hasText("10分钟后提醒") and hasClickAction())
             .assertHeightIsAtLeast(64.dp)
         composeRule.onNode(hasText("拍照核对") and hasClickAction())
+            .assertHeightIsAtLeast(64.dp)
+    }
+
+    /**
+     * 「重试」必须够大——它是老人唯一的补救入口。
+     *
+     * 原来它用的是 M3 默认的 40dp，比提醒页的按钮小一大截。
+     * 归档的 Flutter 版把按钮最小尺寸钉在 64×64 并写了断言，
+     * 迁移时这条规则丢了一半，这里补回来。
+     */
+    @Test
+    fun 加载失败的重试按钮不小于64dp() {
+        composeRule.setContent {
+            SmaTheme {
+                LoadErrorView(
+                    message = "网络连接失败，请检查网络后重试",
+                    onRetry = {},
+                )
+            }
+        }
+
+        composeRule.onNode(hasText("重试") and hasClickAction())
+            .assertHeightIsAtLeast(64.dp)
+    }
+
+    /** 首页「查看提醒」同样要够大。 */
+    @Test
+    fun 首页的查看提醒按钮不小于64dp() {
+        composeRule.setContent {
+            SmaTheme {
+                HomeContent(
+                    state = UiState.Ready(
+                        TodayPlan(
+                            date = "2026-11-04",
+                            nextPlan = Plan(
+                                id = 1,
+                                title = "晚间服药",
+                                time = "20:00",
+                                medicines = listOf(Medicine(1, "A类药物", 1, null)),
+                                status = DoseStatus.PENDING,
+                            ),
+                            entries = emptyList(),
+                        )
+                    ),
+                    onRetry = {},
+                    onOpenReminder = {},
+                )
+            }
+        }
+
+        composeRule.onNode(hasText("查看提醒") and hasClickAction())
             .assertHeightIsAtLeast(64.dp)
     }
 

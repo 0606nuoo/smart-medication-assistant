@@ -10,10 +10,12 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Alarm
 import androidx.compose.material.icons.outlined.EditCalendar
+import androidx.compose.material.icons.outlined.HourglassEmpty
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.TextFields
@@ -94,110 +96,128 @@ fun SettingsScreen(
     Scaffold(
         topBar = { TopAppBar(title = { Text("设置") }) },
     ) { padding ->
-        Column(
+        // 原来这里是普通 Column——七项设置在特大字号下小屏直接溢出，
+        // 老人滑不动就看不到下面的「关于」。改成 LazyColumn。
+        LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding),
         ) {
-            ListItem(
-                leadingContent = { Icon(Icons.Outlined.EditCalendar, contentDescription = null) },
-                headlineContent = { Text("服药计划") },
-                supportingContent = { Text("查看与编辑服药计划") },
-                modifier = Modifier.clickable(onClick = onOpenPlans),
-            )
-            HorizontalDivider()
+            item {
+                ListItem(
+                    leadingContent = { Icon(Icons.Outlined.EditCalendar, contentDescription = null) },
+                    headlineContent = { Text("服药计划") },
+                    supportingContent = { Text("查看与编辑服药计划") },
+                    modifier = Modifier.clickable(onClick = onOpenPlans),
+                )
+                HorizontalDivider()
+            }
 
-            ListItem(
-                leadingContent = { Icon(Icons.Outlined.Timer, contentDescription = null) },
-                headlineContent = { Text("提醒") },
-                supportingContent = { Text("到点提醒您按时服药") },
-                trailingContent = {
-                    Switch(
-                        checked = remindersEnabled,
-                        onCheckedChange = { enabled ->
-                            scope.launch {
-                                store.setRemindersEnabled(enabled)
-                                // 开关一变，闹钟就得重排：关掉要把已排的撤掉，
-                                // 打开要把它们排回来。
-                                onRemindersToggled(enabled)
+            item {
+                ListItem(
+                    leadingContent = { Icon(Icons.Outlined.Timer, contentDescription = null) },
+                    headlineContent = { Text("提醒") },
+                    supportingContent = { Text("到点提醒您按时服药") },
+                    trailingContent = {
+                        Switch(
+                            checked = remindersEnabled,
+                            onCheckedChange = { enabled ->
+                                scope.launch {
+                                    store.setRemindersEnabled(enabled)
+                                    // 开关一变，闹钟就得重排：关掉要把已排的撤掉，
+                                    // 打开要把它们排回来。
+                                    onRemindersToggled(enabled)
+                                }
+                            },
+                        )
+                    },
+                )
+                HorizontalDivider()
+            }
+
+            item {
+                ListItem(
+                    leadingContent = { Icon(Icons.Outlined.Notifications, contentDescription = null) },
+                    headlineContent = { Text("通知提醒") },
+                    supportingContent = {
+                        Text(if (notificationsEnabled) "已开启，到点会弹出通知" else "未开启，收不到服药提醒")
+                    },
+                    trailingContent = {
+                        if (!notificationsEnabled) {
+                            TextButton(onClick = {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    notificationPermissionLauncher.launch(
+                                        android.Manifest.permission.POST_NOTIFICATIONS
+                                    )
+                                } else {
+                                    openAppNotificationSettings(context)
+                                }
+                            }) {
+                                Text("开启")
                             }
-                        },
-                    )
-                },
-            )
-            HorizontalDivider()
+                        }
+                    },
+                )
+                HorizontalDivider()
+            }
 
-            ListItem(
-                leadingContent = { Icon(Icons.Outlined.Notifications, contentDescription = null) },
-                headlineContent = { Text("通知提醒") },
-                supportingContent = {
-                    Text(if (notificationsEnabled) "已开启，到点会弹出通知" else "未开启，收不到服药提醒")
-                },
-                trailingContent = {
-                    if (!notificationsEnabled) {
-                        TextButton(onClick = {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                notificationPermissionLauncher.launch(
-                                    android.Manifest.permission.POST_NOTIFICATIONS
-                                )
-                            } else {
-                                openAppNotificationSettings(context)
+            item {
+                ListItem(
+                    leadingContent = { Icon(Icons.Outlined.Alarm, contentDescription = null) },
+                    headlineContent = { Text("精确闹钟") },
+                    supportingContent = {
+                        Text(
+                            if (exactAlarmsEnabled) "已允许，提醒会准时送达"
+                            else "未允许，提醒可能会延迟一会儿"
+                        )
+                    },
+                    trailingContent = {
+                        if (!exactAlarmsEnabled) {
+                            TextButton(onClick = { openExactAlarmSettings(context) }) {
+                                Text("去设置")
                             }
-                        }) {
-                            Text("开启")
                         }
-                    }
-                },
-            )
-            HorizontalDivider()
+                    },
+                )
+                HorizontalDivider()
+            }
 
-            ListItem(
-                leadingContent = { Icon(Icons.Outlined.Alarm, contentDescription = null) },
-                headlineContent = { Text("精确闹钟") },
-                supportingContent = {
-                    Text(
-                        if (exactAlarmsEnabled) "已允许，提醒会准时送达"
-                        else "未允许，提醒可能会延迟一会儿"
-                    )
-                },
-                trailingContent = {
-                    if (!exactAlarmsEnabled) {
-                        TextButton(onClick = { openExactAlarmSettings(context) }) {
-                            Text("去设置")
-                        }
-                    }
-                },
-            )
-            HorizontalDivider()
+            item {
+                ListItem(
+                    leadingContent = { Icon(Icons.Outlined.TextFields, contentDescription = null) },
+                    headlineContent = { Text("字号") },
+                    supportingContent = {
+                        Text(FONT_SCALES.firstOrNull { it.first == fontScale }?.second ?: "标准")
+                    },
+                    modifier = Modifier.clickable { fontScaleDialog = true },
+                )
+                HorizontalDivider()
+            }
 
-            ListItem(
-                leadingContent = { Icon(Icons.Outlined.TextFields, contentDescription = null) },
-                headlineContent = { Text("字号") },
-                supportingContent = {
-                    Text(FONT_SCALES.firstOrNull { it.first == fontScale }?.second ?: "标准")
-                },
-                modifier = Modifier.clickable { fontScaleDialog = true },
-            )
-            HorizontalDivider()
+            item {
+                ListItem(
+                    // 「稍后提醒时长」原来和「提醒」共用同一个 Timer 图标——
+                    // 两个不同的设置长得一样，老人分不清。换一个专属的。
+                    leadingContent = { Icon(Icons.Outlined.HourglassEmpty, contentDescription = null) },
+                    headlineContent = { Text("稍后提醒时长") },
+                    supportingContent = { Text("$snoozeMinutes 分钟") },
+                    modifier = Modifier.clickable { snoozeDialog = true },
+                )
+                HorizontalDivider()
+            }
 
-            ListItem(
-                leadingContent = { Icon(Icons.Outlined.Timer, contentDescription = null) },
-                headlineContent = { Text("稍后提醒时长") },
-                supportingContent = { Text("$snoozeMinutes 分钟") },
-                modifier = Modifier.clickable { snoozeDialog = true },
-            )
-            HorizontalDivider()
-
-            ListItem(
-                leadingContent = { Icon(Icons.Outlined.Info, contentDescription = null) },
-                headlineContent = { Text("关于") },
-                supportingContent = {
-                    Text(
-                        "智能服药助手 v${BuildConfig.VERSION_NAME}",
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                },
-            )
+            item {
+                ListItem(
+                    leadingContent = { Icon(Icons.Outlined.Info, contentDescription = null) },
+                    headlineContent = { Text("关于") },
+                    supportingContent = {
+                        Text(
+                            "智能服药助手 v${BuildConfig.VERSION_NAME}",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    },
+                )
+            }
         }
     }
 

@@ -8,11 +8,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -22,12 +19,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.smartmedication.assistant.domain.model.PlanDetail
+import com.smartmedication.assistant.ui.theme.Dimens
 import com.smartmedication.assistant.ui.components.BackButton
 import com.smartmedication.assistant.ui.components.LoadErrorView
 import com.smartmedication.assistant.ui.components.LoadingView
+import com.smartmedication.assistant.ui.components.SmaButton
+import com.smartmedication.assistant.ui.components.SmaOutlinedButton
+import com.smartmedication.assistant.ui.components.SmaTonalButton
 import com.smartmedication.assistant.ui.components.UiState
 
 /**
@@ -125,62 +125,56 @@ internal fun ReminderContent(
         modifier = modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(24.dp),
+            .padding(Dimens.FormPadding),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(Dimens.SpaceLg))
         Text(
             text = "现在是 ${plan.title} ${plan.time}",
             style = MaterialTheme.typography.titleLarge,
             textAlign = TextAlign.Center,
         )
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(Dimens.SpaceMd))
         Text(
             text = "请准备本次的药物",
             style = MaterialTheme.typography.headlineSmall,
             textAlign = TextAlign.Center,
         )
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(Dimens.SpaceLg))
 
         plan.medicines.forEach { medicine ->
             Text(
                 text = "${medicine.name} × ${medicine.count}",
                 style = MaterialTheme.typography.titleLarge,
-                modifier = Modifier.padding(vertical = 4.dp),
+                modifier = Modifier.padding(vertical = Dimens.SpaceXs),
             )
         }
 
-        Spacer(Modifier.height(48.dp))
+        Spacer(Modifier.height(Dimens.SpaceXl))
 
-        Button(
+        SmaButton(
             onClick = onConfirm,
             enabled = !busy,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(64.dp),
+            modifier = Modifier.fillMaxWidth(),
         ) {
             Text("已服用")
         }
-        Spacer(Modifier.height(16.dp))
-        OutlinedButton(
+        Spacer(Modifier.height(Dimens.SpaceMd))
+        SmaOutlinedButton(
             onClick = onSnooze,
             enabled = !busy,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(64.dp),
+            modifier = Modifier.fillMaxWidth(),
         ) {
             Text("${snoozeMinutes}分钟后提醒")
         }
-        Spacer(Modifier.height(16.dp))
-        FilledTonalButton(
+        Spacer(Modifier.height(Dimens.SpaceMd))
+        SmaTonalButton(
             onClick = onOpenVerify,
             enabled = !busy,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(64.dp),
+            modifier = Modifier.fillMaxWidth(),
         ) {
             Text("拍照核对")
         }
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(Dimens.SpaceLg))
     }
 }

@@ -222,6 +222,8 @@ fun SmaApp(
                         onBack = { navController.popBackStack() },
                         onCreate = { navController.navigate("plan_form?planId=-1") },
                         onEdit = { planId -> navController.navigate("plan_form?planId=$planId") },
+                        // 提示条统一走最外层那一个，别在计划页另挂一个。
+                        onNotify = container::notify,
                     )
                 }
 
