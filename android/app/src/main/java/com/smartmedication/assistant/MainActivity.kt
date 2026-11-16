@@ -13,24 +13,25 @@ import com.smartmedication.assistant.ui.theme.SmaTheme
 class MainActivity : ComponentActivity() {
 
     /**
-     * 要打开的计划 id。
+     * 要打开的计划的**本地 id**。
      *
-     * 点通知进来时，系统通知里带着 planId；Activity 已经是前台时走 `onNewIntent`。
+     * 点通知进来时，系统通知里带着 localId；Activity 已经是前台时走 `onNewIntent`。
      * 用一个 StateFlow 传给 Compose，界面才知道该跳到哪个提醒页。
      */
-    private val openPlanId = MutableStateFlow(NO_PLAN)
+    private val openPlanLocalId = MutableStateFlow(NO_PLAN)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        openPlanId.value = intent?.getIntExtra(AlarmContracts.EXTRA_OPEN_PLAN_ID, NO_PLAN) ?: NO_PLAN
+        openPlanLocalId.value =
+            intent?.getLongExtra(AlarmContracts.EXTRA_OPEN_PLAN_LOCAL_ID, NO_PLAN) ?: NO_PLAN
         val container = (application as SmaApplication).container
         setContent {
             SmaTheme {
                 SmaApp(
                     container = container,
-                    openPlanId = openPlanId,
-                    onPlanOpened = { openPlanId.value = NO_PLAN },
+                    openPlanLocalId = openPlanLocalId,
+                    onPlanOpened = { openPlanLocalId.value = NO_PLAN },
                 )
             }
         }
@@ -39,10 +40,11 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        openPlanId.value = intent.getIntExtra(AlarmContracts.EXTRA_OPEN_PLAN_ID, NO_PLAN)
+        openPlanLocalId.value =
+            intent.getLongExtra(AlarmContracts.EXTRA_OPEN_PLAN_LOCAL_ID, NO_PLAN)
     }
 
     companion object {
-        const val NO_PLAN = -1
+        const val NO_PLAN = -1L
     }
 }

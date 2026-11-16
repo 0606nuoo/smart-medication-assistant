@@ -11,24 +11,24 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.smartmedication.assistant.domain.DoseStatus
-import com.smartmedication.assistant.domain.model.Medicine
-import com.smartmedication.assistant.domain.model.Plan
-import com.smartmedication.assistant.domain.model.PlanDetail
-import com.smartmedication.assistant.domain.model.RecordsGroup
 import com.smartmedication.assistant.domain.model.DoseRecord
-import com.smartmedication.assistant.domain.model.TodayEntry
-import com.smartmedication.assistant.domain.model.TodayPlan
+import com.smartmedication.assistant.domain.model.LocalMedicine
+import com.smartmedication.assistant.domain.model.LocalPlan
+import com.smartmedication.assistant.domain.model.LocalTodayEntry
+import com.smartmedication.assistant.domain.model.RecordsGroup
 import com.smartmedication.assistant.ui.components.LoadErrorView
 import com.smartmedication.assistant.ui.components.UiState
 import com.smartmedication.assistant.ui.home.HomeContent
-import com.smartmedication.assistant.ui.records.RecordsContent
+import com.smartmedication.assistant.ui.home.HomeData
 import com.smartmedication.assistant.ui.reminder.ReminderContent
+import com.smartmedication.assistant.ui.records.RecordsSheetContent
 import com.smartmedication.assistant.ui.theme.SmaTheme
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -36,10 +36,10 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * 三个屏的界面测试。
+ * 几个屏的界面测试。
  *
  * 只钉最要紧的几条：**三态语义**、**重试真的重试**、**按钮够大**、**小屏不溢出**、
- * **状态文案映射**。这些是最容易回归、又最影响老人使用的。
+ * **状态文案映射**、**分组行的触控目标够大**。这些是最容易回归、又最影响老人使用的。
  */
 @RunWith(AndroidJUnit4::class)
 class ScreensTest {
@@ -85,7 +85,13 @@ class ScreensTest {
         composeRule.setContent {
             SmaTheme {
                 HomeContent(
-                    state = UiState.Ready(TodayPlan(date = "2026-11-04", nextPlan = null, entries = emptyList())),
+                    state = UiState.Ready(
+                        HomeData(
+                            date = "2026-11-15",
+                            nextPlan = null,
+                            entries = emptyList(),
+                        )
+                    ),
                     onRetry = {},
                     onOpenReminder = {},
                 )
@@ -97,10 +103,10 @@ class ScreensTest {
     }
 
     @Test
-    fun 记录页加载中不得显示暂无记录() {
+    fun 记录弹层加载中不得显示暂无记录() {
         composeRule.setContent {
             SmaTheme {
-                RecordsContent(state = UiState.Loading, onRetry = {})
+                RecordsSheetContent(state = UiState.Loading)
             }
         }
 
@@ -109,10 +115,10 @@ class ScreensTest {
     }
 
     @Test
-    fun 记录页空数据才显示暂无记录() {
+    fun 记录弹层空数据才显示暂无记录() {
         composeRule.setContent {
             SmaTheme {
-                RecordsContent(state = UiState.Ready(emptyList()), onRetry = {})
+                RecordsSheetContent(state = UiState.Ready(emptyList()))
             }
         }
 
@@ -144,24 +150,25 @@ class ScreensTest {
 
     @Test
     fun 首页显示下一次服药与药物清单() {
-        val plan = Plan(
-            id = 1,
+        val plan = LocalPlan(
+            localId = 1L,
             title = "晚间服药",
             time = "20:00",
             medicines = listOf(
-                Medicine(id = 1, name = "A类药物", count = 1, note = null),
-                Medicine(id = 2, name = "B类药物", count = 2, note = null),
+                LocalMedicine(name = "A类药物", count = 1, note = null),
+                LocalMedicine(name = "B类药物", count = 2, note = null),
             ),
-            status = DoseStatus.PENDING,
         )
         composeRule.setContent {
             SmaTheme {
                 HomeContent(
                     state = UiState.Ready(
-                        TodayPlan(
-                            date = "2026-11-04",
+                        HomeData(
+                            date = "2026-11-15",
                             nextPlan = plan,
-                            entries = listOf(TodayEntry(1, "20:00", DoseStatus.PENDING)),
+                            entries = listOf(
+                                LocalTodayEntry(1L, "晚间服药", "20:00", DoseStatus.PENDING)
+                            ),
                         )
                     ),
                     onRetry = {},
@@ -170,9 +177,9 @@ class ScreensTest {
             }
         }
 
-        composeRule.onNodeWithText("2026-11-04").assertIsDisplayed()
+        composeRule.onNodeWithText("2026-11-15").assertIsDisplayed()
         composeRule.onNodeWithText("下一次服药").assertIsDisplayed()
-        // "20:00" 会出现在两处（下次服药卡片 + 今日状态列表），断言其一即可。
+        // "20:00" 会出现在两处（下次服药卡片 + 今日计划列表），断言其一即可。
         composeRule.onAllNodesWithText("20:00").onFirst().assertIsDisplayed()
         composeRule.onNodeWithText("A类药物 × 1").assertIsDisplayed()
         composeRule.onNodeWithText("B类药物 × 2").assertIsDisplayed()
@@ -182,11 +189,11 @@ class ScreensTest {
     fun 状态文案映射正确() {
         composeRule.setContent {
             SmaTheme {
-                RecordsContent(
+                RecordsSheetContent(
                     state = UiState.Ready(
                         listOf(
                             RecordsGroup(
-                                date = "2026-11-04",
+                                date = "2026-11-15",
                                 records = listOf(
                                     DoseRecord("08:00", "早间服药", DoseStatus.COMPLETED),
                                     DoseRecord("13:00", "午间服药", DoseStatus.DELAYED),
@@ -194,9 +201,8 @@ class ScreensTest {
                                     DoseRecord("21:00", "睡前服药", DoseStatus.UNCONFIRMED),
                                 ),
                             )
-                        )
+                        ),
                     ),
-                    onRetry = {},
                 )
             }
         }
@@ -214,11 +220,11 @@ class ScreensTest {
         composeRule.setContent {
             SmaTheme {
                 ReminderContent(
-                    plan = PlanDetail(
-                        id = 1,
+                    plan = LocalPlan(
+                        localId = 1L,
                         title = "晚间服药",
                         time = "20:00",
-                        medicines = listOf(Medicine(1, "A类药物", 1, null)),
+                        medicines = listOf(LocalMedicine("A类药物", 1, null)),
                     ),
                     snoozeMinutes = 10,
                     busy = false,
@@ -266,14 +272,13 @@ class ScreensTest {
             SmaTheme {
                 HomeContent(
                     state = UiState.Ready(
-                        TodayPlan(
-                            date = "2026-11-04",
-                            nextPlan = Plan(
-                                id = 1,
+                        HomeData(
+                            date = "2026-11-15",
+                            nextPlan = LocalPlan(
+                                localId = 1L,
                                 title = "晚间服药",
                                 time = "20:00",
-                                medicines = listOf(Medicine(1, "A类药物", 1, null)),
-                                status = DoseStatus.PENDING,
+                                medicines = listOf(LocalMedicine("A类药物", 1, null)),
                             ),
                             entries = emptyList(),
                         )
@@ -288,6 +293,32 @@ class ScreensTest {
             .assertHeightIsAtLeast(64.dp)
     }
 
+    /** 分组行的触控目标不小于 72dp。 */
+    @Test
+    fun 今日计划的行不小于72dp() {
+        composeRule.setContent {
+            SmaTheme {
+                HomeContent(
+                    state = UiState.Ready(
+                        HomeData(
+                            date = "2026-11-15",
+                            nextPlan = null,
+                            entries = listOf(
+                                LocalTodayEntry(1L, "早间服药", "08:00", DoseStatus.PENDING)
+                            ),
+                        )
+                    ),
+                    onRetry = {},
+                    onOpenReminder = {},
+                )
+            }
+        }
+
+        // 断言的是**行**（触控目标），不是行里的那行字。
+        composeRule.onNodeWithTag("plan-row-1")
+            .assertHeightIsAtLeast(72.dp)
+    }
+
     @Test
     fun 小屏上提醒页不溢出且按钮都能滚到() {
         composeRule.setContent {
@@ -295,13 +326,13 @@ class ScreensTest {
                 // 320×568 是常见的小屏尺寸（Flutter 版就钉过这个尺寸）。
                 Box(Modifier.size(320.dp, 568.dp)) {
                     ReminderContent(
-                        plan = PlanDetail(
-                            id = 1,
+                        plan = LocalPlan(
+                            localId = 1L,
                             title = "晚间服药",
                             time = "20:00",
                             medicines = listOf(
-                                Medicine(1, "A类药物", 1, null),
-                                Medicine(2, "B类药物", 2, null),
+                                LocalMedicine("A类药物", 1, null),
+                                LocalMedicine("B类药物", 2, null),
                             ),
                         ),
                         snoozeMinutes = 10,

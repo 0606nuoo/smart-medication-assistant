@@ -3,23 +3,22 @@ package com.smartmedication.assistant.alarm
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import com.smartmedication.assistant.data.prefs.SettingsStore
-import com.smartmedication.assistant.data.remote.ApiClient
+import com.smartmedication.assistant.SmaApplication
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeout
-import java.util.logging.Level
-import java.util.logging.Logger
 
 /**
  * 开机/改时间后的闹钟重建。
  *
  * **这一步不做，重启手机后就不再提醒**——系统的闹钟表在重启后是空的。
  *
- * 顺序很重要：**先用本地快照排上闹钟，再去后端刷新**。
- * 反过来的话，重启时正好没网就一个闹钟都排不出来，
- * 而"今天要吃药"这件事不会因为没网就可以不提醒。
+ * 本地优先之后这里**只读本地库**：本地库就是事实来源，不需要网络，
+ * 也就没有"重启时正好没网就一个闹钟都排不出来"的问题。
+ *
+ * 连带消失的还有两样东西：`goAsync()` 那 10 秒预算（以前要留给后端请求，
+ * 得上 `withTimeout(8_000)` 兜住）和临时 `ApiClient`（用完必须 close，
+ * 否则每次开机都漏一套线程池和连接池）。现在只剩一次本地磁盘读——毫秒级。
  */
 class BootReceiver : BroadcastReceiver() {
 
@@ -29,36 +28,19 @@ class BootReceiver : BroadcastReceiver() {
         val appContext = context.applicationContext
         val pendingResult = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
-            val store = SettingsStore(appContext)
-            // 先兜底：按上次知道的计划排上闹钟。
-            runCatching { ReminderSync.rescheduleFromCache(appContext, store) }
-
-            // 再刷新：拿到最新计划后重排一遍。
-            // goAsync() 只有约 10 秒预算，比 ApiClient 的 15 秒超时短——
-            // 不兜住会触发 "Timeout of broadcast"，甚至开机 ANR。
-            val client = ApiClient()
             try {
-                withTimeout(REFRESH_TIMEOUT_MILLIS) {
-                    ReminderSync.sync(appContext, client, store)
+                // 从容器里拿本地库与设置（一个存储一个主人）。
+                val container = (appContext as? SmaApplication)?.container
+                if (container != null) {
+                    container.rescheduleAlarms()
                 }
-            } catch (e: Exception) {
-                // 网络不通就先用缓存排的：宁可晚提醒，也不要不提醒。
-                LOGGER.log(Level.WARNING, "刷新服药提醒闹钟失败（已用本地快照兜底）", e)
             } finally {
-                // 临时建的 client 只归这里所有，用完必须关——
-                // 否则每次开机都泄漏一个线程池和连接池。
-                client.close()
                 pendingResult.finish()
             }
         }
     }
 
     companion object {
-        private val LOGGER: Logger = Logger.getLogger("SmaBoot")
-
-        /** 广播的预算约 10 秒，这里留出余量。 */
-        private const val REFRESH_TIMEOUT_MILLIS = 8_000L
-
         private val HANDLED_ACTIONS = setOf(
             Intent.ACTION_BOOT_COMPLETED,
             Intent.ACTION_MY_PACKAGE_REPLACED,

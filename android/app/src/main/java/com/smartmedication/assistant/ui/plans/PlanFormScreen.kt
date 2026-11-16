@@ -15,7 +15,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -51,7 +50,7 @@ import com.smartmedication.assistant.ui.theme.Dimens
 fun PlanFormScreen(
     viewModel: PlanFormViewModel,
     onBack: () -> Unit,
-    planId: Int?,
+    planLocalId: Long?,
     onSaved: (String?) -> Unit,
     onNotify: (String) -> Unit,
 ) {
@@ -63,8 +62,8 @@ fun PlanFormScreen(
 
     var showTimePicker by remember { mutableStateOf(false) }
 
-    LaunchedEffect(planId) {
-        viewModel.start(planId)
+    LaunchedEffect(planLocalId) {
+        viewModel.start(planLocalId)
     }
 
     LaunchedEffect(formState) {
@@ -92,7 +91,7 @@ fun PlanFormScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(if (planId == null) "新建服药计划" else "编辑服药计划") },
+                title = { Text(if (planLocalId == null) "新建服药计划" else "编辑服药计划") },
                 navigationIcon = { BackButton(onBack) },
             )
         },

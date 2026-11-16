@@ -1,63 +1,29 @@
 package com.smartmedication.assistant.alarm
 
 import android.content.Context
+import com.smartmedication.assistant.data.local.LocalStore
 import com.smartmedication.assistant.data.prefs.SettingsStore
-import com.smartmedication.assistant.data.remote.ApiClient
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 
 /**
- * 从后端同步计划 → 排闹钟。
+ * 从**本地库**排闹钟。
  *
- * 闹钟是后端数据的本地投影，所以**每次计划变动都要重新排**。
+ * 闹钟是本地计划库的本地投影，所以**每次计划变动都要重新排**。
  * 只排一次的话，"改了时间还按老时间响"、"删了计划还在响"都是必然的。
  *
- * 另外，同步的结果会**存一份本地快照**：系统重启后闹钟表是空的，
- * 那时如果正好连不上后端，没有快照就等于"重启手机后再也不提醒"。
+ * 以前这里要从后端拉计划（再存一份 `cached_plans` 快照当断网兜底）。
+ * 本地优先之后**不需要了**：本地库自己就是最新的，断网时也排得出来。
+ * 闹钟链路里**没有网络**。
  */
 object ReminderSync {
 
     /**
-     * 拉全部计划，排好闹钟，并把结果写进本地快照。
+     * 按本地库里的计划排好闹钟。
      *
-     * 顺序很重要：**先排闹钟，后写快照**。反过来的话，DataStore 写失败
-     * （磁盘满、IO 异常）会让这一次同步一个闹钟都排不上。
+     * **不碰网络**：进程启动、开机重建、计划改动都用它。
      */
-    suspend fun sync(context: Context, api: ApiClient, store: SettingsStore) {
-        val snapshots = fetchSnapshots(api)
-        ReminderScheduler(context, store).rescheduleAll(snapshots)
-        store.saveCachedPlans(snapshots)
-    }
-
-    /**
-     * 只用本地快照排闹钟。
-     *
-     * 后端不可用时的兜底：宁可按上次知道的计划提醒，也不要一个都不响。
-     */
-    suspend fun rescheduleFromCache(context: Context, store: SettingsStore) {
-        val cached = store.cachedPlans()
-        if (cached.isEmpty()) return
-        ReminderScheduler(context, store).rescheduleAll(cached)
-    }
-
-    suspend fun fetchSnapshots(api: ApiClient): List<PlanSnapshot> = coroutineScope {
-        val plans = api.fetchPlans()
-        plans.map { summary ->
-            async {
-                val medicines = try {
-                    api.fetchPlan(summary.planId).medicines
-                        .map { "${it.name} × ${it.count}" }
-                } catch (e: Exception) {
-                    emptyList()
-                }
-                PlanSnapshot(
-                    id = summary.planId,
-                    title = summary.title,
-                    time = summary.time,
-                    medicines = medicines,
-                )
-            }
-        }.awaitAll()
+    suspend fun rescheduleFromLocal(context: Context, local: LocalStore, settings: SettingsStore) {
+        // 本地一条计划都没有时，`rescheduleAll(emptyList())` 会把残留的闹钟撤掉——
+        // 删了最后一条计划，就不该再响。
+        ReminderScheduler(context, settings).rescheduleAll(local.alarmSnapshots())
     }
 }

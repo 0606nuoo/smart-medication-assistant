@@ -20,7 +20,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.smartmedication.assistant.domain.model.PlanDetail
+import com.smartmedication.assistant.domain.model.LocalPlan
 import com.smartmedication.assistant.ui.theme.Dimens
 import com.smartmedication.assistant.ui.components.BackButton
 import com.smartmedication.assistant.ui.components.LoadErrorView
@@ -40,7 +40,7 @@ import com.smartmedication.assistant.ui.components.UiState
 @Composable
 fun ReminderScreen(
     viewModel: ReminderViewModel,
-    planId: Int,
+    planLocalId: Long,
     onBack: () -> Unit,
     onFinished: () -> Unit,
     onOpenVerify: () -> Unit,
@@ -50,10 +50,10 @@ fun ReminderScreen(
     val action by viewModel.action.collectAsStateWithLifecycle()
     val snoozeMinutes by viewModel.snoozeMinutes.collectAsStateWithLifecycle()
 
-    // 计划详情要按 id 现拉：提醒页可能从通知进入（只有 planId），
-    // 也可能从首页进入（数据可能已经变了），后端才是唯一事实来源。
-    LaunchedEffect(planId) {
-        viewModel.load(planId)
+    // 计划按本地 id 现读：提醒页可能从通知进入（只有 id），
+    // 也可能从首页进入（数据可能已经变了）。本地库是事实来源。
+    LaunchedEffect(planLocalId) {
+        viewModel.load(planLocalId)
     }
 
     LaunchedEffect(action) {
@@ -113,7 +113,7 @@ fun ReminderScreen(
 
 @Composable
 internal fun ReminderContent(
-    plan: PlanDetail,
+    plan: LocalPlan,
     snoozeMinutes: Int,
     busy: Boolean,
     onConfirm: () -> Unit,

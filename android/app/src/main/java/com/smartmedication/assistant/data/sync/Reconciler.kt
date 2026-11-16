@@ -1,0 +1,386 @@
+package com.smartmedication.assistant.data.sync
+
+import com.smartmedication.assistant.data.local.LocalDbOps
+import com.smartmedication.assistant.data.local.LocalMedicineEntity
+import com.smartmedication.assistant.data.local.LocalPlanEntity
+import com.smartmedication.assistant.data.local.LocalRecordEntity
+import com.smartmedication.assistant.domain.model.RecordsGroup
+import com.smartmedication.assistant.domain.PlanSyncState
+import com.smartmedication.assistant.domain.RecordOp
+import com.smartmedication.assistant.domain.RecordSyncState
+import com.smartmedication.assistant.domain.model.UNKNOWN_PLAN_LOCAL_ID
+
+/**
+ * 冲突策略。
+ *
+ * 默认 [LOCAL_WINS]：本地是事实来源，后端是镜像。
+ * 代价是**多端同时改同一个计划时，后同步的设备赢**。
+ * 换策略是一行的事——参数留着就是为了以后想换时不用重写。
+ */
+enum class ConflictPolicy {
+    LOCAL_WINS,
+    REMOTE_WINS,
+}
+
+/** 远端计划的快照（`GET /plans` + `GET /plans/{id}` 的合并结果）。 */
+data class RemotePlanSnapshot(
+    val remoteId: Int,
+    val title: String,
+    /** `HH:mm`（远端可能没补零，比对时要规范化）。 */
+    val time: String,
+    val medicines: List<LocalMedicineEntity>,
+)
+
+/** 要推给后端的计划操作。 */
+sealed interface PlanOp {
+    val localId: Long
+
+    data class Create(
+        override val localId: Long,
+        val title: String,
+        val time: String,
+        val medicines: List<LocalMedicineEntity>,
+    ) : PlanOp
+
+    data class Update(
+        override val localId: Long,
+        val remoteId: Int,
+        val title: String,
+        val time: String,
+        val medicines: List<LocalMedicineEntity>,
+    ) : PlanOp
+
+    data class Delete(
+        override val localId: Long,
+        val remoteId: Int,
+    ) : PlanOp
+}
+
+/** 要推给后端的记录操作。 */
+data class RecordUploadOp(
+    val localId: Long,
+    val planLocalId: Long,
+    /** 后端 plan_id。**计划还没同步时这个操作根本不会生成。 */
+    val remotePlanId: Int,
+    val date: String,
+    val time: String,
+    val titleSnapshot: String?,
+    val confirm: Boolean,
+    val delayMinutes: Int?,
+)
+
+/** 对账的结果。 */
+data class Reconciliation(
+    /** 合并后的本地计划（导入的远端计划已经加进来了）。 */
+    val plans: List<LocalPlanEntity>,
+    /** 需要推给后端的计划操作。 */
+    val ops: List<PlanOp>,
+    /** 这一轮从远端导入的本地 id。 */
+    val importedPlanIds: List<Long>,
+    /** 下一个可分配的本地 id。 */
+    val nextLocalId: Long,
+)
+
+/** 记录合并的结果。 */
+data class RecordMerge(
+    val records: List<LocalRecordEntity>,
+    val nextLocalId: Long,
+)
+
+/**
+ * 本地 ↔ 远端的对账。
+ *
+ * **全部是纯函数**（不碰网络、不碰文件、不碰时钟），所以规则表可以逐条单测。
+ *
+ * 规则（本地是权威，远端是镜像）：
+ *
+ * | 情况 | 动作 |
+ * |---|---|
+ * | 本地 `remoteId == null` | `Create` |
+ * | 本地 `PENDING_UPDATE` | `Update` |
+ * | 本地 `PENDING_DELETE` | `Delete` |
+ * | 本地 `SYNCED` 但远端内容不同 | 本地赢 → 转 `PENDING_UPDATE`；远端赢 → 用远端覆盖本地 |
+ * | 本地 `SYNCED` 但远端已经没有这条 | `Create`（重建，本地说了算） |
+ * | 远端有、本地没有 | 导入（别的设备加的） |
+ */
+object Reconciler {
+
+    /**
+     * 远端有、本地没有的计划 → **导入**。
+     *
+     * 导入的计划直接是 `SYNCED`（它本来就跟后端一致），并分一个新的本地 id。
+     */
+    fun reconcile(
+        local: List<LocalPlanEntity>,
+        remote: List<RemotePlanSnapshot>,
+        policy: ConflictPolicy = ConflictPolicy.LOCAL_WINS,
+        nextLocalId: Long = local.maxOfOrNull { it.localId + 1 } ?: 1L,
+    ): Reconciliation {
+        // 先认领：本地标着 PENDING_CREATE，但远端已经有内容完全一样的计划了
+        // ——说明上次的 POST 其实落地了，只是 remoteId 没写回。
+        // 认领它，别再建一个一模一样的。
+        val adopted = adoptMatchingRemote(local, remote)
+
+        val remoteById = remote.associateBy { it.remoteId }
+        val matchedRemoteIds = mutableSetOf<Int>()
+        val ops = mutableListOf<PlanOp>()
+        val merged = mutableListOf<LocalPlanEntity>()
+
+        var nextId = nextLocalId
+
+        for (plan in adopted) {
+            val remotePlan = plan.remoteId?.let { remoteById[it] }
+
+            when (plan.syncState) {
+                PlanSyncState.PENDING_DELETE -> {
+                    // 墓碑：后端见过它，要删掉。
+                    if (plan.remoteId != null) {
+                        ops += PlanOp.Delete(plan.localId, plan.remoteId)
+                    }
+                    merged += plan
+                }
+
+                PlanSyncState.PENDING_CREATE -> {
+                    ops += PlanOp.Create(
+                        localId = plan.localId,
+                        title = plan.title,
+                        time = plan.time,
+                        medicines = plan.medicines,
+                    )
+                    merged += plan
+                }
+
+                PlanSyncState.PENDING_UPDATE -> {
+                    if (plan.remoteId != null) {
+                        ops += PlanOp.Update(
+                            localId = plan.localId,
+                            remoteId = plan.remoteId,
+                            title = plan.title,
+                            time = plan.time,
+                            medicines = plan.medicines,
+                        )
+                    }
+                    merged += plan
+                }
+
+                PlanSyncState.SYNCED -> {
+                    if (remotePlan == null) {
+                        // 远端已经没有了（别处删了）：本地说了算 → 重建。
+                        // **远端 id 要作废**：留着它，下一轮对账还会判成"远端没有"，
+                        // 而 `PUT /plans/{旧id}` 会一直失败。改成"待创建"，
+                        // 让 pushPlans 重新建一条。
+                        ops += PlanOp.Create(
+                            localId = plan.localId,
+                            title = plan.title,
+                            time = plan.time,
+                            medicines = plan.medicines,
+                        )
+                        merged += plan.copy(
+                            remoteId = null,
+                            syncState = PlanSyncState.PENDING_CREATE,
+                        )
+                    } else {
+                        matchedRemoteIds += remotePlan.remoteId
+                        if (sameContent(plan, remotePlan)) {
+                            merged += plan
+                        } else {
+                            merged += when (policy) {
+                                ConflictPolicy.LOCAL_WINS ->
+                                    plan.copy(syncState = PlanSyncState.PENDING_UPDATE).also {
+                                        ops += PlanOp.Update(
+                                            localId = plan.localId,
+                                            remoteId = remotePlan.remoteId,
+                                            title = plan.title,
+                                            time = plan.time,
+                                            medicines = plan.medicines,
+                                        )
+                                    }
+
+                                ConflictPolicy.REMOTE_WINS -> plan.copy(
+                                    title = remotePlan.title,
+                                    time = LocalDbOps.normalizeTime(remotePlan.time),
+                                    medicines = remotePlan.medicines,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 远端有、本地没有 → 导入。
+        val importedPlanIds = mutableListOf<Long>()
+        for (remotePlan in remote) {
+            if (remotePlan.remoteId in matchedRemoteIds) continue
+            // 本地已经有同一 remoteId 的行（上面循环里没匹配上说明它不是 SYNCED 状态，
+            // 比如 PENDING_DELETE），那就不重复导入。
+            if (adopted.any { it.remoteId == remotePlan.remoteId }) continue
+
+            val imported = LocalPlanEntity(
+                localId = nextId++,
+                remoteId = remotePlan.remoteId,
+                title = remotePlan.title,
+                time = LocalDbOps.normalizeTime(remotePlan.time),
+                medicines = remotePlan.medicines,
+                syncState = PlanSyncState.SYNCED,
+                updatedAt = 0L,
+            )
+            merged += imported
+            importedPlanIds += imported.localId
+        }
+
+        return Reconciliation(
+            plans = merged,
+            ops = ops,
+            importedPlanIds = importedPlanIds,
+            nextLocalId = nextId,
+        )
+    }
+
+    /**
+     * 内容是否相同（标题 + 时间 + 药物清单，顺序敏感）。
+     *
+     * 时间两边都规范化再比——后端不校验 `time`，远端可能是 `"9:00"`，
+     * 本地是 `"09:00"`，它们指的是同一个时刻。
+     */
+    fun sameContent(local: LocalPlanEntity, remote: RemotePlanSnapshot): Boolean =
+        local.title == remote.title &&
+            LocalDbOps.normalizeTime(local.time) ==
+            LocalDbOps.normalizeTime(remote.time) &&
+            local.medicines == remote.medicines
+
+    /**
+     * 认领：本地标着 `PENDING_CREATE`（remoteId 为 null），但远端已经有
+     * **内容完全一样**的计划了 → 说明上次的 `POST /plans` 其实落地了，
+     * 只是 remoteId 没来得及写回（崩溃窗口）。
+     *
+     * 认领它（把 remoteId 补上、状态转 SYNCED），**不要再建一个一模一样的**。
+     */
+    fun adoptMatchingRemote(
+        local: List<LocalPlanEntity>,
+        remote: List<RemotePlanSnapshot>,
+    ): List<LocalPlanEntity> {
+        // 已经被别的本地行占用的远端 id：不能抢。
+        // 抢了会出现两条本地计划共用一个 remoteId——改一条会改到另一条，
+        // 删一条会把另一条的远端也删掉。
+        val takenRemoteIds = local.mapNotNull { it.remoteId }.toSet()
+
+        return local.map { plan ->
+        if (plan.remoteId != null || plan.syncState != PlanSyncState.PENDING_CREATE) {
+            plan
+        } else {
+            val match = remote.firstOrNull { candidate ->
+                candidate.remoteId !in takenRemoteIds &&
+                    candidate.title == plan.title &&
+                    LocalDbOps.normalizeTime(candidate.time) ==
+                    LocalDbOps.normalizeTime(plan.time) &&
+                    candidate.medicines == plan.medicines
+            }
+            if (match == null) {
+                plan
+            } else {
+                plan.copy(remoteId = match.remoteId, syncState = PlanSyncState.SYNCED)
+            }
+        }
+        }
+    }
+
+    /**
+     * 要推给后端的记录操作。
+     *
+     * **计划还没有 remoteId 的记录不生成操作**——后端按 `plan_id` 认计划，
+     * 发了只会得到「服药计划不存在」。这类记录保持 `PENDING_UPLOAD`，
+     * 等计划同步成功了下一轮再推。
+     */
+    fun recordOps(
+        records: List<LocalRecordEntity>,
+        plans: List<LocalPlanEntity>,
+    ): List<RecordUploadOp> {
+        val remoteIdByLocalId = plans.mapNotNull { plan ->
+            plan.remoteId?.let { plan.localId to it }
+        }.toMap()
+
+        return records.mapNotNull { record ->
+            if (record.syncState != RecordSyncState.PENDING_UPLOAD) return@mapNotNull null
+            val remotePlanId = remoteIdByLocalId[record.planLocalId] ?: return@mapNotNull null
+            RecordUploadOp(
+                localId = record.localId,
+                planLocalId = record.planLocalId,
+                remotePlanId = remotePlanId,
+                date = record.date,
+                time = record.time,
+                titleSnapshot = record.titleSnapshot,
+                confirm = record.op == RecordOp.CONFIRM,
+                delayMinutes = record.delayMinutes,
+            )
+        }
+    }
+
+    /**
+     * 合并远端记录。
+     *
+     * - 远端有、本地没有 → 导入（别的设备确认的）。
+     * - 本地有**待上传**的、而且 `(日期, 时刻, 计划名)` 对得上 → 判定「其实已经上传了」，
+     *   就地标记成 `SYNCED`。这条修的是崩溃窗口：后端写成功了、本地没来得及改状态。
+     * - 本地有**已同步**的 → 原样保留（本地状态可能更新，比如"延迟完成"）。
+     *
+     * 匹配键里的时间**两边都规范化**：后端不校验 `time`，远端可能是 `"9:00"`，
+     * 本地是 `"09:00"`，不规范化就会把同一件事当成两条。
+     */
+    fun mergeRecords(
+        local: List<LocalRecordEntity>,
+        remote: List<RecordsGroup>,
+        plans: List<LocalPlanEntity> = emptyList(),
+        nextLocalId: Long = local.maxOfOrNull { it.localId + 1 } ?: 1L,
+    ): RecordMerge {
+        var merged = local
+        var nextId = nextLocalId
+
+        // `/records` 不带 plan_id：按**名称快照**反查本地计划。
+        // 反查不到就挂到"未知计划"上——但那意味着本机算不出"这一顿吃没吃"，
+        // 所以宁可按标题再兜一层（见 TodayPlanner.statusOf）。
+        val localIdByTitle = plans.mapNotNull { plan ->
+            plan.title.takeIf { it.isNotBlank() }?.let { it to plan.localId }
+        }.toMap()
+
+        for (group in remote) {
+            for (remoteRecord in group.records) {
+                val remoteTime = LocalDbOps.normalizeTime(remoteRecord.time)
+                val key = Triple(group.date, remoteTime, remoteRecord.title)
+                val existing = merged.firstOrNull {
+                    Triple(it.date, LocalDbOps.normalizeTime(it.time), it.titleSnapshot) == key
+                }
+                merged = when {
+                    existing == null -> merged + LocalRecordEntity(
+                        localId = nextId++,
+                        planLocalId = remoteRecord.title?.let { localIdByTitle[it] }
+                            ?: UNKNOWN_PLAN_ID,
+                        remotePlanId = null,
+                        titleSnapshot = remoteRecord.title,
+                        date = group.date,
+                        time = remoteTime,
+                        status = remoteRecord.status,
+                        syncState = RecordSyncState.SYNCED,
+                        op = RecordOp.CONFIRM,
+                    )
+
+                    existing.syncState == RecordSyncState.PENDING_UPLOAD ->
+                        // 其实已经上传过了：就地标记成已同步，别再推一遍。
+                        merged.map {
+                            if (it.localId == existing.localId) {
+                                it.copy(syncState = RecordSyncState.SYNCED)
+                            } else {
+                                it
+                            }
+                        }
+
+                    else -> merged
+                }
+            }
+        }
+        return RecordMerge(records = merged, nextLocalId = nextId)
+    }
+
+    /** 导入的远端记录不知道属于哪个本地计划（`/records` 不带 plan_id）。 */
+    const val UNKNOWN_PLAN_ID = UNKNOWN_PLAN_LOCAL_ID
+}

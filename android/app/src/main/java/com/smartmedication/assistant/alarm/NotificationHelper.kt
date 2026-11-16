@@ -19,12 +19,12 @@ import com.smartmedication.assistant.R
 object NotificationHelper {
 
     /**
-     * 通知呼吸灯的颜色：M3 基线紫的 `primary`。
+     * 通知呼吸灯的颜色：Pixel 主色 `#1A73E8`。
      *
      * 渠道一旦创建就**改不了**（`createNotificationChannel` 对已存在的渠道
      * 只更新名字和描述），所以换颜色得改渠道 id、让系统新建一个。
      */
-    private const val NotificationLightColor = 0xFF6750A4.toInt()
+    private const val NotificationLightColor = 0xFF1A73E8.toInt()
 
     fun createChannel(context: Context) {
         val channel = NotificationChannel(
@@ -35,7 +35,7 @@ object NotificationHelper {
             description = "到点提醒您按时服药"
             enableVibration(true)
             enableLights(true)
-            // 呼吸灯的颜色：M3 基线紫。
+            // 呼吸灯的颜色：Pixel 主色。
             // 原来开了灯却不给颜色，系统只能用默认色调——老人分不出这是服药提醒。
             setLightColor(NotificationLightColor)
             setShowBadge(true)
@@ -46,13 +46,13 @@ object NotificationHelper {
     /**
      * 发一条服药提醒。
      *
-     * 通知内容用**排闹钟时带上的快照**，而不是现去问后端：
+     * 通知内容用**排闹钟时带上的快照**，而不是现去问任何人：
      * 到点那一刻网络可能正好不通，而"没收到提醒"是这个 App 最不能接受的失败。
-     * 快照在每次同步计划时更新。
+     * 快照在每次重排闹钟时更新。
      */
     fun showReminder(
         context: Context,
-        planId: Int,
+        planLocalId: Long,
         title: String,
         time: String,
         medicines: List<String>,
@@ -62,12 +62,12 @@ object NotificationHelper {
 
         val intent = Intent(context, MainActivity::class.java).apply {
             action = Intent.ACTION_VIEW
-            putExtra(AlarmContracts.EXTRA_OPEN_PLAN_ID, planId)
+            putExtra(AlarmContracts.EXTRA_OPEN_PLAN_LOCAL_ID, planLocalId)
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
         }
         val contentIntent = PendingIntent.getActivity(
             context,
-            planId,
+            planLocalId.toInt(),
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -88,7 +88,7 @@ object NotificationHelper {
             .build()
 
         try {
-            NotificationManagerCompat.from(context).notify(planId, notification)
+            NotificationManagerCompat.from(context).notify(planLocalId.toInt(), notification)
         } catch (e: SecurityException) {
             // 用户没给通知权限：发不出去就发不出去，但不能因此崩掉。
         }

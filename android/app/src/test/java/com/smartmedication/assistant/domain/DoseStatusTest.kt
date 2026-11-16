@@ -48,6 +48,20 @@ class DoseStatusTest {
     }
 
     @Test
+    fun `落盘用的字符串与线上契约一致`() {
+        // 本地库要落盘，序列化出来的值必须还是后端认得的那几个字符串。
+        assertEquals(
+            listOf("pending", "completed", "delayed", "unconfirmed"),
+            DoseStatus.entries.map { status ->
+                kotlinx.serialization.json.Json.encodeToString(
+                    DoseStatus.serializer(),
+                    status,
+                ).trim('"')
+            },
+        )
+    }
+
+    @Test
     fun `界面上 unconfirmed 与 pending 都显示待完成`() {
         assertEquals("待完成", DoseStatus.PENDING.label)
         assertEquals("待完成", DoseStatus.UNCONFIRMED.label)

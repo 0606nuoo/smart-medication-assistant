@@ -1,0 +1,239 @@
+package com.smartmedication.assistant.data.local
+
+import com.smartmedication.assistant.domain.DoseStatus
+import com.smartmedication.assistant.domain.PlanSyncState
+import com.smartmedication.assistant.domain.RecordOp
+import com.smartmedication.assistant.domain.RecordSyncState
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * 本地库 reducer 的语义。
+ *
+ * 这些是本地优先最要紧的几条：**id 怎么分配、删计划留不留墓碑、
+ * 一天一条记录怎么合、时间怎么补零**。
+ */
+class LocalDbOpsTest {
+
+    private val medicine = LocalMedicineEntity(name = "阿司匹林", count = 1, note = null)
+
+    @Test
+    fun `新建计划分配递增的本地 id`() {
+        var db = LocalDb()
+        db = LocalDbOps.insertPlan(db, "早间服药", "08:00", listOf(medicine), NOW)
+        db = LocalDbOps.insertPlan(db, "午间服药", "13:00", listOf(medicine), NOW)
+
+        assertEquals(listOf(1L, 2L), db.plans.map { it.localId })
+        assertEquals(3L, db.nextLocalId)
+    }
+
+    @Test
+    fun `新建的计划是待上传状态`() {
+        val db = LocalDbOps.insertPlan(LocalDb(), "早间服药", "08:00", listOf(medicine), NOW)
+
+        val plan = db.plans.single()
+        assertEquals(PlanSyncState.PENDING_CREATE, plan.syncState)
+        assertNull("还没推给后端，不该有远端 id", plan.remoteId)
+    }
+
+    @Test
+    fun `新建计划时时间补零`() {
+        val db = LocalDbOps.insertPlan(LocalDb(), "早间服药", "9:00", listOf(medicine), NOW)
+
+        assertEquals("09:00", db.plans.single().time)
+    }
+
+    @Test
+    fun `非法时间原样保留，不编一个时间出来`() {
+        val db = LocalDbOps.insertPlan(LocalDb(), "早间服药", "", listOf(medicine), NOW)
+
+        assertEquals("", db.plans.single().time)
+    }
+
+    @Test
+    fun `改还没同步的计划仍然是待创建`() {
+        var db = LocalDbOps.insertPlan(LocalDb(), "早间服药", "08:00", listOf(medicine), NOW)
+        db = LocalDbOps.updatePlan(db, 1L, "早晨服药", "09:00", listOf(medicine), NOW)
+
+        val plan = db.plans.single()
+        assertEquals(PlanSyncState.PENDING_CREATE, plan.syncState)
+        assertEquals("早晨服药", plan.title)
+        assertEquals("09:00", plan.time)
+    }
+
+    @Test
+    fun `改已经同步过的计划变成待更新`() {
+        val db = LocalDb().copy(
+            plans = listOf(
+                LocalPlanEntity(
+                    localId = 1L,
+                    remoteId = 7,
+                    title = "早间服药",
+                    time = "08:00",
+                    medicines = listOf(medicine),
+                    syncState = PlanSyncState.SYNCED,
+                )
+            ),
+        )
+
+        val updated = LocalDbOps.updatePlan(db, 1L, "早晨服药", "09:00", listOf(medicine), NOW)
+
+        assertEquals(PlanSyncState.PENDING_UPDATE, updated.plans.single().syncState)
+        assertEquals(7, updated.plans.single().remoteId)
+    }
+
+    @Test
+    fun `删还没同步过的计划直接消失 不留墓碑`() {
+        val db = LocalDbOps.insertPlan(LocalDb(), "早间服药", "08:00", listOf(medicine), NOW)
+
+        val after = LocalDbOps.deletePlan(db, 1L)
+
+        assertTrue("后端从没见过它，不该留墓碑", after.plans.isEmpty())
+    }
+
+    @Test
+    fun `删已经同步过的计划留墓碑并保留远端 id`() {
+        val db = LocalDb().copy(
+            plans = listOf(
+                LocalPlanEntity(
+                    localId = 1L,
+                    remoteId = 7,
+                    title = "早间服药",
+                    time = "08:00",
+                    syncState = PlanSyncState.SYNCED,
+                )
+            ),
+        )
+
+        val after = LocalDbOps.deletePlan(db, 1L)
+
+        val tombstone = after.plans.single()
+        assertEquals(PlanSyncState.PENDING_DELETE, tombstone.syncState)
+        assertEquals("墓碑必须保留远端 id，否则不知道该删后端哪一条", 7, tombstone.remoteId)
+    }
+
+    @Test
+    fun `删计划时 还没上传的记录一起扔掉 已经同步的历史留下`() {
+        val db = LocalDb().copy(
+            plans = listOf(
+                LocalPlanEntity(localId = 1L, remoteId = 7, title = "早间", time = "08:00")
+            ),
+            records = listOf(
+                LocalRecordEntity(
+                    localId = 10L,
+                    planLocalId = 1L,
+                    date = "2026-11-14",
+                    time = "08:00",
+                    syncState = RecordSyncState.PENDING_UPLOAD,
+                ),
+                LocalRecordEntity(
+                    localId = 11L,
+                    planLocalId = 1L,
+                    date = "2026-11-13",
+                    time = "08:00",
+                    syncState = RecordSyncState.SYNCED,
+                ),
+            ),
+        )
+
+        val after = LocalDbOps.deletePlan(db, 1L)
+
+        assertEquals(listOf(11L), after.records.map { it.localId })
+    }
+
+    @Test
+    fun `同一天同一条计划只有一条记录`() {
+        var db = LocalDb()
+        db = LocalDbOps.upsertRecord(
+            db,
+            LocalRecordEntity(
+                localId = 0L,
+                planLocalId = 1L,
+                date = "2026-11-15",
+                time = "08:00",
+                status = DoseStatus.PENDING,
+                op = RecordOp.SNOOZE,
+                delayMinutes = 10,
+            ),
+        )
+        db = LocalDbOps.upsertRecord(
+            db,
+            LocalRecordEntity(
+                localId = 0L,
+                planLocalId = 1L,
+                date = "2026-11-15",
+                time = "08:00",
+                status = DoseStatus.COMPLETED,
+                op = RecordOp.CONFIRM,
+            ),
+        )
+
+        assertEquals(1, db.records.size)
+        val record = db.records.single()
+        assertEquals(DoseStatus.COMPLETED, record.status)
+        assertEquals(RecordOp.CONFIRM, record.op)
+        assertEquals(RecordSyncState.PENDING_UPLOAD, record.syncState)
+    }
+
+    @Test
+    fun `不同日期的记录互不影响`() {
+        var db = LocalDb()
+        db = LocalDbOps.upsertRecord(
+            db,
+            LocalRecordEntity(localId = 0L, planLocalId = 1L, date = "2026-11-14", time = "08:00"),
+        )
+        db = LocalDbOps.upsertRecord(
+            db,
+            LocalRecordEntity(localId = 0L, planLocalId = 1L, date = "2026-11-15", time = "08:00"),
+        )
+
+        assertEquals(2, db.records.size)
+    }
+
+    @Test
+    fun `覆盖一条已经同步过的记录会重新变成待上传`() {
+        val db = LocalDb().copy(
+            records = listOf(
+                LocalRecordEntity(
+                    localId = 10L,
+                    planLocalId = 1L,
+                    date = "2026-11-15",
+                    time = "08:00",
+                    syncState = RecordSyncState.SYNCED,
+                )
+            ),
+        )
+
+        val after = LocalDbOps.upsertRecord(
+            db,
+            LocalRecordEntity(
+                localId = 0L,
+                planLocalId = 1L,
+                date = "2026-11-15",
+                time = "08:00",
+                status = DoseStatus.COMPLETED,
+            ),
+        )
+
+        assertEquals(1, after.records.size)
+        assertEquals(RecordSyncState.PENDING_UPLOAD, after.records.single().syncState)
+        assertEquals(10L, after.records.single().localId)
+    }
+
+    @Test
+    fun `删不存在的计划不会动库`() {
+        val db = LocalDbOps.insertPlan(LocalDb(), "早间服药", "08:00", listOf(medicine), NOW)
+
+        val after = LocalDbOps.deletePlan(db, 999L)
+
+        assertEquals(db, after)
+        assertFalse(after.plans.isEmpty())
+    }
+
+    companion object {
+        private const val NOW = 1_762_000_000_000L
+    }
+}

@@ -15,7 +15,7 @@ import java.time.ZoneId
 /**
  * 服药提醒的闹钟调度。
  *
- * 闹钟是**后端数据的本地投影**：计划在什么时候、提醒什么，都由后端说了算。
+ * 闹钟是**本地计划库的本地投影**：计划在什么时候、提醒什么，由本机库说了算。
  * 所以每次计划变动（新建/修改/删除/开机/进程启动）都要重新排一遍，
  * 否则会出现"改了时间还按老时间响"或"删了计划还在响"。
  *
@@ -67,7 +67,7 @@ class ReminderScheduler(
         }
 
         // 1) 取消已经消失的计划——删掉的计划不该再响。
-        val currentIds = plans.map { it.id }.toSet()
+        val currentIds = plans.map { it.localId }.toSet()
         state.keys.filter { it !in currentIds }.forEach {
             cancelDaily(it)
             cancelSnooze(it)
@@ -76,13 +76,13 @@ class ReminderScheduler(
 
         // 2) 逐个排。
         for (plan in plans) {
-            val entry = state[plan.id]
+            val entry = state[plan.localId]
             val candidate = computeNextTrigger(plan.time, entry?.handledDate, now)
             if (candidate == null) {
                 // 时间不合法（排不了）：把可能残留的闹钟撤掉，别让它照响。
-                cancelDaily(plan.id)
-                cancelSnooze(plan.id)
-                state.remove(plan.id)
+                cancelDaily(plan.localId)
+                cancelSnooze(plan.localId)
+                state.remove(plan.localId)
                 continue
             }
 
@@ -95,7 +95,7 @@ class ReminderScheduler(
                 handledToday = entry?.handledDate == now.toLocalDate().toString(),
             )
             setAlarm(plan, triggerAt)
-            state[plan.id] = AlarmStateEntry(
+            state[plan.localId] = AlarmStateEntry(
                 scheduledTime = plan.time,
                 nextTriggerAt = triggerAt,
                 handledDate = entry?.handledDate,
@@ -116,13 +116,13 @@ class ReminderScheduler(
         val today = now.toLocalDate().toString()
         val candidate = computeNextTrigger(plan.time, today, now)
 
-        cancelDaily(plan.id)
+        cancelDaily(plan.localId)
         if (candidate != null) {
             setAlarm(plan, candidate)
         }
-        state[plan.id] = AlarmStateEntry(
+        state[plan.localId] = AlarmStateEntry(
             scheduledTime = plan.time,
-            nextTriggerAt = candidate ?: state[plan.id]?.nextTriggerAt ?: 0L,
+            nextTriggerAt = candidate ?: state[plan.localId]?.nextTriggerAt ?: 0L,
             handledDate = today,
         )
         store.saveAlarmState(state)
@@ -134,13 +134,13 @@ class ReminderScheduler(
     }
 
     /** 取消某个计划的每日提醒。 */
-    fun cancelDaily(planId: Int) {
-        alarmManager.cancel(dailyPendingIntent(planId))
+    fun cancelDaily(planLocalId: Long) {
+        alarmManager.cancel(dailyPendingIntent(planLocalId))
     }
 
     /** 取消某个计划的稍后提醒。 */
-    fun cancelSnooze(planId: Int) {
-        alarmManager.cancel(snoozePendingIntent(planId))
+    fun cancelSnooze(planLocalId: Long) {
+        alarmManager.cancel(snoozePendingIntent(planLocalId))
     }
 
     private fun setAlarm(plan: PlanSnapshot, triggerAt: Long) {
@@ -184,49 +184,54 @@ class ReminderScheduler(
     // 所以取消时不必再带上计划内容。
 
     private fun dailyPendingIntent(plan: PlanSnapshot): PendingIntent =
-        dailyPendingIntent(plan.id, plan.title, plan.time, plan.medicines)
+        dailyPendingIntent(plan.localId, plan.title, plan.time, plan.medicines)
 
     private fun dailyPendingIntent(
-        planId: Int,
+        planLocalId: Long,
         title: String = "",
         time: String = "",
         medicines: List<String> = emptyList(),
     ): PendingIntent {
         val intent = Intent(appContext, ReminderReceiver::class.java).apply {
             action = ACTION_DAILY
-            putExtra(AlarmContracts.EXTRA_PLAN_ID, planId)
+            putExtra(AlarmContracts.EXTRA_PLAN_LOCAL_ID, planLocalId)
             putExtra(AlarmContracts.EXTRA_PLAN_TITLE, title)
             putExtra(AlarmContracts.EXTRA_PLAN_TIME, time)
             putExtra(AlarmContracts.EXTRA_PLAN_MEDICINES, medicines.toTypedArray())
         }
         return PendingIntent.getBroadcast(
             appContext,
-            planId,
+            dailyRequestCode(planLocalId),
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
     }
 
     private fun snoozePendingIntent(plan: PlanSnapshot): PendingIntent =
-        snoozePendingIntent(plan.id, plan.title, plan.time, plan.medicines)
+        snoozePendingIntent(plan.localId, plan.title, plan.time, plan.medicines)
 
     private fun snoozePendingIntent(
-        planId: Int,
+        planLocalId: Long,
         title: String = "",
         time: String = "",
         medicines: List<String> = emptyList(),
     ): PendingIntent {
         val intent = Intent(appContext, ReminderReceiver::class.java).apply {
             action = ACTION_SNOOZE
-            putExtra(AlarmContracts.EXTRA_PLAN_ID, planId)
+            putExtra(AlarmContracts.EXTRA_PLAN_LOCAL_ID, planLocalId)
             putExtra(AlarmContracts.EXTRA_PLAN_TITLE, title)
             putExtra(AlarmContracts.EXTRA_PLAN_TIME, time)
             putExtra(AlarmContracts.EXTRA_PLAN_MEDICINES, medicines.toTypedArray())
         }
-        // 请求码 + 偏移，与每日提醒分开：稍后提醒和每日提醒可以同时存在。
+        // 请求码与每日提醒**相同**：PendingIntent 的身份是
+        // (requestCode, action, …)，action 不一样就是两个不同的 PendingIntent，
+        // 所以稍后提醒与每日提醒可以同时存在。
+        // 以前用 `planId + 100000` 错开是多余的——那还会造成跨计划的号码撞车
+        // （plan 1 的稍后提醒码 100001 == plan 100001 的每日提醒码），
+        // 只是靠 action 侥幸没出事。
         return PendingIntent.getBroadcast(
             appContext,
-            planId + SNOOZE_REQUEST_CODE_OFFSET,
+            snoozeRequestCode(planLocalId),
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -236,8 +241,23 @@ class ReminderScheduler(
         const val ACTION_DAILY = "com.smartmedication.assistant.action.DAILY_REMINDER"
         const val ACTION_SNOOZE = "com.smartmedication.assistant.action.SNOOZE_REMINDER"
 
-        /** 稍后提醒的请求码偏移，与每日提醒错开。 */
-        const val SNOOZE_REQUEST_CODE_OFFSET = 100_000
+        /** 本地计划 id 的上限：请求码是 Int，超了就排不了。 */
+        const val MAX_LOCAL_ID = 2_147_483_647L
+
+        /**
+         * 每日提醒的请求码 = 本地计划 id。
+         *
+         * **身份靠 intent 的 extras**（带真正的本地 id），请求码只是去重键。
+         */
+        fun dailyRequestCode(planLocalId: Long): Int {
+            require(planLocalId in 1..MAX_LOCAL_ID) { "本地计划 id 越界：$planLocalId" }
+            return planLocalId.toInt()
+        }
+
+        /**
+         * 稍后提醒的请求码：与每日提醒**同码**，靠 intent 的 action 区分。
+         */
+        fun snoozeRequestCode(planLocalId: Long): Int = dailyRequestCode(planLocalId)
 
         /** 降级闹钟的时间窗：15 分钟内择机触发。 */
         private const val INEXACT_WINDOW_MILLIS = 15 * 60 * 1000L
@@ -313,11 +333,14 @@ class ReminderScheduler(
 /**
  * 排闹钟时带上的计划快照。
  *
- * 快照跟着 PendingIntent 走，闹钟响的时候不必再问后端——
+ * 快照跟着 PendingIntent 走，闹钟响的时候不必再问任何人——
  * 到点那一刻网络可能正好不通，而"没收到提醒"是最不能接受的失败。
+ *
+ * [localId] 是**本地计划 id**：界面、导航、通知都只认它，
+ * 后端的 plan_id 只在同步层出现。
  */
 data class PlanSnapshot(
-    val id: Int,
+    val localId: Long,
     val title: String,
     val time: String,
     val medicines: List<String>,

@@ -2,11 +2,26 @@
 
 智能服药助手：面向老年人的日常服药辅助系统。
 
-- **客户端** — 原生 Android（Kotlin + Jetpack Compose，Material 3 / Android 17 风格）
+- **客户端** — 原生 Android（Kotlin + Jetpack Compose，Pixel 风格的系统设置版式）
   - 按计划到点用**精确闹钟 + 系统通知**提醒
-  - 联网读写后端：今日计划、服药记录、计划管理、确认/稍后提醒
-- **后端** — FastAPI + SQLite（唯一事实来源）
+  - **本地优先**：服药计划与服药记录存在手机本地，断网可看可改；
+    联网时把本地改动同步回后端
+  - **两个顶层页面**：首页 + 设置。服药记录是首页右上角悬浮按钮打开的底部弹层
+- **后端** — FastAPI + SQLite（客户端的**远端镜像** / 多端共享的副本）
 - **AI 视觉模块** — 计划中（`ai/` 目前是空占位）
+
+## 架构
+
+```
+Compose 界面 ─ ViewModel ─ Repository ─┬─ LocalStore（DataStore）  ← 事实来源
+                                         └─ SyncEngine ─ ApiClient ─ FastAPI
+                                             (纯函数对账 + 推/拉)     ← 远端镜像
+```
+
+界面永远读**本机库**：计划与记录存在手机本地，断网照样能看能改；
+联网时把本地改动同步回后端（本地是权威，后端是镜像）。
+闹钟的输入也是本机库——`BootReceiver` 只读本地库，开机时没网也能把闹钟排出来。
+详见 [`docs/android_client_design.md`](docs/android_client_design.md)。
 
 ## 快速开始
 
@@ -34,5 +49,5 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 | [`docs/requirements.md`](docs/requirements.md) | 第一版需求说明 |
 | [`docs/page_design.md`](docs/page_design.md) | 页面设计说明 |
 | [`docs/api_design.md`](docs/api_design.md) | 后端接口契约 |
-| [`docs/android_client_design.md`](docs/android_client_design.md) | 原生客户端设计（数据流、闹钟、权限） |
+| [`docs/android_client_design.md`](docs/android_client_design.md) | 原生客户端设计（本地优先、数据流、闹钟、权限、视觉） |
 | [`legacy/flutter-app/`](legacy/flutter-app/) | 归档的 Flutter 客户端（历史版本，非主线） |

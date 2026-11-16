@@ -3,7 +3,7 @@ package com.smartmedication.assistant.alarm
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import com.smartmedication.assistant.data.prefs.SettingsStore
+import com.smartmedication.assistant.SmaApplication
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -17,8 +17,8 @@ import kotlinx.coroutines.launch
 class ReminderReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
-        val planId = intent.getIntExtra(AlarmContracts.EXTRA_PLAN_ID, -1)
-        if (planId < 0) return
+        val planLocalId = intent.getLongExtra(AlarmContracts.EXTRA_PLAN_LOCAL_ID, -1L)
+        if (planLocalId < 0L) return
 
         val title = intent.getStringExtra(AlarmContracts.EXTRA_PLAN_TITLE).orEmpty()
         val time = intent.getStringExtra(AlarmContracts.EXTRA_PLAN_TIME).orEmpty()
@@ -29,7 +29,7 @@ class ReminderReceiver : BroadcastReceiver() {
 
         NotificationHelper.showReminder(
             context = context,
-            planId = planId,
+            planLocalId = planLocalId,
             title = title,
             time = time,
             medicines = medicines,
@@ -43,9 +43,11 @@ class ReminderReceiver : BroadcastReceiver() {
         val pendingResult = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                ReminderScheduler(appContext, SettingsStore(appContext)).markHandledToday(
+                // 调度器从容器里拿（一个存储一个主人）。
+                val container = (appContext as? SmaApplication)?.container
+                container?.reminderScheduler?.markHandledToday(
                     PlanSnapshot(
-                        id = planId,
+                        localId = planLocalId,
                         title = title,
                         time = time,
                         medicines = medicines,

@@ -5,17 +5,22 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import com.smartmedication.assistant.alarm.ReminderScheduler
 import com.smartmedication.assistant.alarm.ReminderSync
+import com.smartmedication.assistant.data.local.LocalStore
 import com.smartmedication.assistant.data.prefs.SettingsStore
 import com.smartmedication.assistant.data.remote.ApiClient
 import com.smartmedication.assistant.data.repo.PlanRepository
 import com.smartmedication.assistant.data.repo.RecordRepository
 import com.smartmedication.assistant.data.repo.RecordsRepository
-import com.smartmedication.assistant.data.repo.TodayRepository
+import com.smartmedication.assistant.data.sync.SyncEngine
 import com.smartmedication.assistant.ui.home.HomeViewModel
 import com.smartmedication.assistant.ui.plans.PlanFormViewModel
 import com.smartmedication.assistant.ui.plans.PlanListViewModel
 import com.smartmedication.assistant.ui.records.RecordsViewModel
 import com.smartmedication.assistant.ui.reminder.ReminderViewModel
+import com.smartmedication.assistant.ui.settings.SettingsViewModel
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.receiveAsFlow
@@ -26,28 +31,42 @@ import okhttp3.OkHttpClient
  *
  * 不用 Hilt：整个 App 的依赖注入点就三四个，手写更少构建期魔法，
  * 也更好懂——这个容器就是"谁依赖谁"的一张完整地图。
+ *
+ * **一个存储一个主人**：`LocalStore` 与 `SettingsStore` 只在这里创建。
+ * DataStore 的单写者保证是按文件的（多建对象不会写坏文件），
+ * 但"两处各自维护状态"是真的 bug，所以别那么写。
  */
 class AppContainer(context: Context) {
 
     private val appContext: Context = context.applicationContext
 
+    /** 应用级作用域：后台同步、闹钟重排都用它。 */
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     private val httpClient: OkHttpClient = ApiClient.defaultHttpClient()
 
     val apiClient: ApiClient = ApiClient(httpClient)
 
-    val todayRepository: TodayRepository = TodayRepository(apiClient)
+    /** **本地库**：计划与记录的事实来源。 */
+    val localStore: LocalStore = LocalStore(appContext)
 
-    val recordsRepository: RecordsRepository = RecordsRepository(apiClient)
-
-    val planRepository: PlanRepository = PlanRepository(apiClient)
-
-    val recordRepository: RecordRepository = RecordRepository(apiClient)
-
-    /** 本地设置与闹钟所需的本地状态。 */
+    /** 本地设置与闹钟状态。 */
     val settingsStore: SettingsStore = SettingsStore(appContext)
 
     /** 闹钟调度器。 */
     val reminderScheduler: ReminderScheduler = ReminderScheduler(appContext, settingsStore)
+
+    /** 同步引擎：本地 ↔ 远端镜像。导入的计划也要重排闹钟，否则不会响。 */
+    val syncEngine: SyncEngine = SyncEngine(apiClient, localStore, appScope) {
+        rescheduleAlarms()
+    }
+
+    val planRepository: PlanRepository = PlanRepository(localStore) { onLocalPlansChanged() }
+
+    val recordsRepository: RecordsRepository = RecordsRepository(localStore)
+
+    val recordRepository: RecordRepository =
+        RecordRepository(localStore) { syncEngine.requestSync() }
 
     /**
      * 应用级提示条的消息通道。
@@ -66,13 +85,28 @@ class AppContainer(context: Context) {
     }
 
     /**
-     * 从后端拉计划并重排闹钟。
+     * 按**本地库**重排闹钟。
      *
      * 计划变了就必须重排——否则"改了时间还按老时间响"、
-     * "删了计划还在响"都是必然的。
+     * "删了计划还在响"都是必然的。闹钟链路里没有网络。
      */
-    suspend fun syncReminders() {
-        ReminderSync.sync(appContext, apiClient, settingsStore)
+    suspend fun rescheduleAlarms() {
+        ReminderSync.rescheduleFromLocal(appContext, localStore, settingsStore)
+    }
+
+    /**
+     * 本地计划变了：**先重排闹钟，再请求同步**。
+     *
+     * 顺序有讲究：闹钟是"到点必响"的承诺，网络同步可以晚一点。
+     */
+    suspend fun onLocalPlansChanged() {
+        rescheduleAlarms()
+        syncEngine.requestSync()
+    }
+
+    /** 请求一次同步（去抖）。 */
+    fun requestSync() {
+        syncEngine.requestSync()
     }
 }
 
@@ -85,23 +119,35 @@ class SmaViewModelFactory(private val container: AppContainer) : ViewModelProvid
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T = when {
         modelClass.isAssignableFrom(HomeViewModel::class.java) ->
-            HomeViewModel(container.todayRepository)
+            HomeViewModel(
+                plans = container.localStore.plans,
+                records = container.localStore.records,
+                syncStatus = container.syncEngine.status,
+            )
 
         modelClass.isAssignableFrom(RecordsViewModel::class.java) ->
             RecordsViewModel(container.recordsRepository)
 
         modelClass.isAssignableFrom(PlanListViewModel::class.java) ->
-            PlanListViewModel(container.planRepository, container::syncReminders)
+            PlanListViewModel(container.planRepository)
 
         modelClass.isAssignableFrom(PlanFormViewModel::class.java) ->
-            PlanFormViewModel(container.planRepository, container::syncReminders)
+            PlanFormViewModel(container.planRepository)
 
         modelClass.isAssignableFrom(ReminderViewModel::class.java) ->
             ReminderViewModel(
-                container.planRepository,
-                container.recordRepository,
-                container.reminderScheduler,
-                container.settingsStore,
+                planRepository = container.planRepository,
+                recordRepository = container.recordRepository,
+                scheduler = container.reminderScheduler,
+                store = container.settingsStore,
+            )
+
+        modelClass.isAssignableFrom(SettingsViewModel::class.java) ->
+            SettingsViewModel(
+                settingsStore = container.settingsStore,
+                reminderScheduler = container.reminderScheduler,
+                syncStatus = container.syncEngine.status,
+                syncNow = { container.syncEngine.syncOnce() },
             )
 
         else -> throw IllegalArgumentException("未知的 ViewModel：${modelClass.name}")

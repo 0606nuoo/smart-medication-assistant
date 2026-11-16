@@ -1,0 +1,164 @@
+package com.smartmedication.assistant.ui.records
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Medication
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.smartmedication.assistant.domain.model.RecordsGroup
+import com.smartmedication.assistant.ui.components.LoadErrorView
+import com.smartmedication.assistant.ui.components.LoadingView
+import com.smartmedication.assistant.ui.components.SmaGroupCard
+import com.smartmedication.assistant.ui.components.SmaGroupRow
+import com.smartmedication.assistant.ui.components.SmaTextButton
+import com.smartmedication.assistant.ui.components.StatusLabel
+import com.smartmedication.assistant.ui.components.UiState
+import com.smartmedication.assistant.ui.theme.Dimens
+
+/**
+ * 服药记录：**底部弹层**，不是一页。
+ *
+ * 入口是首页右上角那颗悬浮按钮。数据来自本地库——断网也能看历史。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun RecordsSheet(
+    viewModel: RecordsViewModel,
+    onDismiss: () -> Unit,
+    onSyncNow: () -> Unit = {},
+) {
+    val state by viewModel.state.collectAsStateWithLifecycle()
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+    ) {
+        RecordsSheetContent(state = state, onSyncNow = onSyncNow)
+    }
+}
+
+/**
+ * 弹层内容。
+ *
+ * 抽出来是为了能在仪器测试里直接喂数据。
+ */
+@Composable
+internal fun RecordsSheetContent(
+    state: UiState<List<RecordsGroup>>,
+    modifier: Modifier = Modifier,
+    onSyncNow: () -> Unit = {},
+) {
+    when (val current = state) {
+        // 本地库还没读出来的时候**不能**显示「暂无记录」——
+        // 「没取到」不等于「确实没有」。
+        is UiState.Loading -> LoadingView(modifier.fillMaxWidth())
+
+        is UiState.Error -> LoadErrorView(
+            message = current.message,
+            onRetry = {},
+            modifier = modifier.fillMaxWidth(),
+        )
+
+        is UiState.Ready -> RecordList(current.data, modifier, onSyncNow)
+    }
+}
+
+@Composable
+private fun RecordList(
+    groups: List<RecordsGroup>,
+    modifier: Modifier = Modifier,
+    onSyncNow: () -> Unit = {},
+) {
+    Column(modifier = modifier.fillMaxWidth()) {
+        // 标题：弹层也要说清楚自己是什么，老人不会凭空知道滑出来的是什么。
+        Text(
+            text = "服药记录",
+            style = MaterialTheme.typography.titleLarge,
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.padding(
+                start = Dimens.ScreenPadding,
+                end = Dimens.ScreenPadding,
+                top = Dimens.SpaceMd,
+                bottom = Dimens.SpaceSm,
+            ),
+        )
+
+        if (groups.isEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(Dimens.FormPadding),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Text(
+                    "暂无记录",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(
+                    start = Dimens.ScreenPadding,
+                    end = Dimens.ScreenPadding,
+                    bottom = Dimens.FormPadding,
+                ),
+            ) {
+                items(groups, key = { it.date }) { group ->
+                    Text(
+                        text = group.date,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(
+                            top = Dimens.SpaceMd,
+                            bottom = Dimens.SpaceSm,
+                        ),
+                    )
+                    SmaGroupCard {
+                        group.records.forEachIndexed { index, record ->
+                            SmaGroupRow(
+                                title = record.title ?: "(已删除计划)",
+                                subtitle = record.time,
+                                icon = Icons.Outlined.Medication,
+                                iconBackground = MaterialTheme.colorScheme.primaryContainer,
+                                iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                divider = index != group.records.lastIndex,
+                                trailing = { StatusLabel(record.status) },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 把还没推给后端的记录推上去。**按钮要够大**（64dp）——
+        // 这是老人唯一的"现在就把记录传上去"的出口。
+        SmaTextButton(
+            onClick = onSyncNow,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = Dimens.ScreenPadding),
+        ) {
+            Text("立即同步")
+        }
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+    }
+}

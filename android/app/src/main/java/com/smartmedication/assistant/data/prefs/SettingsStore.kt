@@ -7,7 +7,6 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
-import com.smartmedication.assistant.alarm.PlanSnapshot
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -18,19 +17,11 @@ private val Context.settingsDataStore: DataStore<Preferences> by preferencesData
     name = "sma_settings",
 )
 
-@Serializable
-private data class CachedPlan(
-    val id: Int,
-    val title: String,
-    val time: String,
-    val medicines: List<String>,
-)
-
 /**
  * 一个计划的闹钟状态。
  *
  * 有了它，客户端才知道"这个计划今天响过没有、排到什么时候"——
- * 没有它就会出现两类要命的错：
+ * 没有它就会出两类要命的错：
  * - 08:00:30 打开 App，把今天 08:00 那一顿重排到明天（**今天的药被静默跳过**）；
  * - 重排时把已经排好的、还没触发的闹钟往后推（等于**主动取消**了今天的提醒）。
  */
@@ -48,11 +39,14 @@ data class AlarmStateEntry(
  * 本地设置与**闹钟所需的本地状态**。
  *
  * - **设置**：字号档位、稍后提醒分钟数、提醒开关——真正属于设备/用户的偏好。
- * - **闹钟快照 + 闹钟状态**：上次同步到的计划列表、每个计划排到什么时候。
- *   这不是"给界面看的业务数据缓存"（界面上的数据一律现拉后端），
- *   而是**闹钟的调度输入**。存它的理由很硬：系统重启后闹钟表是空的，
- *   那时如果恰好连不上后端，没有快照就等于"重启手机后再也不提醒"——
+ * - **闹钟状态**：每个计划排到什么时候。存它的理由很硬：系统重启后闹钟表是空的，
+ *   那时如果恰好读不到本地库，就等于"重启手机后再也不提醒"——
  *   对一个服药 App 来说这是最不能接受的失败。
+ *
+ * **注意**：服药计划与记录**不在这里**——它们在 `data/local/` 的本地库里
+ * （那个库才是事实来源）。这里只放"偏好"与"闹钟调度状态"。
+ *
+ * **一个存储一个主人**：这个类只在 `AppContainer` 里创建。
  */
 class SettingsStore(private val context: Context) {
 
@@ -62,8 +56,8 @@ class SettingsStore(private val context: Context) {
         val FONT_SCALE = intPreferencesKey("font_scale")
         val SNOOZE_MINUTES = intPreferencesKey("snooze_minutes")
         val REMINDERS_ENABLED = intPreferencesKey("reminders_enabled")
-        val CACHED_PLANS = stringPreferencesKey("cached_plans")
         val ALARM_STATE = stringPreferencesKey("alarm_state")
+        val ALARM_STATE_VERSION = intPreferencesKey("alarm_state_version")
     }
 
     // ---------- 设置 ----------
@@ -101,38 +95,51 @@ class SettingsStore(private val context: Context) {
         context.settingsDataStore.edit { it[Keys.REMINDERS_ENABLED] = if (enabled) 1 else 0 }
     }
 
-    // ---------- 闹钟快照 ----------
-
-    suspend fun saveCachedPlans(plans: List<PlanSnapshot>) {
-        val cached = plans.map { CachedPlan(it.id, it.title, it.time, it.medicines) }
-        context.settingsDataStore.edit { prefs ->
-            prefs[Keys.CACHED_PLANS] = json.encodeToString(cached)
-        }
-    }
-
-    /** 读缓存的计划列表；没有缓存（或缓存损坏）时返回空列表。 */
-    suspend fun cachedPlans(): List<PlanSnapshot> {
-        val raw = context.settingsDataStore.data.first()[Keys.CACHED_PLANS] ?: return emptyList()
-        return runCatching {
-            json.decodeFromString<List<CachedPlan>>(raw).map {
-                PlanSnapshot(it.id, it.title, it.time, it.medicines)
-            }
-        }.getOrElse { emptyList() }
-    }
-
     // ---------- 闹钟状态 ----------
 
-    suspend fun alarmState(): Map<Int, AlarmStateEntry> {
-        val raw = context.settingsDataStore.data.first()[Keys.ALARM_STATE] ?: return emptyMap()
+    /**
+     * 读闹钟状态。
+     *
+     * **键是本地计划 id**（`Long`）。旧版本的键是**后端 plan id**——
+     * 两种 id 混在一起会拿远端 id 去 cancel 一个本地 id 的闹钟，排出来的闹钟
+     * 全是错的。所以带一个版本号：版本不对就**清空**旧状态，重新排一遍。
+     */
+    suspend fun alarmState(): Map<Long, AlarmStateEntry> {
+        val prefs = context.settingsDataStore.data.first()
+        val version = prefs[Keys.ALARM_STATE_VERSION] ?: 0
+        if (version < ALARM_STATE_VERSION) {
+            // 旧格式（键是远端 id）：整个丢掉。丢掉是安全的——闹钟会被重新排一遍，
+            // 留着旧数据才是危险的。
+            context.settingsDataStore.edit {
+                it.remove(Keys.ALARM_STATE)
+                it[Keys.ALARM_STATE_VERSION] = ALARM_STATE_VERSION
+            }
+            return emptyMap()
+        }
+        val raw = prefs[Keys.ALARM_STATE] ?: return emptyMap()
         return runCatching {
             json.decodeFromString<Map<String, AlarmStateEntry>>(raw).mapKeys {
-                it.key.toIntOrNull() ?: -1
-            }.filterKeys { it >= 0 }
+                it.key.toLongOrNull() ?: -1L
+            }.filterKeys { it >= 0L }
         }.getOrElse { emptyMap() }
     }
 
-    suspend fun saveAlarmState(state: Map<Int, AlarmStateEntry>) {
+    suspend fun saveAlarmState(state: Map<Long, AlarmStateEntry>) {
         val encoded = json.encodeToString(state.mapKeys { it.key.toString() })
-        context.settingsDataStore.edit { it[Keys.ALARM_STATE] = encoded }
+        context.settingsDataStore.edit {
+            it[Keys.ALARM_STATE] = encoded
+            it[Keys.ALARM_STATE_VERSION] = ALARM_STATE_VERSION
+        }
+    }
+
+    companion object {
+        /**
+         * 闹钟状态表的版本。
+         *
+         * 2 = 键从「后端 plan id」换成「本地计划 id」。
+         * 读到旧版本就清空（清空是安全的：闹钟会被重新排一遍，
+         * 留着旧数据才是危险的）。
+         */
+        const val ALARM_STATE_VERSION = 2
     }
 }

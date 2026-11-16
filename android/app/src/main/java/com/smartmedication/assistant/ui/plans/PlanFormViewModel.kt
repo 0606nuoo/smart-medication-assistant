@@ -2,10 +2,9 @@ package com.smartmedication.assistant.ui.plans
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.smartmedication.assistant.data.remote.ApiException
-import com.smartmedication.assistant.data.remote.MedicineCreateDto
 import com.smartmedication.assistant.data.repo.PlanRepository
 import com.smartmedication.assistant.domain.TimeFormat
+import com.smartmedication.assistant.domain.model.LocalMedicine
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -33,9 +32,14 @@ sealed interface FormState {
     data class Saved(val warning: String? = null) : FormState
 }
 
+/**
+ * 服药计划表单（新建 / 编辑）。
+ *
+ * 保存**先落本地**：断网时老人的修改也丢不了。
+ * 闹钟重排与同步由 `PlanRepository` 在写完之后触发。
+ */
 class PlanFormViewModel(
     private val repository: PlanRepository,
-    private val syncReminders: suspend () -> Unit,
 ) : ViewModel() {
 
     private val _title = MutableStateFlow("")
@@ -50,33 +54,35 @@ class PlanFormViewModel(
     private val _formState = MutableStateFlow<FormState>(FormState.Editing)
     val formState: StateFlow<FormState> = _formState.asStateFlow()
 
-    /** 编辑模式下的计划 id；null 表示新建。 */
-    private var planId: Int? = null
+    /** 编辑模式下的**本地**计划 id；null 表示新建。 */
+    private var planLocalId: Long? = null
 
-    /** 正在从后端拉计划详情。表单在它完成前不让编辑。 */
+    /** 正在从本地库读计划详情。表单在它完成前不让编辑。 */
     private val _loading = MutableStateFlow(false)
     val loading: StateFlow<Boolean> = _loading.asStateFlow()
 
     /** 只加载一次：旋转屏幕时 LaunchedEffect 会重跑，重跑就会把用户填的冲掉。 */
     private var started = false
 
-    fun start(existingPlanId: Int?) {
+    fun start(existingPlanLocalId: Long?) {
         if (started) return
         started = true
-        planId = existingPlanId
-        if (existingPlanId == null) return
+        planLocalId = existingPlanLocalId
+        if (existingPlanLocalId == null) return
 
         _loading.value = true
         viewModelScope.launch {
             try {
-                val plan = repository.loadPlan(existingPlanId)
+                val plan = repository.plan(existingPlanLocalId)
+                if (plan == null) {
+                    _formState.value = FormState.Failed("这条计划已经不在了")
+                    return@launch
+                }
                 _title.value = plan.title
                 _time.value = TimeFormat.normalize(plan.time) ?: plan.time
                 _medicines.value = plan.medicines.map {
                     MedicineForm(name = it.name, count = it.count.toString(), note = it.note ?: "")
                 }.ifEmpty { listOf(MedicineForm()) }
-            } catch (e: ApiException) {
-                _formState.value = FormState.Failed(e.message)
             } finally {
                 _loading.value = false
             }
@@ -116,7 +122,7 @@ class PlanFormViewModel(
             return
         }
 
-        // 时间必须规范成 HH:mm：后端按字符串比较挑下一顿，"9:00" 会挑错。
+        // 时间必须规范成 HH:mm：挑"下一顿"是按字符串比较的，"9:00" 会挑错。
         val normalizedTime = TimeFormat.normalize(_time.value)
         if (normalizedTime == null) {
             _formState.value = FormState.Invalid("服药时间格式不正确")
@@ -126,7 +132,7 @@ class PlanFormViewModel(
         val medicines = _medicines.value
             .filter { it.name.isNotBlank() }
             .map {
-                MedicineCreateDto(
+                LocalMedicine(
                     name = it.name.trim(),
                     count = it.count.toIntOrNull()?.takeIf { count -> count > 0 } ?: 1,
                     note = it.note.trim(),
@@ -140,27 +146,17 @@ class PlanFormViewModel(
         _formState.value = FormState.Saving
         viewModelScope.launch {
             try {
-                val id = planId
+                val id = planLocalId
                 if (id == null) {
                     repository.createPlan(title, normalizedTime, medicines)
                 } else {
                     repository.updatePlan(id, title, normalizedTime, medicines)
                 }
-            } catch (e: ApiException) {
-                _formState.value = FormState.Failed(e.message)
+            } catch (e: Exception) {
+                _formState.value = FormState.Failed(e.message ?: "保存失败，请稍后重试")
                 return@launch
             }
-
-            // 计划变了就要重排闹钟，否则响的还是老时间。
-            // **重排失败要说给用户听**：静默吞掉的话，用户看到"保存成功"，
-            // 提醒却还是老时间——比明确报错更糟。
-            val warning = try {
-                syncReminders()
-                null
-            } catch (e: ApiException) {
-                "计划已保存，但提醒没有重新安排，请到设置里检查"
-            }
-            _formState.value = FormState.Saved(warning)
+            _formState.value = FormState.Saved(null)
         }
     }
 

@@ -1,21 +1,29 @@
 # AGENTS.md
 
 智能服药助手：**原生 Android 客户端（Kotlin + Jetpack Compose）+ FastAPI + SQLite**。
-后端是唯一事实来源，客户端联网读写；`ai/`（AI 视觉模块）仍是占位 README，无代码。
+客户端**本地优先（local-first）**：服药计划与服药记录存在本机库里，断网可看可改，
+联网时把本地改动同步回后端；后端是**远端镜像**，契约一个字没改。
+`ai/`（AI 视觉模块）仍是占位 README，无代码。
 
 > 2026-11 起前端已从 Flutter 换成原生 Kotlin。旧的 Flutter 工程完整归档在
 > `legacy/flutter-app/`（`git mv` 过去的，历史保留，仍可运行），**不再是主线**。
 > 它的测试与设计文档仍是原生端的对照参考。
+>
+> 2026-11-15 起界面换成 **Pixel 风格**（浅灰底 + 白色圆角分组卡片 + 圆形彩色图标片），
+> 导航收敛为**首页 + 设置**两屏（**取消底部导航栏**），服药记录降级成首页右上角
+> 悬浮按钮打开的**底部弹层**。
 
 ## 仓库结构
 
 - `android/` — 原生 Android 客户端（Gradle 工程，单 module）
   - `app/src/main/java/com/smartmedication/assistant/`
     - `data/remote/` — `ApiClient`（手写 HTTP 客户端）、DTO
+    - `data/local/` — **本地库**（DataStore + JSON）：计划、记录、同步状态
+    - `data/sync/` — **对账**（纯函数）+ **同步引擎**（推/拉）
     - `data/repo/` — 仓库层与 DTO→领域模型映射
-    - `domain/` — 领域模型、状态枚举、`TimeFormat`
-    - `alarm/` — 闹钟调度、通知、开机重建
-    - `ui/` — Compose 界面（每屏 = Screen + ViewModel）、主题、导航
+    - `domain/` — 领域模型、状态枚举、`TimeFormat`、`TodayPlanner`（挑"下一顿"）
+    - `alarm/` — 闹钟调度、通知、开机重建（**只读本地库，不碰网络**）
+    - `ui/` — Compose 界面（每屏 = Screen + ViewModel）、Pixel 主题、共享组件、导航
     - `di/` — 手工依赖容器 `AppContainer` + ViewModel 工厂
   - `app/src/test/` — JVM 单测（MockWebServer 覆盖契约全部失败路径；护栏测试读 manifest）
   - `app/src/androidTest/` — 仪器测试（需模拟器）
@@ -23,8 +31,9 @@
   - `main.py` — API 路由、Pydantic 模型
   - `database.py` — SQLite 连接、DDL、内联迁移
   - `tests/test_api.py` — 唯一测试模块
-- `docs/` — `api_design.md`（接口契约）、`page_design.md`、`requirements.md`、
-  `android_client_design.md`（原生端设计）、`superpowers/`（设计与实施计划）
+- `docs/` — `api_design.md`（接口契约）、`page_design.md`（页面设计）、
+  `requirements.md`（需求）、`android_client_design.md`（原生端设计）、
+  `superpowers/`（历史设计与实施计划，归档的 Flutter 时代用）
 - `legacy/flutter-app/` — 归档的 Flutter 客户端（对照参考，非主线）
 - `ai/` — AI 视觉模块占位（计划中）
 
@@ -104,7 +113,39 @@ cd android
   严重得多。`UiState`（`ui/components/UiState.kt`）就是这个语义的载体。
 - **时间必须补零**：后端挑"下一顿"用的是**字符串比较**（`row["time"] >= current_time`），
   `"9:00"` 会排在 `"10:00"` 后面挑错。所有时间出入客户端一律过 `domain/TimeFormat.kt`。
-- **闹钟是后端数据的本地投影**：计划变了（新建/修改/删除/开机/进程启动）必须重排，
+- **本地优先（local-first）**：计划与记录存在本机库（`data/local/`，DataStore + JSON），
+  界面**永远读本地**；联网时把本地改动同步回后端。后端是**远端镜像**，不是读取路径。
+  - **本地是权威，后端是镜像**：待同步项（`PENDING_CREATE` / `PENDING_UPDATE` /
+    `PENDING_DELETE` / `PENDING_UPLOAD`）持久化在本地，重启不丢；
+    `PENDING_*` 的本地行**永远不被远端覆盖**。冲突策略默认 `LOCAL_WINS`
+    （多端同时改时后同步的设备赢）。
+  - **记录上传必须等计划的 remoteId**：本地新建的计划没 `POST /plans` 成功前，
+    `POST /records/confirm|snooze` **不能发**（后端按 `plan_id` 认计划，会回
+    「服药计划不存在」）。同步引擎的顺序是「先推计划、再推记录」。
+  - **`POST /plans` 不幂等**：崩溃窗口（服务端成功、remoteId 没写回）由
+    `adoptMatchingRemote` 兜住——远端已有内容完全相同的计划就**认领**它，别再建一个。
+  - **本地库 JSON 坏了不许崩**：解析失败返回空库 + 一行日志；清库后第一次联网同步
+    会把后端的计划导回来，这是镜像的天然自愈能力。
+  - **日志里不许出现本地库的内容**：库里是**服药计划与服药记录**（健康数据）。
+    解码异常的 message 会带出错那段的 JSON 片段——写进 logcat 等于把病情泄给
+    任何能读日志的人。只记异常类型，不记消息，也不记请求体。
+  - **一个存储一个主人**：`LocalStore` / `SettingsStore` 只在 `AppContainer` 里创建，
+    界面**不要**自己 `SettingsStore(context)`，广播接收器也从容器里拿
+    （`SmaApplication.container`）。DataStore 的单写者保证是**按文件**的
+    （`preferencesDataStore` 委托是进程内单例），多建对象不会写坏文件，
+    但"两处各自维护状态"是真 bug。
+  - **同步的写回必须是增量的**：一轮同步要拉 N 次网络请求，这期间用户可能又改了计划、
+    又点了「已服用」。写回时只动"这一轮算过、且用户没再改过"的那些行——
+    整表覆盖会把用户这几秒的操作**抹掉**（新建的计划凭空消失、
+    刚点的「已服用」跳回「待完成」）。
+  - **一项失败不能拖死整轮同步**：后端对业务失败也是抛异常（HTTP 200 + `success:false`），
+    一项失败就中止整轮的话，这条记录会永远卡住，后面的记录再也传不上去。
+    逐项兜住，失败项保留 pending；远端说「不存在」就地收敛（本地是权威 → 重建）。
+- **本地 id 是 `Long`，PendingIntent 请求码是 `Int`**：请求码 = 本地 id（有上限护栏）；
+  **每日提醒与稍后提醒同码，靠 intent 的 action 区分**——不要再用 `planId + 100000`
+  的偏移（那会造成跨计划的号码撞车，只是靠 action 侥幸没出事）。身份靠 extras
+  （带真正的本地 id），请求码只是去重键。
+- **闹钟是本地计划库的本地投影**：计划变了（新建/修改/删除/开机/进程启动）必须重排，
   否则"改了时间还按老时间响""删了计划还在响"。
 - **排闹钟不能只看"现在几点"**，还要知道"这个计划今天响过没有、排到什么时候"——
   这些记在 `SettingsStore` 的 `AlarmState` 里（`scheduledTime` / `nextTriggerAt` /
@@ -122,9 +163,19 @@ cd android
   取"已排时刻"与"新算时刻"里**较早**的那个（已排的还在未来就保持它），
   这样既能把丢失的闹钟补回来，又不会把提醒往后推。
 - **系统重启后闹钟表是空的**：不重建就等于"重启手机后再也不提醒"。`BootReceiver` 负责
-  开机/改时间/应用更新后重建；重建顺序是**先用本地快照兜底、再去后端刷新**，
-  否则重启时没网就一个闹钟都排不出来。`goAsync()` 只有约 10 秒预算，
-  后端请求必须用 `withTimeout(8_000)` 兜住。
+  开机/改时间/应用更新后重建；**只读本地库**（本地库就是事实来源，不需要网络，
+  也就没有 `goAsync()` 10 秒预算与 `withTimeout(8_000)` 那些麻烦）。
+- **闹钟状态表的 id 语义变过**：键从「后端 plan id」变成「本地计划 id」。
+  旧数据留着会**排错闹钟**（拿远端 id 去 cancel 本地 id 的闹钟），
+  所以 `SettingsStore` 带 `alarm_state_version`：读到版本 < 2 就**清空**旧状态。
+  这是必须做的，不是可选的。
+- **首页的"下一顿"由客户端自己算**（`domain/TodayPlanner.kt`），必须逐条对齐后端
+  `get_today_plans`：`status not in ("completed","delayed")` 的计划按 `(time, plan_id)`
+  排序，取第一个 `row["time"] >= current_time`；一个都没有时**回选最早的未完成计划**。
+  两边都补零 → 字符串比较等价于时间比较。当前这一分钟仍算今天（08:00:30 时 08:00
+  仍是"下一顿"）。
+- **首页不再被网络卡住**：本地库读到即显示，网络失败只表现为「N 项待同步」的提示条，
+  **不是**错误页。「没取到」≠「确实没有」的三态仍然成立（首帧是 `Loading`）。
 - **稍后提醒的闹钟用本机时钟算**（`now + delayMinutes`），不要用后端返回的
   `next_reminder_time`：那是服务端本地时间的裸字符串，按本机时区解释会差一个时区
   （后端 UTC + 手机 CST → 差 8 小时）。
@@ -142,6 +193,16 @@ cd android
   （`primary` 是紫、`tertiary` 是粉褐）。绿/琥珀在 `ui/theme/StatusPalette.kt`，
   **原始值是纯 Kotlin 的 Int**（不引 Compose，好让单测直接算对比度），
   对比度由 `StatusContrastTest` 钉住（浅/深底各 ≥ 4.5:1，WCAG AA）——**改色值前先跑那个测试**。
+  （底色已换成 Pixel 卡片底色 `#FFFFFF` / `#2D2F31`，测试跟着换，阈值不变。）
+- **Pixel 风格的色板与图标片配色也都是 raw Int**：`ui/theme/PixelPalette.kt`
+  （页面底色/卡片底色/主色/标题/副标题/分隔线）与 `ui/theme/IconPalette.kt`
+  （每行的圆形图标片底色+前景色）。前景/圆底对比度由 `IconContrastTest` 钉在 ≥ 4.5:1，
+  与 `StatusContrastTest` 同一套算法。**改色值前先跑那两个测试。**
+- **分组卡片与图标片用现成组件，别每处手搓**：`ui/components/GroupCard.kt`
+  （`SmaGroupCard` / `SmaGroupRow` / `SmaIconChip` / `SmaChevron` / `SmaValueText`）、
+  `SettingsRow.kt`（`SmaSettingsRow`）。
+  分组行最小高度 **72dp**（触控目标），图标 `contentDescription = null`
+  （行标题已承载语义），独立的悬浮按钮才给描述。
 - **按钮最小高度 64dp 是对老人的承诺**，不是随手定的数（归档的 Flutter 版钉过并有测试断言）。
   用 `ui/components/BigButtons.kt` 的四个包装（`SmaButton` / `SmaOutlinedButton` /
   `SmaTonalButton` / `SmaTextButton`），**别再每处写 `.height(64.dp)`**——写十遍就漏一遍。
@@ -162,6 +223,10 @@ cd android
 
 ### 后端
 
+- **后端现在是客户端的"远端镜像"，不是客户端的读取路径。** 契约一个字没改，
+  但客户端不再用 `GET /plans/today` 渲染首页（下一顿由客户端本地算），
+  也不再把后端当唯一事实来源。改后端契约前先想清楚同步的对账规则
+  （`data/sync/Reconciler.kt`）。
 - **首次导入或重新加载应用会触发 DB 初始化。** `main.py` 在模块顶层调用 `init_db()`，
   可创建数据库、执行迁移及回填旧记录。测试必须先用
   `unittest.mock.patch.object(database, "DB_PATH", ...)` 指向临时文件，再导入 `backend.main`；
@@ -248,6 +313,13 @@ cd android
 - `AndroidConfigTest`：护栏——明文豁免名单必须恰好是三个回环地址、`INTERNET` 必须在
   main manifest、baseUrl 的主机必须在豁免名单里。
 - `TimeFormatTest`：补零规则（后端按字符串比较挑下一顿，这是最容易踩的坑）。
+- 本地优先之后新增的 JVM 单测：
+  - `LocalDbOpsTest` — 本地库 reducer（id 分配、墓碑、记录 upsert、时间规范化）。
+  - `LocalDbCodecTest` — JSON 往返；**坏 JSON → 空库不崩**。
+  - `ReconcilerTest` — 对账表驱动用例（create/update/delete/导入/冲突策略/记录等待 remoteId）。
+  - `TodayPlannerTest` — 客户端挑"下一顿"的规则（逐条对齐后端 `get_today_plans`）。
+  - `IconContrastTest` — 图标片前景/圆底对比度 ≥ 4.5:1。
+  - `AlarmRequestCodeTest` — 请求码映射与"每日/稍后同码但 action 不同"。
 - 仪器测试（`androidTest/`）需要模拟器，默认不在单元测试里跑。
 
 ## 修改前先看

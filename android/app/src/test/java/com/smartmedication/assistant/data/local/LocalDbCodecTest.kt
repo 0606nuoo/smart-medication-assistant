@@ -1,0 +1,118 @@
+package com.smartmedication.assistant.data.local
+
+import com.smartmedication.assistant.domain.DoseStatus
+import com.smartmedication.assistant.domain.PlanSyncState
+import com.smartmedication.assistant.domain.RecordSyncState
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * 本地库的编码与解码。
+ *
+ * **坏 JSON 不许崩**：本地库坏了不该让 App 起不来；
+ * 清库之后第一次联网同步会把后端的计划导回来（镜像的天然自愈能力）。
+ */
+class LocalDbCodecTest {
+
+    @Test
+    fun `计划与记录能原样往返`() {
+        val db = LocalDb(
+            plans = listOf(
+                LocalPlanEntity(
+                    localId = 1L,
+                    remoteId = 7,
+                    title = "早间服药",
+                    time = "08:00",
+                    medicines = listOf(LocalMedicineEntity("阿司匹林", 1, "饭后")),
+                    syncState = PlanSyncState.SYNCED,
+                    updatedAt = 100L,
+                )
+            ),
+            records = listOf(
+                LocalRecordEntity(
+                    localId = 10L,
+                    planLocalId = 1L,
+                    remotePlanId = 7,
+                    titleSnapshot = "早间服药",
+                    date = "2026-11-15",
+                    time = "08:00",
+                    status = DoseStatus.COMPLETED,
+                    syncState = RecordSyncState.SYNCED,
+                )
+            ),
+            nextLocalId = 11L,
+        )
+
+        val decoded = LocalStore.decode(LocalStore.encode(db))
+
+        assertEquals(db, decoded)
+    }
+
+    @Test
+    fun `空值按空库处理`() {
+        assertEquals(LocalDb(), LocalStore.decode(null))
+        assertEquals(LocalDb(), LocalStore.decode(""))
+        assertEquals(LocalDb(), LocalStore.decode("   "))
+    }
+
+    @Test
+    fun `坏 JSON 返回空库而不是抛异常`() {
+        val decoded = LocalStore.decode("{ 这不是 JSON")
+
+        assertEquals(LocalDb(), decoded)
+    }
+
+    @Test
+    fun `多出来的字段不认识的忽略掉`() {
+        val raw = """{"schemaVersion":1,"plans":[],"records":[],"nextLocalId":1,"将来新增的字段":"x"}"""
+
+        val decoded = LocalStore.decode(raw)
+
+        assertEquals(1L, decoded.nextLocalId)
+    }
+
+    @Test
+    fun `未知的同步状态落到默认值而不是让整份库读不出来`() {
+        val raw = """
+            {"schemaVersion":1,"nextLocalId":1,"records":[],
+             "plans":[{"localId":1,"title":"x","time":"08:00","syncState":"WHAT_IS_THIS"}]}
+        """.trimIndent()
+
+        val decoded = LocalStore.decode(raw)
+
+        assertEquals(1, decoded.plans.size)
+        assertEquals(PlanSyncState.PENDING_CREATE, decoded.plans.single().syncState)
+    }
+
+    @Test
+    fun `解码出来的状态枚举不认识时兜底为待完成`() {
+        val raw = """
+            {"schemaVersion":1,"nextLocalId":1,"plans":[],
+             "records":[{"localId":1,"planLocalId":1,"date":"2026-11-15","time":"08:00","status":"brand_new"}]}
+        """.trimIndent()
+
+        val decoded = LocalStore.decode(raw)
+
+        assertEquals(DoseStatus.PENDING, decoded.records.single().status)
+    }
+
+    @Test
+    fun `状态落盘用的就是后端那套字符串`() {
+        val raw = LocalStore.encode(
+            LocalDb(
+                records = listOf(
+                    LocalRecordEntity(
+                        localId = 1L,
+                        planLocalId = 1L,
+                        date = "2026-11-15",
+                        time = "08:00",
+                        status = DoseStatus.DELAYED,
+                    )
+                )
+            )
+        )
+
+        assertTrue("落盘的必须是后端认得的字符串", raw.contains("\"delayed\""))
+    }
+}
