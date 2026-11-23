@@ -3,7 +3,7 @@
 智能服药助手：**原生 Android 客户端（Kotlin + Jetpack Compose）+ FastAPI + SQLite**。
 客户端**本地优先（local-first）**：服药计划与服药记录存在本机库里，断网可看可改，
 联网时把本地改动同步回后端；后端是**远端镜像**，契约一个字没改。
-`ai/`（AI 视觉模块）仍是占位 README，无代码。
+`ai/`（AI 识别模块）是 Python 包，内含 mock 与云端两种识别实现。
 
 > 2026-11 起前端已从 Flutter 换成原生 Kotlin。旧的 Flutter 工程完整归档在
 > `legacy/flutter-app/`（`git mv` 过去的，历史保留，仍可运行），**不再是主线**。
@@ -35,7 +35,7 @@
   `requirements.md`（需求）、`android_client_design.md`（原生端设计）、
   `superpowers/`（历史设计与实施计划，归档的 Flutter 时代用）
 - `legacy/flutter-app/` — 归档的 Flutter 客户端（对照参考，非主线）
-- `ai/` — AI 视觉模块占位（计划中）
+- `ai/` — AI 识别模块（Python 包：mock 与云端两种识别实现）
 
 ## 开发命令
 
@@ -244,9 +244,35 @@ cd android
 - **测试启动真实 uvicorn 服务器**（端口 0，系统分配），通过 `urllib.request` 发 HTTP 请求。
   **不是** `fastapi.testclient.TestClient`。
 
+AI 药片核对（`POST /verify-image`）还有这些坑：
+
+- **新增端点 `POST /verify-image` 用 multipart/form-data**：`python-multipart` 是**硬依赖**——
+  starlette 的 `request.form()` 本身也要它，不只是 `UploadFile`；
+  `starlette` 与 `fastapi` 都要求 `python-multipart>=0.0.18`。
+- **Starlette 的 `max_part_size` 默认 1MB，手机照片必超。** FastAPI 的 `File()` / `Form()`
+  参数走的就是这个默认值，改不动 → **必须在 handler 里自己
+  `await request.form(max_part_size=...)`**，否则超大图片会得到 HTTP 400
+  `Part exceeded maximum size of 1024KB`——那不是业务失败，前端拿不到中文提示。
+- **multipart 的 handler 必须是 `async def`**（要 await），
+  **而 `async def` 里的阻塞调用会卡死整个事件循环**——模型调用（十几秒）会让同进程
+  其它请求全排队。所以模型调用与 sqlite 读取都要用 `run_in_threadpool` 包住。
+- **AI 服务的配置只从环境变量读**（仓库里没有任何 `.env` 约定，别新建）：
+  `SMA_AI_BASE_URL`（默认 `https://api.minimax.cn/v1`）、`SMA_AI_API_KEY`（**空 = 未配置**，
+  此时返回业务失败「AI 识别服务未配置」，**绝不能退化成 mock**）、`SMA_AI_MODEL`
+  （默认 `MiniMax-M3.1-Flash`）、`SMA_AI_TIMEOUT_SECONDS`（默认 45）、
+  `SMA_AI_MOCK`（`echo`/`short`/`unknown`，**测试专用**，非空时强制走假实现）。
+  **API key 绝不进仓库**，异常消息里也不许带 key。
+- **调模型用标准库 `urllib.request`**，不引入 httpx/requests——仓库的依赖清单里本来就没有它们。
+- **低置信度不许硬判**：置信度低于阈值（0.60）或识别项名字是 `unknown` 时，
+  `matched` 必须为 false、`needs_manual_confirmation` 必须为 true、
+  文案必须含「存在无法可靠识别的药片，请人工确认。」，且该项**不进 `differences`**。
+  宁可要人工确认，也不能给一个错误的「一致」结论。
+- **日志里不许出现计划内容、识别结果、图片字节**——那些是健康数据。
+
 ### 仓库
 
-- **`ai/` 暂时为空 README**，不要在它下面创建无意义的脚手架，除非任务明确要求。
+- **`ai/` 是 AI 识别模块的 Python 包**，内含 mock 与云端两种识别实现：
+  mock 供测试用（`SMA_AI_MOCK`），云端实现走环境变量里的配置。
 - **没有 CI 配置、没有 pre-commit、没有 lint/format 工具配置**——不要假设存在这些。
 - **没有远程子模块、`.env` 示例、Dockerfile**——本地开发就是直接 `pip install` + `uvicorn`。
 

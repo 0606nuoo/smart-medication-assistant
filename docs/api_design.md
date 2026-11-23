@@ -57,6 +57,11 @@ http://127.0.0.1:8000
 
 ## 3. 核心数据结构
 
+药物明细里的 `appearance`（外观描述）是**可选字段**，为空字符串表示没填。
+
+注意：`GET /plans/today` 返回的 `next_plan.medicines` 既不带 `note` 也不带 `appearance`
+（`GET /plans/{plan_id}` 的药物明细才带），这是本文档与实现之间的既有差异，客户端按实现建模。
+
 ### 3.1 药物 Medicine
 
 ```json
@@ -64,7 +69,8 @@ http://127.0.0.1:8000
   "medicine_id": 1,
   "name": "A类药物",
   "count": 1,
-  "note": "饭后服用"
+  "note": "饭后服用",
+  "appearance": "白色圆形片，一面刻有字母"
 }
 ```
 
@@ -76,6 +82,7 @@ http://127.0.0.1:8000
 | name | 药物名称 |
 | count | 本次需要服用数量 |
 | note | 备注 |
+| appearance | 外观描述（可选，可为空字符串）。散装药片无法读出药名，只能读出颜色、形状、刻字。这段人工标注一次的外观描述，供拍照核对时把散装药片与计划对上 |
 
 ---
 
@@ -103,6 +110,8 @@ http://127.0.0.1:8000
   "status": "pending"
 }
 ```
+
+`medicines` 里的 `appearance` 可空，为空字符串表示该味药没有填外观描述。
 
 `status` 第一版暂定：
 
@@ -217,16 +226,20 @@ POST /plans
     {
       "name": "A类药物",
       "count": 1,
-      "note": ""
+      "note": "",
+      "appearance": "白色圆形片，一面刻有字母"
     },
     {
       "name": "B类药物",
       "count": 2,
-      "note": "饭后"
+      "note": "饭后",
+      "appearance": ""
     }
   ]
 }
 ```
+
+`appearance` 是可选字段，为空时表示没填外观描述。
 
 #### 返回示例
 
@@ -283,6 +296,8 @@ PUT /plans/{plan_id}
 
 `plan_id` 为要修改的计划编号。请求体沿用创建计划的字段，完整提交 `title`、`time` 和 `medicines`。
 
+药物明细里的 `appearance` 是可选字段，为空时表示没填外观描述。
+
 #### 请求数据
 
 ```json
@@ -293,7 +308,8 @@ PUT /plans/{plan_id}
     {
       "name": "A类药物",
       "count": 1,
-      "note": "饭后"
+      "note": "饭后",
+      "appearance": "白色圆形片，一面刻有字母"
     }
   ]
 }
@@ -389,6 +405,8 @@ GET /plans/{plan_id}
 
 查询 `plans` 中指定计划，并返回 `medicines` 中属于该计划的全部药物，按 `medicine_id` 正序排列。无药物时返回 `medicines: []`。此接口只读取当前计划，不读写服药记录或今日完成状态。
 
+药物明细里的 `appearance` 是可选字段，为空时表示没填外观描述。
+
 #### 返回示例
 
 ```json
@@ -404,7 +422,8 @@ GET /plans/{plan_id}
         "medicine_id": 1,
         "name": "A类药物",
         "count": 1,
-        "note": "饭后"
+        "note": "饭后",
+        "appearance": "白色圆形片，一面刻有字母"
       }
     ]
   }
@@ -592,28 +611,49 @@ GET /records
 
 初期可以返回模拟数据，等 AI 模型完成后再替换为真实识别结果。
 
+AI 功能定位为**辅助核对**：拍照后与当前服药计划比对，不自动决定用户该吃什么药、
+不改剂量、不做诊断，也不替代医生或家属确认。
+
 ### 9.1 上传照片并核对药片
 
 #### 请求
 
 ```http
 POST /verify-image
+Content-Type: multipart/form-data
 ```
 
-请求内容：
+#### 请求数据
 
-```text
-图片文件
-+
-plan_id
+请求采用 `multipart/form-data` 格式：
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `image` | 文件 | 是 | 药片照片。客户端会压缩到长边不超过 1280 像素且小于 900KB |
+| `plan_json` | 文本(JSON) | 否 | 本次要比对的服药计划快照（见下） |
+| `plan_id` | 文本(数字) | 否 | 后端的服药计划编号，客户端知道就带上 |
+
+`plan_json` 的内容是文本形式的 JSON：
+
+```json
+{
+  "plan_local_id": 12,
+  "title": "晚间服药",
+  "time": "20:00",
+  "medicines": [
+    {"name": "阿司匹林肠溶片", "count": 1, "appearance": "白色圆形片，一面刻有字母"},
+    {"name": "维生素C片", "count": 2, "appearance": "黄色圆形片"}
+  ]
+}
 ```
 
-例如：
+比对基准（拿哪份服药计划来比）按以下优先级确定：
 
-```text
-plan_id = 3
-image = 用户拍摄的药片照片
-```
+- **`plan_json` 优先于 `plan_id`**。客户端是本地优先架构，服药计划以本机为准，
+  所以客户端把计划快照随图片一起发，**不依赖同步是否完成**，也不受后端数据滞后影响。
+- 只带了 `plan_id` 时，后端用 `plan_id` 查自己的库作为比对基准。
+- `plan_id` 查不到**不报错**——有 `plan_json` 就用 `plan_json`，忽略查不到这件事。
+- 两者都没有 → 业务失败，message 为「没有可比对的服药计划」。
 
 #### 后端流程
 
@@ -626,7 +666,7 @@ image = 用户拍摄的药片照片
     ↓
 统计每类数量
     ↓
-获取当前服药计划
+确定比对基准（plan_json 优先，其次 plan_id 查库）
     ↓
 自动进行比较
     ↓
@@ -690,6 +730,126 @@ image = 用户拍摄的药片照片
 }
 ```
 
+#### 示例三：药盒拍照（读到了药名）
+
+```json
+{
+  "success": true,
+  "message": "核对完成",
+  "data": {
+    "matched": true,
+    "detected": [
+      {
+        "name": "阿司匹林肠溶片",
+        "count": 1,
+        "confidence": 0.96,
+        "source": "package",
+        "appearance": null,
+        "matched_name": "阿司匹林肠溶片"
+      }
+    ],
+    "differences": [],
+    "result_message": "检测结果与当前服药计划一致",
+    "needs_manual_confirmation": false,
+    "plan_source": "plan_json"
+  }
+}
+```
+
+#### 示例四：散装药片拍照（只能读出外观，按外观描述匹配上）
+
+```json
+{
+  "success": true,
+  "message": "核对完成",
+  "data": {
+    "matched": true,
+    "detected": [
+      {
+        "name": "unknown",
+        "count": 1,
+        "confidence": 0.88,
+        "source": "appearance",
+        "appearance": "白色圆形片",
+        "matched_name": "阿司匹林肠溶片"
+      }
+    ],
+    "differences": [],
+    "result_message": "检测结果与当前服药计划一致",
+    "needs_manual_confirmation": false,
+    "plan_source": "plan_json"
+  }
+}
+```
+
+#### 示例五：低置信度
+
+```json
+{
+  "success": true,
+  "message": "核对完成",
+  "data": {
+    "matched": false,
+    "detected": [
+      {
+        "name": "unknown",
+        "count": 1,
+        "confidence": 0.52,
+        "source": null,
+        "appearance": null,
+        "matched_name": null
+      }
+    ],
+    "differences": [],
+    "result_message": "存在无法可靠识别的药片，请人工确认。",
+    "needs_manual_confirmation": true,
+    "plan_source": "plan_json"
+  }
+}
+```
+
+#### 响应字段说明
+
+基础字段：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| matched | 布尔 | 识别结果是否与比对基准（服药计划）一致 |
+| detected | 数组 | 识别到的药片，每一项包含 `name` / `count` / `confidence` |
+| differences | 数组 | 与服药计划的差异，每一项包含 `name` / `expected` / `detected` |
+| result_message | 字符串 | 面向用户的结果说明 |
+
+扩展字段（均为**可选**字段，老客户端按未知字段忽略处理）：
+
+| 字段 | 位置 | 类型 | 说明 |
+|---|---|---|---|
+| source | `detected[]` | 字符串 | `"package"` 表示从药盒/药板上读到了中文药名；`"appearance"` 表示是散装药片、只读到了外观描述；为空表示来源未知 |
+| appearance | `detected[]` | 字符串 | 识别到的外观描述原文（颜色、形状、刻字） |
+| matched_name | `detected[]` | 字符串 | 这一项匹配上了计划里的哪味药（填计划里的药名），没匹配上则为空 |
+| reason | `differences[]` | 字符串 | `"missing"` 计划里有但没拍到；`"extra"` 拍到了但计划里没有；`"count_mismatch"` 数量对不上 |
+| needs_manual_confirmation | 顶层 | 布尔 | 存在无法可靠识别的药片，**必须由人工确认**。默认 false |
+| plan_source | 顶层 | 字符串 | 比对基准来自哪儿：`"plan_json"` 或 `"plan_id"` |
+
+#### 低置信度判定规则
+
+- 置信度**低于 0.60** 的识别项，或 `name` 为 `"unknown"` 的识别项，都算「无法可靠识别」。
+- 只要存在这样一项：`matched` **必须为 false**、`needs_manual_confirmation` **必须为 true**、
+  `result_message` **必须包含原句**「存在无法可靠识别的药片，请人工确认。」
+- 这样一项**不进入 `differences`**（保持第 10 章的形状）。
+- **绝不允许把「认不出」当成「认出了」**——宁可要人工确认，也不能给一个错误的「一致」结论。
+
+#### 业务失败
+
+业务失败同样使用 HTTP 200，响应体为 `{"success": false, "message": "...", "data": null}`：
+
+| 情况 | message |
+|---|---|
+| 没收到图片 | 请重新拍照 |
+| 图片太大 | 图片太大，请重新拍照 |
+| 计划信息格式不正确 | 计划信息格式不正确 |
+| 没有可比对的计划 | 没有可比对的服药计划 |
+| AI 服务未配置 | AI 识别服务未配置 |
+
 ---
 
 ## 10. AI 低置信度处理
@@ -717,6 +877,19 @@ AI 模块定位为辅助核对，不用于：
 - 自动修改剂量
 - 医疗诊断
 - 替代医生或家属确认
+
+### 10.1 阈值与判定
+
+低置信度项的判定规则（第 9 章同步适用）：
+
+- 置信度**低于 0.60** 的识别项，或 `name` 为 `"unknown"` 的识别项，都算「无法可靠识别」。
+- 只要存在这样一项：`matched` **必须为 false**、`needs_manual_confirmation` **必须为 true**、
+  `result_message` **必须包含原句**「存在无法可靠识别的药片，请人工确认。」
+- 低置信度项**不进入 `differences`**（保持本节的形状）。
+- **绝不允许把「认不出」当成「认出了」**——宁可要人工确认，也不能给一个错误的「一致」结论。
+
+散装药片路线下，若计划里的药品**没有填外观描述**，则无法自动比对，
+此时应返回需要人工确认的提示，而不是硬判成一致或不一致。
 
 ---
 
@@ -756,7 +929,7 @@ final Map<String, dynamic> todayPlan = {
 | POST | `/records/confirm` | 确认已服药 |
 | POST | `/records/snooze` | 设置稍后提醒 |
 | GET | `/records` | 获取历史服药记录 |
-| POST | `/verify-image` | AI 拍照核对 |
+| POST | `/verify-image` | AI 拍照核对（multipart 上传图片 + 计划快照） |
 
 ---
 
