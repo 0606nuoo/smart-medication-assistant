@@ -1,4 +1,6 @@
+import importlib.util
 import json
+import os
 import socket
 import sqlite3
 import tempfile
@@ -15,6 +17,39 @@ from urllib.request import Request, urlopen
 import uvicorn
 
 from backend import database
+
+
+# multipart 解析要靠 python-multipart；没装时依赖它的用例跳过而不是失败。
+HAVE_MULTIPART = importlib.util.find_spec("multipart") is not None
+
+# 1x1 的最小合法 PNG，当作「照片」占位用。
+PNG_1X1 = bytes.fromhex(
+    "89504e470d0a1a0a0000000d494844520000000100000001080600000"
+    "01f15c4890000000a49444154789c6360000100000500010d0a2db4"
+    "0000000049454e44ae426082"
+)
+
+
+def encode_multipart(fields: dict[str, str], files: dict[str, tuple[bytes, str]]):
+    """把字段与文件编码成 multipart/form-data 请求体。
+
+    CRLF 必须严格；Content-Type 必须带 boundary=；不要手动设 Content-Length
+    （urllib 会自己算）。boundary 里不要有中文。
+    """
+    boundary = "----SmaBoundary7MA4YWxkTrZu0gW"
+    buf = bytearray()
+    for name, value in fields.items():
+        buf += f"--{boundary}\r\n".encode()
+        buf += f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode()
+        buf += value.encode("utf-8") + b"\r\n"
+    for name, (content, filename) in files.items():
+        buf += f"--{boundary}\r\n".encode()
+        buf += (f'Content-Disposition: form-data; name="{name}"; '
+                f'filename="{filename}"\r\n').encode()
+        buf += b"Content-Type: application/octet-stream\r\n\r\n"
+        buf += content + b"\r\n"
+    buf += f"--{boundary}--\r\n".encode()
+    return bytes(buf), f"multipart/form-data; boundary={boundary}"
 
 
 class FixedDatetime(datetime):
@@ -162,8 +197,10 @@ class ApiTests(unittest.TestCase):
             "data": {
                 "plan_id": plan, "title": "Plan 20:00", "time": "20:00",
                 "medicines": [
-                    {"medicine_id": 2, "name": "A", "count": 1, "note": "饭后"},
-                    {"medicine_id": 3, "name": "B", "count": 2, "note": ""},
+                    {"medicine_id": 2, "name": "A", "count": 1, "note": "饭后",
+                     "appearance": ""},
+                    {"medicine_id": 3, "name": "B", "count": 2, "note": "",
+                     "appearance": ""},
                 ],
             },
         })
@@ -194,7 +231,8 @@ class ApiTests(unittest.TestCase):
         })
         self.assertEqual(self.request("GET", f"/plans/{plan}")["data"], {
             "plan_id": plan, "title": "Updated", "time": "21:00",
-            "medicines": [{"medicine_id": 2, "name": "New", "count": 2, "note": "New note"}],
+            "medicines": [{"medicine_id": 2, "name": "New", "count": 2,
+                            "note": "New note", "appearance": ""}],
         })
 
     def test_get_plan_detail_deleted_plan_with_history(self):
@@ -837,6 +875,212 @@ class ApiTests(unittest.TestCase):
         }])
 
 
+    def post_multipart(self, path, fields=None, files=None):
+        """发一个 multipart/form-data 请求，返回解包后的 JSON。
+
+        现有的 request() 助手写死了 application/json，这里另写一个兄弟助手，
+        不去动它。
+        """
+        data, content_type = encode_multipart(fields or {}, files or {})
+        request = Request(
+            self.base_url + path,
+            data=data,
+            headers={"Content-Type": content_type},
+            method="POST",
+        )
+        try:
+            response = urlopen(request, timeout=30)
+        except HTTPError as error:
+            response = error
+        with response:
+            # 业务失败也是 HTTP 200；400 说明请求本身没被正确处理。
+            self.assertEqual(response.status, 200)
+            result = json.load(response)
+        self.assertEqual(set(result), {"success", "message", "data"})
+        return result
+
+    def ai_env(self, mock="", api_key=""):
+        """局部翻转 AI 相关环境变量。
+
+        get_recognizer() 每次请求都重新读环境变量，所以要精确设置成空值，
+        不能只靠「没设过」。
+        """
+        return patch.dict(os.environ, {
+            "SMA_AI_MOCK": mock,
+            "SMA_AI_API_KEY": api_key,
+            "SMA_AI_BASE_URL": "",
+            "SMA_AI_MODEL": "",
+            "SMA_AI_TIMEOUT_SECONDS": "",
+        })
+
+    def sample_plan_json(self):
+        """客户端会发过来的服药计划快照。"""
+        return json.dumps({
+            "plan_local_id": 12,
+            "title": "晚间服药",
+            "time": "20:00",
+            "medicines": [
+                {"name": "A类药物", "count": 1, "appearance": "白色圆形片"},
+                {"name": "B类药物", "count": 2, "appearance": "黄色圆形片"},
+            ],
+        }, ensure_ascii=False)
+
+    def test_encode_multipart_builds_valid_body(self):
+        body, content_type = encode_multipart(
+            {"plan_id": "3"}, {"image": (PNG_1X1, "photo.png")}
+        )
+        self.assertTrue(content_type.startswith("multipart/form-data;"))
+        self.assertIn("boundary=", content_type)
+        self.assertIn(b'name="plan_id"', body)
+        self.assertIn(b'name="image"', body)
+        self.assertIn(b'filename="photo.png"', body)
+        self.assertIn(PNG_1X1, body)
+        self.assertTrue(body.endswith(b"--\r\n"))
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_verify_image_matches_plan(self):
+        with self.ai_env(mock="echo"):
+            result = self.post_multipart("/verify-image", {
+                "plan_json": self.sample_plan_json(),
+            }, {"image": (PNG_1X1, "photo.png")})
+        self.assertTrue(result["success"])
+        self.assertEqual(result["message"], "核对完成")
+        data = result["data"]
+        self.assertTrue(data["matched"])
+        self.assertEqual(data["differences"], [])
+        self.assertFalse(data["needs_manual_confirmation"])
+        self.assertEqual(data["plan_source"], "plan_json")
+        self.assertEqual(data["result_message"], "检测结果与当前服药计划一致")
+        self.assertEqual([item["name"] for item in data["detected"]],
+                         ["A类药物", "B类药物"])
+        self.assertEqual(data["detected"][0]["matched_name"], "A类药物")
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_verify_image_reports_missing_medicine(self):
+        with self.ai_env(mock="short"):
+            result = self.post_multipart("/verify-image", {
+                "plan_json": self.sample_plan_json(),
+            }, {"image": (PNG_1X1, "photo.png")})
+        self.assertTrue(result["success"])
+        data = result["data"]
+        self.assertFalse(data["matched"])
+        self.assertEqual(len(data["differences"]), 1)
+        difference = data["differences"][0]
+        self.assertEqual(difference["name"], "B类药物")
+        self.assertEqual(difference["expected"], 2)
+        self.assertEqual(difference["detected"], 0)
+        self.assertEqual(difference["reason"], "missing")
+        self.assertIn("数量与计划不一致", data["result_message"])
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_verify_image_reports_low_confidence(self):
+        with self.ai_env(mock="unknown"):
+            result = self.post_multipart("/verify-image", {
+                "plan_json": self.sample_plan_json(),
+            }, {"image": (PNG_1X1, "photo.png")})
+        self.assertTrue(result["success"])
+        data = result["data"]
+        self.assertFalse(data["matched"])
+        self.assertTrue(data["needs_manual_confirmation"])
+        self.assertEqual(data["differences"], [])
+        self.assertEqual(data["detected"][0]["name"], "unknown")
+        self.assertIn("存在无法可靠识别的药片，请人工确认。", data["result_message"])
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_verify_image_without_ai_configuration_fails(self):
+        with self.ai_env():
+            result = self.post_multipart("/verify-image", {
+                "plan_json": self.sample_plan_json(),
+            }, {"image": (PNG_1X1, "photo.png")})
+        self.assertFalse(result["success"])
+        self.assertEqual(result["message"], "AI 识别服务未配置")
+        self.assertIsNone(result["data"])
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_verify_image_uses_plan_from_database(self):
+        plan_id = self.create_plan("20:00", [
+            {"name": "A类药物", "count": 1, "appearance": "白色圆形片"},
+        ])
+        with self.ai_env(mock="echo"):
+            result = self.post_multipart("/verify-image", {
+                "plan_id": str(plan_id),
+            }, {"image": (PNG_1X1, "photo.png")})
+        self.assertTrue(result["success"])
+        data = result["data"]
+        self.assertEqual(data["plan_source"], "plan_id")
+        self.assertTrue(data["matched"])
+        self.assertEqual(data["differences"], [])
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_verify_image_ignores_unknown_plan_id(self):
+        with self.ai_env(mock="echo"):
+            result = self.post_multipart("/verify-image", {
+                "plan_id": "999",
+                "plan_json": self.sample_plan_json(),
+            }, {"image": (PNG_1X1, "photo.png")})
+        self.assertTrue(result["success"])
+        self.assertEqual(result["data"]["plan_source"], "plan_json")
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_verify_image_without_plan_fails(self):
+        with self.ai_env(mock="echo"):
+            result = self.post_multipart("/verify-image", {}, {
+                "image": (PNG_1X1, "photo.png"),
+            })
+        self.assertFalse(result["success"])
+        self.assertEqual(result["message"], "没有可比对的服药计划")
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_verify_image_without_image_fails(self):
+        with self.ai_env(mock="echo"):
+            result = self.post_multipart("/verify-image", {
+                "plan_json": self.sample_plan_json(),
+            })
+        self.assertFalse(result["success"])
+        self.assertEqual(result["message"], "请重新拍照")
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_verify_image_rejects_oversized_image_as_business_failure(self):
+        # 超过 Starlette 默认的 1MB 限制，但响应仍是 HTTP 200 的业务失败而不是 400，
+        # 说明是自己调大了 multipart 上限、再自己判断图片大小。
+        with self.ai_env(mock="echo"):
+            result = self.post_multipart("/verify-image", {
+                "plan_json": self.sample_plan_json(),
+            }, {"image": (b"0" * 1_600_000, "big.jpg")})
+        self.assertFalse(result["success"])
+        self.assertEqual(result["message"], "图片太大，请重新拍照")
+        self.assertIsNone(result["data"])
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_verify_image_rejects_broken_plan_json(self):
+        with self.ai_env(mock="echo"):
+            result = self.post_multipart("/verify-image", {
+                "plan_json": "{这不是 JSON",
+            }, {"image": (PNG_1X1, "photo.png")})
+        self.assertFalse(result["success"])
+        self.assertEqual(result["message"], "计划信息格式不正确")
+
+    def test_medicine_appearance_round_trip(self):
+        plan = self.create_plan("20:00", [
+            {"name": "A类药物", "count": 1, "appearance": "白色圆形片"},
+        ])
+        detail = self.request("GET", f"/plans/{plan}")
+        self.assertEqual(detail["data"]["medicines"][0]["appearance"], "白色圆形片")
+
+        self.request("PUT", f"/plans/{plan}", {
+            "title": "Plan 20:00", "time": "21:00",
+            "medicines": [
+                {"name": "A类药物", "count": 1, "appearance": "黄色片"},
+                {"name": "B类药物", "count": 1},
+            ],
+        })
+        detail = self.request("GET", f"/plans/{plan}")
+        self.assertEqual(
+            [medicine["appearance"] for medicine in detail["data"]["medicines"]],
+            ["黄色片", ""],
+        )
+
+
 class DatabaseMigrationTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -896,11 +1140,31 @@ class DatabaseMigrationTests(unittest.TestCase):
                     for row in rows:
                         self.assertIsNone(row.pop("next_reminder_time"))
                         self.assertEqual(row.pop("plan_title"), "Existing plan")
+                if table == "medicines":
+                    for row in rows:
+                        self.assertEqual(row.pop("appearance"), "")
                 self.assertEqual(rows, original_rows)
             columns = conn.execute("PRAGMA table_info(records)").fetchall()
             self.assertEqual(sum(row["name"] == "next_reminder_time" for row in columns), 1)
             self.assertEqual(sum(row["name"] == "plan_title" for row in columns), 1)
             self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+        finally:
+            conn.close()
+
+    def test_migration_adds_appearance_column_once(self):
+        database.init_db()
+        database.init_db()
+        conn = database.get_connection()
+        try:
+            columns = conn.execute("PRAGMA table_info(medicines)").fetchall()
+            self.assertEqual(sum(row["name"] == "appearance" for row in columns), 1)
+            rows = [dict(row) for row in conn.execute(
+                "SELECT * FROM medicines ORDER BY medicine_id"
+            )]
+            # 老数据一行不少，外观描述补成空字符串。
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["name"], "Existing medicine")
+            self.assertEqual(rows[0]["appearance"], "")
         finally:
             conn.close()
 

@@ -1,8 +1,15 @@
-from fastapi import FastAPI
-from pydantic import BaseModel, Field
+from fastapi import FastAPI, HTTPException, Request
+from pydantic import BaseModel, Field, ValidationError
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException
 from typing import List
 from backend.database import get_connection, init_db
 from datetime import datetime, timedelta
+from ai.compare import compare
+from ai.errors import AiRequestError, AiResponseError, AiUnavailableError
+from ai.recognizer import get_recognizer
+from ai.schemas import PlanMedicine, PlanSnapshot
 import sqlite3
 
 
@@ -10,10 +17,19 @@ app = FastAPI(title="Smart Medication Assistant API")
 init_db()
 
 
+# multipart 解析的上限。Starlette 的 request.form() 默认只有 1MB，手机照片必超，
+# 而 FastAPI 的 File()/Form() 参数走的就是这个默认值，改不动——所以这里自己定上限。
+MAX_REQUEST_BYTES = 2_000_000
+# 照片本身的上限：超过这个大小直接回业务失败「图片太大，请重新拍照」。
+MAX_IMAGE_BYTES = 1_572_864
+
+
 class MedicineCreate(BaseModel):
     name: str
     count: int
     note: str = ""
+    # 外观描述（可选，可为空字符串）。散装药片读不出药名，只能靠它人工标注的外观对上。
+    appearance: str = ""
 
 
 class PlanCreate(BaseModel):
@@ -29,6 +45,68 @@ class ConfirmRecord(BaseModel):
 class SnoozeRecord(BaseModel):
     plan_id: int
     delay_minutes: int = Field(default=10, gt=0)
+
+
+class PlanMedicineIn(BaseModel):
+    """客户端传来的计划快照里的一味药。"""
+
+    name: str
+    count: int = 1
+    appearance: str = ""
+
+
+class PlanJsonIn(BaseModel):
+    """客户端随照片一起发来的服药计划快照（plan_json 字段）。"""
+
+    title: str = ""
+    time: str = ""
+    medicines: List[PlanMedicineIn]
+
+
+def business_failure(message):
+    """业务失败的统一响应体。HTTP 仍是 200，与现有接口保持一致。"""
+    return {
+        "success": False,
+        "message": message,
+        "data": None,
+    }
+
+
+def load_plan_snapshot(plan_id):
+    """从库里读一个计划作为比对基准；查不到返回 None（不算错误）。"""
+    conn = get_connection()
+
+    try:
+        plan = conn.execute(
+            "SELECT title, time FROM plans WHERE plan_id = ?",
+            (plan_id,),
+        ).fetchone()
+        if plan is None:
+            return None
+        rows = conn.execute(
+            """
+            SELECT name, count, appearance
+            FROM medicines
+            WHERE plan_id = ?
+            ORDER BY medicine_id
+            """,
+            (plan_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    return PlanSnapshot(
+        title=plan["title"],
+        time=plan["time"],
+        medicines=tuple(
+            PlanMedicine(
+                name=row["name"],
+                count=row["count"],
+                appearance=row["appearance"] or "",
+            )
+            for row in rows
+        ),
+    )
 
 
 def get_confirmed_record(conn, plan_id, scheduled_date):
@@ -180,7 +258,7 @@ def get_plan(plan_id: int):
 
         medicines = conn.execute(
             """
-            SELECT medicine_id, name, count, note
+            SELECT medicine_id, name, count, note, appearance
             FROM medicines
             WHERE plan_id = ?
             ORDER BY medicine_id
@@ -223,15 +301,17 @@ def create_plan(plan: PlanCreate):
                 plan_id,
                 name,
                 count,
-                note
+                note,
+                appearance
             )
-            VALUES (?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?)
             """,
             (
                 plan_id,
                 medicine.name,
                 medicine.count,
                 medicine.note,
+                medicine.appearance,
             ),
         )
 
@@ -268,10 +348,11 @@ def update_plan(plan_id: int, plan: PlanCreate):
         for medicine in plan.medicines:
             conn.execute(
                 """
-                INSERT INTO medicines (plan_id, name, count, note)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO medicines (plan_id, name, count, note, appearance)
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (plan_id, medicine.name, medicine.count, medicine.note),
+                (plan_id, medicine.name, medicine.count, medicine.note,
+                 medicine.appearance),
             )
         # records 不参与修改，保留原计划时间和实际确认时间。
         conn.commit()
@@ -505,4 +586,139 @@ def get_records():
         "success": True,
         "message": "获取成功",
         "data": records
+    }
+
+
+@app.post("/verify-image")
+async def verify_image(request: Request):
+    """上传药片照片并与服药计划核对。
+
+    三个必须做对的点：
+    1. **不用 FastAPI 的 File()/Form() 参数**。Starlette 的 request.form() 默认
+       max_part_size 只有 1MB，而 File() 走的就是这个默认值、改不动，稍大的照片会拿到
+       HTTP 400「Part exceeded maximum size of 1024KB」——那不是业务失败，前端拿不到
+       中文提示。所以自己在 handler 里把上限调大，再自己判断图片大小。
+    2. **handler 必须是 async def**（multipart 需要 await），而 async def 里的阻塞
+       调用会卡死整个事件循环——模型调用要十几秒，同进程其它请求会全排队。所以模型
+       调用（urllib）与 sqlite 读取都用 run_in_threadpool 包住，handler 只做 await 与
+       结果组装。
+    3. **日志里不许出现计划内容、识别结果、图片字节**——那些是健康数据。整个路由不
+       打印 plan_json / detected / base64，异常也只记类型不记消息。
+    """
+    # 请求体比解析上限还大时直接回业务失败，省得解析到一半再报错。
+    raw_length = request.headers.get("content-length")
+    if raw_length is not None:
+        try:
+            content_length = int(raw_length)
+        except ValueError:
+            content_length = 0
+        if content_length > MAX_REQUEST_BYTES:
+            return business_failure("图片太大，请重新拍照")
+
+    try:
+        form = await request.form(
+            max_files=4, max_fields=10, max_part_size=MAX_REQUEST_BYTES
+        )
+    except (AssertionError, RuntimeError, ValueError, MultiPartException,
+            HTTPException):
+        # python-multipart 没装时会抛 AssertionError/RuntimeError；multipart 本身
+        # 格式不对时也会抛异常。都当成业务失败，回中文提示而不是 400。
+        return business_failure("图片解析失败，请重新拍照")
+
+    image = form.get("image")
+    raw_plan_json = form.get("plan_json")
+    raw_plan_id = form.get("plan_id")
+
+    if not isinstance(image, UploadFile):
+        return business_failure("请重新拍照")
+    image_bytes = await image.read()
+    if not image_bytes:
+        return business_failure("请重新拍照")
+    if len(image_bytes) > MAX_IMAGE_BYTES:
+        return business_failure("图片太大，请重新拍照")
+
+    plan = None
+    plan_source = None
+
+    # 比对基准：plan_json 优先，其次 plan_id 查库；查不到不报错。
+    plan_json_text = raw_plan_json.strip() if isinstance(raw_plan_json, str) else ""
+    if plan_json_text:
+        try:
+            parsed = PlanJsonIn.model_validate_json(plan_json_text)
+        except ValidationError:
+            return business_failure("计划信息格式不正确")
+        plan = PlanSnapshot(
+            title=parsed.title,
+            time=parsed.time,
+            medicines=tuple(
+                PlanMedicine(
+                    name=medicine.name,
+                    count=medicine.count,
+                    appearance=medicine.appearance,
+                )
+                for medicine in parsed.medicines
+            ),
+        )
+        plan_source = "plan_json"
+    else:
+        plan_id_text = raw_plan_id.strip() if isinstance(raw_plan_id, str) else ""
+        plan_id = 0
+        if plan_id_text:
+            try:
+                plan_id = int(plan_id_text)
+            except ValueError:
+                plan_id = 0
+        if plan_id > 0:
+            # sqlite 读取也是阻塞调用，一样要挪到线程池里。
+            plan = await run_in_threadpool(load_plan_snapshot, plan_id)
+            if plan is not None:
+                plan_source = "plan_id"
+
+    if plan is None or not plan.medicines:
+        return business_failure("没有可比对的服药计划")
+
+    try:
+        # get_recognizer() 每次请求都调用一次，才能随时跟着环境变量切换实现。
+        recognizer = get_recognizer()
+        recognized = await run_in_threadpool(
+            recognizer.recognize, image_bytes, plan
+        )
+    except AiUnavailableError:
+        return business_failure("AI 识别服务未配置")
+    except AiRequestError:
+        return business_failure("识别服务暂时不可用，请稍后重试")
+    except AiResponseError:
+        return business_failure("识别结果无法解析，请重新拍照")
+
+    outcome = compare(plan, recognized)
+
+    return {
+        "success": True,
+        "message": "核对完成",
+        "data": {
+            "matched": outcome.matched,
+            "detected": [
+                {
+                    "name": item.name,
+                    "count": item.count,
+                    "confidence": item.confidence,
+                    "source": item.source,
+                    "appearance": item.appearance,
+                    "matched_name": item.matched_name,
+                }
+                for item in outcome.detected
+            ],
+            "differences": [
+                {
+                    "name": difference.name,
+                    "expected": difference.expected,
+                    "detected": difference.detected,
+                    "reason": difference.reason,
+                }
+                for difference in outcome.differences
+            ],
+            "result_message": outcome.result_message,
+            "needs_manual_confirmation": outcome.needs_manual_confirmation,
+            "plan_source": plan_source,
+        },
     }

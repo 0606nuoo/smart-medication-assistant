@@ -85,6 +85,7 @@ def init_db():
                 name TEXT NOT NULL,
                 count INTEGER NOT NULL,
                 note TEXT DEFAULT '',
+                appearance TEXT DEFAULT '',
                 FOREIGN KEY (plan_id)
                     REFERENCES plans(plan_id)
                     ON DELETE CASCADE
@@ -114,6 +115,11 @@ def init_db():
             conn.execute("ALTER TABLE records ADD COLUMN next_reminder_time TEXT")
         if "plan_title" not in {column["name"] for column in columns}:
             conn.execute("ALTER TABLE records ADD COLUMN plan_title TEXT")
+
+        # 兼容已有数据库：medicines 缺 appearance 列时补上，老行的外观描述为空串。
+        medicine_columns = conn.execute("PRAGMA table_info(medicines)").fetchall()
+        if "appearance" not in {column["name"] for column in medicine_columns}:
+            conn.execute("ALTER TABLE medicines ADD COLUMN appearance TEXT DEFAULT ''")
 
         plan_column = next(column for column in columns if column["name"] == "plan_id")
         foreign_keys = conn.execute("PRAGMA foreign_key_list(records)").fetchall()
