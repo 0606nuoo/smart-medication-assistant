@@ -15,7 +15,12 @@ internal fun LocalPlanEntity.toDomain(): LocalPlan = LocalPlan(
     title = title,
     time = time,
     medicines = medicines.map {
-        LocalMedicine(name = it.name, count = it.count, note = it.note)
+        LocalMedicine(
+            name = it.name,
+            count = it.count,
+            note = it.note,
+            appearance = it.appearance,
+        )
     },
     remoteId = remoteId,
 )

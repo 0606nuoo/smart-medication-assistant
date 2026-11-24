@@ -24,6 +24,13 @@ data class MedicineDto(
     val name: String,
     val count: Int,
     val note: String? = null,
+    /**
+     * 外观描述（可选）。
+     *
+     * `/plans/today` 的 `next_plan.medicines` **不带**这个字段，
+     * 只有 `GET /plans/{id}` 带 → 可空、带默认值。
+     */
+    val appearance: String? = null,
 )
 
 @Serializable
@@ -74,6 +81,13 @@ data class MedicineCreateDto(
     val name: String,
     val count: Int,
     val note: String = "",
+    /**
+     * 外观描述；没填就发空串（后端存成空字符串）。
+     *
+     * ApiClient 的 Json **没开** `encodeDefaults`，所以没填时这个字段
+     * 压根不会出现在请求体里——既有请求体逐字节不变。
+     */
+    val appearance: String = "",
 )
 
 @Serializable

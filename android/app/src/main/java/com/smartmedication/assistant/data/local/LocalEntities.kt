@@ -49,6 +49,13 @@ data class LocalMedicineEntity(
     val name: String,
     val count: Int,
     val note: String? = null,
+    /**
+     * 外观描述（可选）：散装药片拍照读不出药名，只能靠这段人工标注对上。
+     *
+     * 纯增量字段：旧 JSON 缺这个 key 时解码成 null，**不需要迁移**，
+     * 所以本地的 `schemaVersion` 保持 1 不变。
+     */
+    val appearance: String? = null,
 )
 
 /**

@@ -233,6 +233,57 @@ class LocalDbOpsTest {
         assertFalse(after.plans.isEmpty())
     }
 
+    @Test
+    fun `新建计划保留外观描述`() {
+        val withAppearance = LocalMedicineEntity(
+            name = "阿司匹林",
+            count = 1,
+            note = null,
+            appearance = "白色圆形片",
+        )
+
+        val db = LocalDbOps.insertPlan(
+            LocalDb(), "早间服药", "08:00", listOf(withAppearance), NOW,
+        )
+
+        assertEquals("白色圆形片", db.plans.single().medicines.single().appearance)
+    }
+
+    @Test
+    fun `只改外观描述也会把已同步的计划标成待更新`() {
+        val db = LocalDb().copy(
+            plans = listOf(
+                LocalPlanEntity(
+                    localId = 1L,
+                    remoteId = 7,
+                    title = "早间服药",
+                    time = "08:00",
+                    medicines = listOf(medicine),
+                    syncState = PlanSyncState.SYNCED,
+                )
+            ),
+        )
+
+        val updated = LocalDbOps.updatePlan(
+            db,
+            1L,
+            "早间服药",
+            "08:00",
+            listOf(
+                LocalMedicineEntity(
+                    name = "阿司匹林",
+                    count = 1,
+                    note = null,
+                    appearance = "白色圆形片",
+                )
+            ),
+            NOW,
+        )
+
+        assertEquals(PlanSyncState.PENDING_UPDATE, updated.plans.single().syncState)
+        assertEquals("白色圆形片", updated.plans.single().medicines.single().appearance)
+    }
+
     companion object {
         private const val NOW = 1_762_000_000_000L
     }

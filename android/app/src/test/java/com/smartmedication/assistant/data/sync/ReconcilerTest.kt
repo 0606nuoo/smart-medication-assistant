@@ -9,6 +9,7 @@ import com.smartmedication.assistant.domain.DoseStatus
 import com.smartmedication.assistant.domain.PlanSyncState
 import com.smartmedication.assistant.domain.RecordSyncState
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -241,6 +242,68 @@ class ReconcilerTest {
         )
 
         assertEquals(7, adopted.single().remoteId)
+    }
+
+    @Test
+    fun `远端也带外观描述且与本地相同 就当成一样`() {
+        // 少了这一条：远端快照漏了 appearance → 每一轮都判成"远端漂移"
+        // → 转 PENDING_UPDATE → 每 60 秒推一次 PUT，永远推不完。
+        val local = localPlan(
+            remoteId = 7,
+            syncState = PlanSyncState.SYNCED,
+            medicines = listOf(LocalMedicineEntity("阿司匹林", 1, null, "白色圆形片")),
+        )
+        val remote = remotePlan(
+            medicines = listOf(LocalMedicineEntity("阿司匹林", 1, null, "白色圆形片")),
+        )
+
+        assertTrue(Reconciler.sameContent(local, remote))
+
+        val result = Reconciler.reconcile(listOf(local), listOf(remote))
+
+        assertTrue("内容一样就不该再推一次", result.ops.isEmpty())
+    }
+
+    @Test
+    fun `远端缺少外观描述而本地有值 判成内容不同`() {
+        val local = localPlan(
+            remoteId = 7,
+            syncState = PlanSyncState.SYNCED,
+            medicines = listOf(LocalMedicineEntity("阿司匹林", 1, null, "白色圆形片")),
+        )
+        val remote = remotePlan(
+            medicines = listOf(LocalMedicineEntity("阿司匹林", 1, null, null)),
+        )
+
+        assertFalse(Reconciler.sameContent(local, remote))
+
+        val result = Reconciler.reconcile(listOf(local), listOf(remote))
+
+        assertTrue(result.ops.single() is PlanOp.Update)
+    }
+
+    @Test
+    fun `外观描述不一样时 不认领远端计划`() {
+        val adopted = Reconciler.adoptMatchingRemote(
+            listOf(
+                localPlan(
+                    remoteId = null,
+                    medicines = listOf(
+                        LocalMedicineEntity("阿司匹林", 1, null, "白色圆形片"),
+                    ),
+                )
+            ),
+            listOf(
+                remotePlan(
+                    remoteId = 7,
+                    medicines = listOf(
+                        LocalMedicineEntity("阿司匹林", 1, null, "黄色片"),
+                    ),
+                )
+            ),
+        )
+
+        assertNull(adopted.single().remoteId)
     }
 
     // ---------- 记录 ----------

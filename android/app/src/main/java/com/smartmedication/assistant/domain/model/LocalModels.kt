@@ -24,6 +24,11 @@ data class LocalMedicine(
     val name: String,
     val count: Int,
     val note: String? = null,
+    /**
+     * 外观描述（可选）：散装药片拍照读不出药名，只能靠它把药片和计划对上。
+     * null = 没填。
+     */
+    val appearance: String? = null,
 )
 
 /**

@@ -259,7 +259,15 @@ class SyncEngine(
                     title = summary.title,
                     time = summary.time,
                     medicines = plan?.medicines.orEmpty().map {
-                        LocalMedicineEntity(name = it.name, count = it.count, note = it.note)
+                        // **外观描述必须一起带上**：漏了的话远端快照恒为 null，
+                        // 每轮同步都判成"远端漂移"→ 转 PENDING_UPDATE →
+                        // 每 60 秒推一次 PUT，永远推不完。
+                        LocalMedicineEntity(
+                            name = it.name,
+                            count = it.count,
+                            note = it.note,
+                            appearance = it.appearance,
+                        )
                     },
                 )
             }
@@ -441,7 +449,12 @@ private fun LocalDb.copyWithPlan(
 )
 
 private fun LocalMedicineEntity.toCreateDto(): MedicineCreateDto =
-    MedicineCreateDto(name = name, count = count, note = note.orEmpty())
+    MedicineCreateDto(
+        name = name,
+        count = count,
+        note = note.orEmpty(),
+        appearance = appearance.orEmpty(),
+    )
 
 /** 刚推上去的计划：远端视图里也要换成新内容（否则会被当成"远端漂移"再推一遍）。 */
 private fun MutableList<RemotePlanSnapshot>.replacePlan(

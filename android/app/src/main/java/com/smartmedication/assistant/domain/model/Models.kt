@@ -18,6 +18,13 @@ data class Medicine(
     val name: String,
     val count: Int,
     val note: String?,
+    /**
+     * 外观描述（可选）。
+     *
+     * `/plans/today` 的 `next_plan.medicines` **不带**这个字段，
+     * 只有 `GET /plans/{id}` 带 → 可空、带默认值。
+     */
+    val appearance: String? = null,
 )
 
 /** `GET /plans/{id}` 的完整信息，含药物明细（这里**有** note）。 */

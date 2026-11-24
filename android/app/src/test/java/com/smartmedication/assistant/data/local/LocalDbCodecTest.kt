@@ -4,6 +4,7 @@ import com.smartmedication.assistant.domain.DoseStatus
 import com.smartmedication.assistant.domain.PlanSyncState
 import com.smartmedication.assistant.domain.RecordSyncState
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -114,5 +115,51 @@ class LocalDbCodecTest {
         )
 
         assertTrue("落盘的必须是后端认得的字符串", raw.contains("\"delayed\""))
+    }
+
+    @Test
+    fun `外观描述能编码再解码回来`() {
+        val db = LocalDb(
+            plans = listOf(
+                LocalPlanEntity(
+                    localId = 1L,
+                    title = "早间服药",
+                    time = "08:00",
+                    medicines = listOf(
+                        LocalMedicineEntity(
+                            name = "阿司匹林",
+                            count = 1,
+                            note = "饭后",
+                            appearance = "白色圆形片",
+                        )
+                    ),
+                )
+            ),
+        )
+
+        val decoded = LocalStore.decode(LocalStore.encode(db))
+
+        assertEquals("白色圆形片", decoded.plans.single().medicines.single().appearance)
+    }
+
+    @Test
+    fun `旧库里没有外观描述 解码成空而不是报错`() {
+        // 外观描述是纯增量字段：老库的 JSON 没有这个 key，
+        // 解码成 null 就行，不需要迁移，也不需要升 schemaVersion。
+        val raw = """
+            {"schemaVersion":1,"nextLocalId":1,"records":[],
+             "plans":[{"localId":1,"title":"早间服药","time":"08:00","syncState":"SYNCED",
+                       "medicines":[{"name":"阿司匹林","count":1,"note":"饭后"}]}]}
+        """.trimIndent()
+
+        val decoded = LocalStore.decode(raw)
+
+        assertEquals(1, decoded.plans.size)
+        assertNull(decoded.plans.single().medicines.single().appearance)
+    }
+
+    @Test
+    fun `本地库结构版本没有变`() {
+        assertEquals(1, LocalDb.SCHEMA_VERSION)
     }
 }

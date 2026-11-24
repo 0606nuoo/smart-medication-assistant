@@ -25,6 +25,7 @@ internal fun MedicineDto.toDomain(): Medicine = Medicine(
     name = name,
     count = count,
     note = note,
+    appearance = appearance,
 )
 
 internal fun MedicationRecordDto.toDomain(): DoseRecord = DoseRecord(

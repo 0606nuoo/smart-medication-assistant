@@ -15,6 +15,11 @@ data class MedicineForm(
     val name: String = "",
     val count: String = "1",
     val note: String = "",
+    /**
+     * 外观描述（可选）：散装药片拍照读不出药名，只能靠这句人工标注对上。
+     * 空串 = 没填。
+     */
+    val appearance: String = "",
 )
 
 /** 表单的校验与保存状态。 */
@@ -81,7 +86,12 @@ class PlanFormViewModel(
                 _title.value = plan.title
                 _time.value = TimeFormat.normalize(plan.time) ?: plan.time
                 _medicines.value = plan.medicines.map {
-                    MedicineForm(name = it.name, count = it.count.toString(), note = it.note ?: "")
+                    MedicineForm(
+                        name = it.name,
+                        count = it.count.toString(),
+                        note = it.note ?: "",
+                        appearance = it.appearance ?: "",
+                    )
                 }.ifEmpty { listOf(MedicineForm()) }
             } finally {
                 _loading.value = false
@@ -136,6 +146,8 @@ class PlanFormViewModel(
                     name = it.name.trim(),
                     count = it.count.toIntOrNull()?.takeIf { count -> count > 0 } ?: 1,
                     note = it.note.trim(),
+                    // 留白就当没填：null 而不是空串，和远端"没填"的形态对齐。
+                    appearance = it.appearance.trim().ifBlank { null },
                 )
             }
         if (medicines.isEmpty()) {

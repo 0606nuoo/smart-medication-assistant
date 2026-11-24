@@ -230,6 +230,16 @@ private fun MedicineRow(
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
+        Spacer(Modifier.height(Dimens.SpaceSm))
+        // 外观描述：散装药片读不出药名，拍照核对时靠这句人工标注把它和计划对上。
+        OutlinedTextField(
+            value = medicine.appearance,
+            onValueChange = { value -> onChange { it.copy(appearance = value) } },
+            label = { Text("外观描述") },
+            supportingText = { Text("散装药片请写颜色、形状、刻字，例如：白色圆形片") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
     }
 }
 

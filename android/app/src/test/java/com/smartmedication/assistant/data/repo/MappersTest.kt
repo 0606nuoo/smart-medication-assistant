@@ -51,6 +51,27 @@ class MappersTest {
     }
 
     @Test
+    fun `药物的外观描述映射到领域模型`() {
+        val medicine = MedicineDto(
+            medicineId = 1,
+            name = "阿司匹林",
+            count = 1,
+            note = null,
+            appearance = "白色圆形片",
+        )
+
+        assertEquals("白色圆形片", medicine.toDomain().appearance)
+    }
+
+    @Test
+    fun `药物的外观描述可以为空`() {
+        // `/plans/today` 的药物明细不带 appearance，也允许没填过。
+        val medicine = MedicineDto(medicineId = 1, name = "A类药物", count = 1)
+
+        assertNull(medicine.toDomain().appearance)
+    }
+
+    @Test
     fun `记录的 title 可以为空（计划已删）`() {
         val record = MedicationRecordDto(time = "08:00", title = null, status = "completed")
 

@@ -178,4 +178,9 @@ class RecordRepository(
 }
 
 private fun LocalMedicine.toEntity(): LocalMedicineEntity =
-    LocalMedicineEntity(name = name, count = count, note = note)
+    LocalMedicineEntity(
+        name = name,
+        count = count,
+        note = note,
+        appearance = appearance,
+    )
