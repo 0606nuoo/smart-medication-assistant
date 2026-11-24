@@ -145,3 +145,75 @@ data class SnoozeResultDto(
     @SerialName("plan_id") val planId: Int,
     @SerialName("next_reminder_time") val nextReminderTime: String,
 )
+
+// ---------- 拍照核对 ----------
+
+/**
+ * 拍照核对的响应。
+ *
+ * 字段与 `docs/api_design.md` 第 9 章一一对应。
+ * `matched` / `result_message` 必填——它们是这一轮核对的结论；
+ * `detected` / `differences` 给空列表兜底，后端偶尔不带这两项也不该崩。
+ */
+@Serializable
+data class VerifyImageResultDto(
+    val matched: Boolean,
+    val detected: List<VerifyDetectedDto> = emptyList(),
+    val differences: List<VerifyDifferenceDto> = emptyList(),
+    @SerialName("result_message") val resultMessage: String,
+    @SerialName("needs_manual_confirmation") val needsManualConfirmation: Boolean = false,
+    @SerialName("plan_source") val planSource: String? = null,
+)
+
+/** 识别到的一类药片。 */
+@Serializable
+data class VerifyDetectedDto(
+    val name: String,
+    val count: Int,
+    val confidence: Double,
+    /** "package"（药盒/药板上读到了中文药名）/ "appearance"（散装药片，只读出外观）/ null。 */
+    val source: String? = null,
+    val appearance: String? = null,
+    /** 匹配上了计划里的哪味药（填计划里的药名）；没匹配上为 null。 */
+    @SerialName("matched_name") val matchedName: String? = null,
+)
+
+/** 与服药计划的差异。 */
+@Serializable
+data class VerifyDifferenceDto(
+    val name: String,
+    val expected: Int,
+    val detected: Int,
+    /** "missing"（计划里有没拍到）/ "extra"（拍到了计划里没有）/ "count_mismatch"（数量对不上）。 */
+    val reason: String? = null,
+)
+
+// ---------- 拍照核对：请求体 ----------
+
+/**
+ * multipart 里 `plan_json` 字段的内容：**本机**的服药计划快照。
+ *
+ * 客户端是本地优先架构，服药计划以本机为准——把快照随照片一起发，
+ * 核对就**不依赖同步是否完成**，也不受后端数据滞后影响。
+ */
+@Serializable
+data class PlanSnapshotPayload(
+    val title: String,
+    /** `HH:mm`，必须补零。 */
+    val time: String,
+    val medicines: List<PlanMedicinePayload>,
+)
+
+/** 计划快照里的一味药。 */
+@Serializable
+data class PlanMedicinePayload(
+    val name: String,
+    val count: Int,
+    /**
+     * 外观描述；没填就发空字符串。
+     *
+     * **绝不能传 null**：后端把这个字段声明成 `str`，传 null 会让参数校验失败，
+     * 整个请求被回成「计划信息格式不正确」，老人根本看不出哪里错了。
+     */
+    val appearance: String = "",
+)

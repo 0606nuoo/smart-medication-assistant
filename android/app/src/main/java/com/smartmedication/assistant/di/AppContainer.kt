@@ -11,6 +11,7 @@ import com.smartmedication.assistant.data.remote.ApiClient
 import com.smartmedication.assistant.data.repo.PlanRepository
 import com.smartmedication.assistant.data.repo.RecordRepository
 import com.smartmedication.assistant.data.repo.RecordsRepository
+import com.smartmedication.assistant.data.repo.VerifyRepository
 import com.smartmedication.assistant.data.sync.SyncEngine
 import com.smartmedication.assistant.ui.home.HomeViewModel
 import com.smartmedication.assistant.ui.plans.PlanFormViewModel
@@ -67,6 +68,14 @@ class AppContainer(context: Context) {
 
     val recordRepository: RecordRepository =
         RecordRepository(localStore) { syncEngine.requestSync() }
+
+    /**
+     * 拍照核对。
+     *
+     * 复用**同一个** [apiClient]：另建一个就是两套连接池，
+     * 上传超时与关闭也得分两处管。
+     */
+    val verifyRepository: VerifyRepository = VerifyRepository(planRepository, apiClient)
 
     /**
      * 应用级提示条的消息通道。

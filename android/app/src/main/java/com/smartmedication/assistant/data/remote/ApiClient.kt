@@ -16,8 +16,10 @@ import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -53,6 +55,24 @@ class ApiClient(
         // 后端加字段不该让 App 崩（与 Dart 行为一致）；但必填字段缺失要报错，
         // 所以 DTO 里必填字段一律不给默认值。
         ignoreUnknownKeys = true
+    }
+
+    /**
+     * 拍照核对专用的客户端。
+     *
+     * 从 [httpClient] 派生：**共享** dispatcher 与 connectionPool，
+     * 所以不会多出一套连接池；也不要对它调 `close()`——那会关掉共享的 dispatcher。
+     *
+     * 为什么要单独的客户端：默认的 `callTimeout` 只有 15 秒，而模型识别要十几秒；
+     * 更要命的是 OkHttp 的 `readTimeout` **默认只有 10 秒**，
+     * 模型还没回完就被判超时，用户看到的是「网络连接失败」。
+     */
+    private val verifyClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .callTimeout(VERIFY_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .readTimeout(VERIFY_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .writeTimeout(VERIFY_WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .build()
     }
 
     // ---------- 读 ----------
@@ -163,6 +183,60 @@ class ApiClient(
         json.decodeFromJsonElement<SnoozeResultDto>(element)
     }
 
+    /**
+     * `POST /verify-image`：上传药片照片，和服药计划核对。
+     *
+     * 请求是 multipart/form-data：
+     * - `image`：照片；
+     * - `plan_json`：**本机**的计划快照（本地是权威，不依赖同步是否完成）；
+     * - `plan_id`：远端 id，只是兜底；没有就不加这个 part。
+     *
+     * 业务失败（后端 `success:false`）由信封那一层带出来，消息是后端的原文。
+     */
+    suspend fun verifyImage(
+        imageBytes: ByteArray,
+        imageFileName: String = "medication.jpg",
+        imageMediaType: String = "image/jpeg",
+        planJson: String,
+        planId: Int? = null,
+    ): VerifyImageResultDto {
+        val multipart = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart(
+                "image",
+                imageFileName,
+                imageBytes.toRequestBody(imageMediaType.toMediaType()),
+            )
+            // 文本字段要**显式声明 charset**：裸的 addFormDataPart(name, value)
+            // 不带 charset 声明，中文可能被按别的编码解释。
+            .addFormDataPart(
+                "plan_json",
+                null,
+                planJson.toRequestBody(TEXT_MEDIA_TYPE),
+            )
+            .apply {
+                // 没有远端 id 就不加这个 part——不要发一个空字段过去。
+                if (planId != null) {
+                    addFormDataPart(
+                        "plan_id",
+                        null,
+                        planId.toString().toRequestBody(TEXT_MEDIA_TYPE),
+                    )
+                }
+            }
+            .build()
+
+        return envelopeData(
+            method = "POST",
+            path = "/verify-image",
+            formatErrorMessage = FORMAT_ERROR_VERIFY,
+            requestBody = multipart,
+            client = verifyClient,
+        ) { element ->
+            json.decodeFromJsonElement<VerifyImageResultDto>(element)
+        }
+    }
+
     // ---------- 内部 ----------
 
     private suspend fun <T> envelopeData(
@@ -170,6 +244,10 @@ class ApiClient(
         path: String,
         formatErrorMessage: String,
         body: JsonElement? = null,
+        /** multipart 走这条：请求体自己构造好传进来。 */
+        requestBody: RequestBody? = null,
+        /** 上传等慢请求用带长超时的客户端；默认用本客户端的。 */
+        client: OkHttpClient = httpClient,
         parse: (JsonElement) -> T,
     ): T = withContext(Dispatchers.IO) {
         val requestBuilder = Request.Builder().url(baseUrl + path)
@@ -178,13 +256,13 @@ class ApiClient(
             "DELETE" -> requestBuilder.delete()
             else -> requestBuilder.method(
                 method,
-                (body ?: JsonNull).toString().toRequestBody(JSON_MEDIA_TYPE),
+                requestBody ?: (body ?: JsonNull).toString().toRequestBody(JSON_MEDIA_TYPE),
             )
         }
         val request = requestBuilder.build()
 
         val response = try {
-            httpClient.newCall(request).execute()
+            client.newCall(request).execute()
         } catch (e: IOException) {
             // 连接失败 / 超时一律收敛成同一种中文提示，
             // 页面不需要认识 IOException 的脸。
@@ -254,8 +332,22 @@ class ApiClient(
 
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
+        /** multipart 里的文本字段：必须显式声明 charset，中文才不会乱码。 */
+        private val TEXT_MEDIA_TYPE = "text/plain; charset=utf-8".toMediaType()
+
         /** 单次请求的默认等待上限。弱信号下连接可能既不报错也不返回，页面会一直转圈。 */
         val DEFAULT_TIMEOUT_SECONDS: Long = 15
+
+        /**
+         * 拍照核对的等待上限。
+         *
+         * 模型识别要十几秒，默认的 15 秒（以及 OkHttp 默认的 10 秒 readTimeout）
+         * 都不够——超时会被用户看成「网络连接失败」。
+         */
+        private const val VERIFY_TIMEOUT_SECONDS = 60L
+
+        /** 上传照片的写超时：照片小，但慢网下也要给够。 */
+        private const val VERIFY_WRITE_TIMEOUT_SECONDS = 30L
 
         private const val MESSAGE_NETWORK_ERROR = "网络连接失败，请检查网络后重试"
         private const val MESSAGE_REQUEST_FAILED = "请求失败，请稍后重试"
@@ -265,6 +357,7 @@ class ApiClient(
         private const val FORMAT_ERROR_SAVE = "服药计划保存失败，请稍后重试"
         private const val FORMAT_ERROR_CONFIRM = "服药记录保存失败，请稍后重试"
         private const val FORMAT_ERROR_SNOOZE = "提醒设置失败，请稍后重试"
+        private const val FORMAT_ERROR_VERIFY = "识别结果数据格式不正确，请稍后重试"
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
             // 覆盖整个调用（含读响应体），与 Dart 侧 `.timeout(15s)` 的语义一致。

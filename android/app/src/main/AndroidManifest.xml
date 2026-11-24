@@ -38,6 +38,22 @@
             </intent-filter>
         </activity>
 
+        <!-- 拍照核对：把相机拍的照片交给相机 App 时需要一个能共享的 Uri。
+             FileProvider 只暴露 cache 下的 verify/ 子目录（见 res/xml/file_paths.xml），
+             不把整个应用目录摊出去。
+
+             **不声明 CAMERA 权限**：走 ACTION_IMAGE_CAPTURE 时不需要运行时权限，
+             声明了反而多一个弹窗，而且 CAMERA 是敏感权限，上架还要额外说明。 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
         <!-- 服药提醒到点：发通知，并把明天同一时刻的闹钟续上。 -->
         <receiver
             android:name=".alarm.ReminderReceiver"
