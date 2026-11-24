@@ -23,12 +23,17 @@ import com.smartmedication.assistant.domain.model.LocalMedicine
 import com.smartmedication.assistant.domain.model.LocalPlan
 import com.smartmedication.assistant.domain.model.LocalTodayEntry
 import com.smartmedication.assistant.domain.model.RecordsGroup
+import com.smartmedication.assistant.domain.model.DetectedMedicine
+import com.smartmedication.assistant.domain.model.MedicineDifference
+import com.smartmedication.assistant.domain.model.VerifyResult
 import com.smartmedication.assistant.ui.components.LoadErrorView
 import com.smartmedication.assistant.ui.components.UiState
 import com.smartmedication.assistant.ui.home.HomeContent
 import com.smartmedication.assistant.ui.home.HomeData
 import com.smartmedication.assistant.ui.reminder.ReminderContent
 import com.smartmedication.assistant.ui.records.RecordsSheetContent
+import com.smartmedication.assistant.ui.verify.VerifyContent
+import com.smartmedication.assistant.ui.verify.VerifyPhase
 import com.smartmedication.assistant.ui.theme.SmaTheme
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -350,4 +355,216 @@ class ScreensTest {
         composeRule.onNodeWithText("10分钟后提醒").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("拍照核对").performScrollTo().assertIsDisplayed()
     }
+
+    // ---------- 拍照核对页 ----------
+
+    // 拍照核对页的界面测试。
+    //
+    // 这一页最容易犯的错是**把"还没识别"显示成"没有识别到"**——
+    // 那是替老人断言"你没吃药"，假终态比慢一拍严重得多。
+    // 所以这里钉死四种状态各自的措辞。
+    private val plan = LocalPlan(
+        localId = 1L,
+        title = "晚间服药",
+        time = "20:00",
+        medicines = listOf(
+            LocalMedicine(
+                name = "阿司匹林肠溶片",
+                count = 1,
+                note = null,
+                appearance = "白色圆形片",
+            ),
+        ),
+    )
+
+    private fun content(
+        phase: VerifyPhase,
+        preview: ByteArray? = null,
+        onRetake: () -> Unit = {},
+        onRetry: () -> Unit = {},
+    ) {
+        composeRule.setContent {
+            SmaTheme {
+                VerifyContent(
+                    phase = phase,
+                    plan = plan,
+                    preview = preview,
+                    onTakePhoto = {},
+                    onPickPhoto = {},
+                    onRetake = onRetake,
+                    onRetry = onRetry,
+                    onBack = {},
+                )
+            }
+        }
+    }
+
+    @Test
+    fun 还没拍照时显示提示与拍照按钮() {
+        content(phase = VerifyPhase.Idle)
+
+        composeRule.onNodeWithText("请把本次要吃的药摆好，拍下药盒或药片").assertIsDisplayed()
+        composeRule.onNodeWithText("拍照").assertIsDisplayed()
+        composeRule.onNodeWithText("从相册选择").assertIsDisplayed()
+        // 隐私透明告知。
+        composeRule.onNodeWithText("照片会发送到服务器识别").assertIsDisplayed()
+        // 没拍照就不能说"没有识别到"。
+        composeRule.onNodeWithText("没有识别到药片，请重新拍照").assertDoesNotExist()
+    }
+
+    @Test
+    fun 识别中不得出现没有识别到药片() {
+        content(phase = VerifyPhase.Working)
+
+        composeRule.onNodeWithText("正在识别药片，请稍候…").assertIsDisplayed()
+        // **最要紧的一条**：识别中绝不能显示"没有识别到药片"。
+        composeRule.onNodeWithText("没有识别到药片，请重新拍照").assertDoesNotExist()
+        composeRule.onNodeWithText("未识别到任何药片").assertDoesNotExist()
+    }
+
+    @Test
+    fun 失败时显示后端的原文并有重试按钮() {
+        content(phase = VerifyPhase.Failed("AI 识别服务未配置"))
+
+        composeRule.onNodeWithText("加载失败").assertIsDisplayed()
+        composeRule.onNodeWithText("AI 识别服务未配置").assertIsDisplayed()
+        composeRule.onNodeWithText("重试").assertIsDisplayed()
+        // 失败也不能说"没有识别到"。
+        composeRule.onNodeWithText("没有识别到药片，请重新拍照").assertDoesNotExist()
+    }
+
+    @Test
+    fun 结果一致时显示后端给的那句话() {
+        content(
+            phase = VerifyPhase.Done(
+                VerifyResult(
+                    matched = true,
+                    detected = listOf(
+                        DetectedMedicine(
+                            name = "阿司匹林肠溶片",
+                            count = 1,
+                            confidence = 0.96,
+                            source = "package",
+                            appearance = null,
+                            matchedName = "阿司匹林肠溶片",
+                        ),
+                    ),
+                    differences = emptyList(),
+                    resultMessage = "检测结果与当前服药计划一致",
+                    needsManualConfirmation = false,
+                )
+            )
+        )
+
+        composeRule.onNodeWithText("检测结果与当前服药计划一致").assertIsDisplayed()
+        // 「阿司匹林肠溶片 × 1」在"检测结果"和"本次计划要求"两张卡里各出现一次，
+        // onNodeWithText 要求恰好命中一个，所以这里取第一个。
+        composeRule.onAllNodesWithText("阿司匹林肠溶片 × 1").onFirst().assertIsDisplayed()
+        // 一致时不出现"与计划不一致的地方"这张卡。
+        composeRule.onNodeWithText("与计划不一致的地方").assertDoesNotExist()
+        composeRule.onNodeWithText("本次计划要求").assertIsDisplayed()
+    }
+
+    @Test
+    fun 数量不一致时逐条列出差在哪() {
+        content(
+            phase = VerifyPhase.Done(
+                VerifyResult(
+                    matched = false,
+                    detected = emptyList(),
+                    differences = listOf(
+                        MedicineDifference(
+                            name = "维生素C片",
+                            expected = 2,
+                            detected = 1,
+                            reason = "count_mismatch",
+                        ),
+                    ),
+                    resultMessage = "维生素C片数量与计划不一致，请重新核对",
+                    needsManualConfirmation = false,
+                )
+            )
+        )
+
+        composeRule.onNodeWithText("与计划不一致的地方").assertIsDisplayed()
+        composeRule.onNodeWithText("维生素C片").assertIsDisplayed()
+        composeRule.onNodeWithText("应为 2，实为 1").assertIsDisplayed()
+    }
+
+    @Test
+    fun 认不出时显示请人工确认() {
+        content(
+            phase = VerifyPhase.Done(
+                VerifyResult(
+                    matched = false,
+                    detected = listOf(
+                        DetectedMedicine(
+                            name = "unknown",
+                            count = 1,
+                            confidence = 0.52,
+                            source = null,
+                            appearance = null,
+                            matchedName = null,
+                        ),
+                    ),
+                    differences = emptyList(),
+                    resultMessage = "存在无法可靠识别的药片，请人工确认。",
+                    needsManualConfirmation = true,
+                )
+            )
+        )
+
+        composeRule.onNodeWithText("存在无法可靠识别的药片，请人工确认。").assertIsDisplayed()
+        // 认不出就不能说"不一致"——它根本就没被认出来。
+        composeRule.onNodeWithText("与计划不一致的地方").assertDoesNotExist()
+    }
+
+    @Test
+    fun 拍照与相册按钮都不小于64dp() {
+        content(phase = VerifyPhase.Idle)
+
+        composeRule.onNode(hasText("拍照") and hasClickAction())
+            .assertHeightIsAtLeast(64.dp)
+        composeRule.onNode(hasText("从相册选择") and hasClickAction())
+            .assertHeightIsAtLeast(64.dp)
+    }
+
+    @Test
+    fun 重新拍照按钮不小于64dp() {
+        content(phase = VerifyPhase.Done(emptyResult()))
+
+        composeRule.onNode(hasText("重新拍照") and hasClickAction())
+            .assertHeightIsAtLeast(64.dp)
+    }
+
+    @Test
+    fun 小屏上不溢出且按钮都能滚到() {
+        composeRule.setContent {
+            SmaTheme {
+                Box(Modifier.size(320.dp, 568.dp)) {
+                    VerifyContent(
+                        phase = VerifyPhase.Done(emptyResult()),
+                        plan = plan,
+                        preview = null,
+                        onTakePhoto = {},
+                        onPickPhoto = {},
+                        onRetake = {},
+                        onRetry = {},
+                        onBack = {},
+                    )
+                }
+            }
+        }
+
+        composeRule.onNodeWithText("重新拍照").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("返回").performScrollTo().assertIsDisplayed()
+    }
+
+    private fun emptyResult() = VerifyResult(
+        matched = true,
+        detected = emptyList(),
+        differences = emptyList(),
+        resultMessage = "检测结果与当前服药计划一致",
+        needsManualConfirmation = false,
+    )
 }

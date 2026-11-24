@@ -42,6 +42,7 @@ import com.smartmedication.assistant.ui.reminder.ReminderViewModel
 import com.smartmedication.assistant.ui.settings.SettingsScreen
 import com.smartmedication.assistant.ui.settings.SettingsViewModel
 import com.smartmedication.assistant.ui.verify.VerifyImageScreen
+import com.smartmedication.assistant.ui.verify.VerifyImageViewModel
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
@@ -214,8 +215,14 @@ fun SmaApp(
                     arguments = listOf(
                         navArgument("planLocalId") { type = NavType.LongType },
                     ),
-                ) {
-                    VerifyImageScreen(onBack = { navController.popBackStack() })
+                ) { entry ->
+                    val planLocalId = entry.arguments?.getLong("planLocalId") ?: 0L
+                    val viewModel: VerifyImageViewModel = viewModel(factory = factory)
+                    VerifyImageScreen(
+                        viewModel = viewModel,
+                        planLocalId = planLocalId,
+                        onBack = { navController.popBackStack() },
+                    )
                 }
             }
         }

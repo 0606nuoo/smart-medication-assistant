@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModelProvider
 import com.smartmedication.assistant.alarm.ReminderScheduler
 import com.smartmedication.assistant.alarm.ReminderSync
 import com.smartmedication.assistant.data.local.LocalStore
+import com.smartmedication.assistant.data.media.PhotoBytesReader
 import com.smartmedication.assistant.data.prefs.SettingsStore
 import com.smartmedication.assistant.data.remote.ApiClient
 import com.smartmedication.assistant.data.repo.PlanRepository
@@ -19,6 +20,7 @@ import com.smartmedication.assistant.ui.plans.PlanListViewModel
 import com.smartmedication.assistant.ui.records.RecordsViewModel
 import com.smartmedication.assistant.ui.reminder.ReminderViewModel
 import com.smartmedication.assistant.ui.settings.SettingsViewModel
+import com.smartmedication.assistant.ui.verify.VerifyImageViewModel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -76,6 +78,14 @@ class AppContainer(context: Context) {
      * 上传超时与关闭也得分两处管。
      */
     val verifyRepository: VerifyRepository = VerifyRepository(planRepository, apiClient)
+
+    /**
+     * 读照片字节。
+     *
+     * **由容器创建**：ContentResolver 要 Context，
+     * 界面层不许自己 new 一个（那就把"谁持有 Context"搞乱了）。
+     */
+    val photoBytesReader: PhotoBytesReader = PhotoBytesReader(appContext.contentResolver)
 
     /**
      * 应用级提示条的消息通道。
@@ -157,6 +167,13 @@ class SmaViewModelFactory(private val container: AppContainer) : ViewModelProvid
                 reminderScheduler = container.reminderScheduler,
                 syncStatus = container.syncEngine.status,
                 syncNow = { container.syncEngine.syncOnce() },
+            )
+
+        modelClass.isAssignableFrom(VerifyImageViewModel::class.java) ->
+            VerifyImageViewModel(
+                plans = container.planRepository,
+                verifyRepository = container.verifyRepository,
+                photoReader = container.photoBytesReader,
             )
 
         else -> throw IllegalArgumentException("未知的 ViewModel：${modelClass.name}")

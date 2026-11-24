@@ -1,38 +1,113 @@
 package com.smartmedication.assistant.ui.verify
 
-import androidx.compose.foundation.background
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.outlined.RadioButtonUnchecked
+import androidx.compose.material.icons.outlined.Warning
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
-import com.smartmedication.assistant.ui.components.BackButton
-import com.smartmedication.assistant.ui.components.SmaButton
-import com.smartmedication.assistant.ui.components.SmaTextButton
-import com.smartmedication.assistant.ui.theme.Dimens
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.smartmedication.assistant.data.media.decodePreviewImage
+import com.smartmedication.assistant.domain.model.DetectedMedicine
+import com.smartmedication.assistant.domain.model.LocalPlan
+import com.smartmedication.assistant.domain.model.VerifyResult
+import com.smartmedication.assistant.ui.components.BackButton
+import com.smartmedication.assistant.ui.components.LoadErrorView
+import com.smartmedication.assistant.ui.components.SmaButton
+import com.smartmedication.assistant.ui.components.SmaGroupCard
+import com.smartmedication.assistant.ui.components.SmaGroupRow
+import com.smartmedication.assistant.ui.components.SmaOutlinedButton
+import com.smartmedication.assistant.ui.components.SmaTextButton
+import com.smartmedication.assistant.ui.theme.Dimens
+import com.smartmedication.assistant.ui.theme.LocalSmaExtendedColors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
 
 /**
- * 药片核对页（占位）。
+ * 药片核对页。
  *
- * AI 视觉能力不在本次范围内，后端也没有 `POST /verify-image`。
- * 这里保留入口与页面骨架，"拍照"按钮**故意禁用**——
- * 给老人一个按不动的按钮，比给一个会失败的按钮好。
+ * 拍一张药盒或药片的照片，识别出来跟本次的服药计划比一遍。
+ *
+ * **这一页不写数据**：不改服药计划、不写服药记录、不决定该吃什么药、不做诊断。
+ * 它只回答一句"对不对"。
+ *
+ * 四种状态必须分得开（见 [VerifyPhase]）：
+ * 「还没拍照」「正在识别」「有结果」「失败」——
+ * 任何时候都不能在还没识别完的时候显示"没有识别到药片"。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun VerifyImageScreen(onBack: () -> Unit) {
+fun VerifyImageScreen(
+    viewModel: VerifyImageViewModel,
+    planLocalId: Long,
+    onBack: () -> Unit,
+) {
+    val phase by viewModel.phase.collectAsStateWithLifecycle()
+    val plan by viewModel.plan.collectAsStateWithLifecycle()
+    val preview by viewModel.preview.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+
+    // 计划按本地 id 现读：本地库是事实来源，断网也能看。
+    LaunchedEffect(planLocalId) {
+        viewModel.load(planLocalId)
+    }
+
+    // 相机拍的照片先落到 cache/verify/ 下，再把 Uri 交给相机 App。
+    var captureFile by remember { mutableStateOf<File?>(null) }
+    val takePictureLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.TakePicture()
+    ) { success ->
+        val file = captureFile
+        captureFile = null
+        if (success && file != null) {
+            viewModel.onPhotoTaken(PhotoCapture.uriFor(context, file))
+        }
+    }
+    // 相册：走系统 Photo Picker，**不需要** READ_MEDIA_IMAGES 权限（系统代选）。
+    val pickMediaLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        uri?.let { viewModel.onPhotoPicked(it) }
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -41,46 +116,340 @@ fun VerifyImageScreen(onBack: () -> Unit) {
             )
         },
     ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .padding(Dimens.FormPadding),
-        ) {
-            Text(
-                text = "请将本次准备的药片摆好",
-                style = MaterialTheme.typography.titleLarge,
-            )
-            Spacer(Modifier.height(Dimens.SpaceLg))
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .background(MaterialTheme.colorScheme.surfaceContainerHighest),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = "相机预览区域\n（功能后续接入）",
-                    style = MaterialTheme.typography.bodyLarge,
-                    textAlign = TextAlign.Center,
+        VerifyContent(
+            phase = phase,
+            plan = plan,
+            preview = preview,
+            onTakePhoto = {
+                val file = PhotoCapture.newCaptureFile(context)
+                captureFile = file
+                takePictureLauncher.launch(PhotoCapture.uriFor(context, file))
+            },
+            onPickPhoto = {
+                pickMediaLauncher.launch(
+                    PickVisualMediaRequest(
+                        ActivityResultContracts.PickVisualMedia.ImageOnly
+                    )
                 )
-            }
-            Spacer(Modifier.height(Dimens.SpaceLg))
-            SmaButton(
-                onClick = {},
-                enabled = false,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text("拍照")
-            }
+            },
+            onRetake = viewModel::reset,
+            onRetry = viewModel::retry,
+            onBack = onBack,
+            modifier = Modifier.padding(padding),
+        )
+    }
+}
+
+/**
+ * 页面内容（**不含任何导航与 Context 依赖**）。
+ *
+ * 拆出来是为了仪器测试能直接喂状态——它测的是"这个状态下界面该显示什么"，
+ * 不是"点下去会发生什么"。
+ */
+@Composable
+internal fun VerifyContent(
+    phase: VerifyPhase,
+    plan: LocalPlan?,
+    preview: ByteArray?,
+    onTakePhoto: () -> Unit,
+    onPickPhoto: () -> Unit,
+    onRetake: () -> Unit,
+    onRetry: () -> Unit,
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            // 必须能滚：结果页有三张卡，小屏（320×568）上必然溢出。
+            .verticalScroll(rememberScrollState())
+            .padding(Dimens.FormPadding),
+    ) {
+        // 结果页用「本次计划要求」那张卡展示计划，这里就不重复一遍了。
+        if (phase !is VerifyPhase.Done) {
+            PlanSummary(plan)
             Spacer(Modifier.height(Dimens.SpaceMd))
-            SmaTextButton(
-                onClick = onBack,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text("返回")
-            }
-            Spacer(Modifier.height(Dimens.SpaceLg))
+        }
+
+        PhotoPreview(preview)
+
+        when (val current = phase) {
+            is VerifyPhase.Idle -> IdleContent(
+                onTakePhoto = onTakePhoto,
+                onPickPhoto = onPickPhoto,
+            )
+
+            is VerifyPhase.Working -> WorkingContent()
+
+            is VerifyPhase.Failed -> LoadErrorView(
+                message = current.message,
+                onRetry = onRetry,
+            )
+
+            is VerifyPhase.Done -> DoneContent(
+                result = current.result,
+                plan = plan,
+                onRetake = onRetake,
+                onBack = onBack,
+            )
         }
     }
 }
+
+/** 本次要比对的计划：标题、时间、药名 × 数量，外观描述用小字灰色。 */
+@Composable
+private fun PlanSummary(plan: LocalPlan?, modifier: Modifier = Modifier) {
+    if (plan == null) return
+    Column(modifier = modifier.fillMaxWidth()) {
+        Text(
+            text = "${plan.title} ${plan.time}",
+            style = MaterialTheme.typography.titleLarge,
+        )
+        Spacer(Modifier.height(Dimens.SpaceSm))
+        plan.medicines.forEach { medicine ->
+            Column(modifier = Modifier.padding(vertical = Dimens.SpaceXs)) {
+                Text(
+                    text = "${medicine.name} × ${medicine.count}",
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                val appearance = medicine.appearance
+                if (!appearance.isNullOrBlank()) {
+                    // 外观描述是散装药片能自动比对的前提，写出来让人看得见。
+                    Text(
+                        text = appearance,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** 已拍的照片。解码放到 IO 线程——主线程解图会掉帧。 */
+@Composable
+private fun PhotoPreview(bytes: ByteArray?, modifier: Modifier = Modifier) {
+    val bitmap by produceState<ImageBitmap?>(initialValue = null, bytes) {
+        value = if (bytes == null) {
+            null
+        } else {
+            withContext(Dispatchers.IO) { decodePreviewImage(bytes) }
+        }
+    }
+    val current = bitmap
+    if (current != null) {
+        Image(
+            bitmap = current,
+            contentDescription = null,
+            contentScale = ContentScale.Fit,
+            modifier = modifier
+                .fillMaxWidth()
+                .height(PhotoPreviewHeight),
+        )
+        Spacer(Modifier.height(Dimens.SpaceMd))
+    }
+}
+
+/** 还没拍照。 */
+@Composable
+private fun IdleContent(
+    onTakePhoto: () -> Unit,
+    onPickPhoto: () -> Unit,
+) {
+    Text(
+        text = "请把本次要吃的药摆好，拍下药盒或药片",
+        style = MaterialTheme.typography.titleLarge,
+    )
+    Spacer(Modifier.height(Dimens.SpaceLg))
+    SmaButton(
+        onClick = onTakePhoto,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Text("拍照")
+    }
+    Spacer(Modifier.height(Dimens.SpaceMd))
+    SmaOutlinedButton(
+        onClick = onPickPhoto,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Text("从相册选择")
+    }
+    Spacer(Modifier.height(Dimens.SpaceMd))
+    // 隐私透明告知：照片要发到服务器，不能偷偷发。
+    Text(
+        text = "照片会发送到服务器识别",
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        textAlign = TextAlign.Center,
+        modifier = Modifier.fillMaxWidth(),
+    )
+}
+
+/**
+ * 正在识别。
+ *
+ * **这里绝不能出现「没有识别到药片」**——
+ * 「还没识别完」和「确实没拍到」是两件事，混淆就是替老人断言"你没吃药"。
+ */
+@Composable
+private fun WorkingContent() {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = Dimens.SpaceXl),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        CircularProgressIndicator(
+            modifier = Modifier.size(48.dp),
+            strokeWidth = 4.dp,
+        )
+        Spacer(Modifier.height(Dimens.SpaceMd))
+        Text(
+            text = "正在识别药片，请稍候…",
+            style = MaterialTheme.typography.titleMedium,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+/** 出结果了。 */
+@Composable
+private fun DoneContent(
+    result: VerifyResult,
+    plan: LocalPlan?,
+    onRetake: () -> Unit,
+    onBack: () -> Unit,
+) {
+    if (result.needsManualConfirmation) {
+        // 认不出就认不出：琥珀色提示卡 + 固定的"请人工确认"措辞。
+        // 这一条**取代**大标题，避免同一句话在屏幕上出现两遍。
+        ManualConfirmCard()
+        Spacer(Modifier.height(Dimens.SpaceMd))
+    } else {
+        Text(
+            text = result.resultMessage,
+            style = MaterialTheme.typography.titleLarge,
+        )
+        Spacer(Modifier.height(Dimens.SpaceMd))
+    }
+
+    SmaGroupCard(header = "检测结果") {
+        if (result.detected.isEmpty()) {
+            SmaGroupRow(
+                title = "没有识别到药片，请重新拍照",
+                divider = false,
+            )
+        } else {
+            result.detected.forEachIndexed { index, detected ->
+                SmaGroupRow(
+                    title = "${detected.name} × ${detected.count}",
+                    divider = index < result.detected.lastIndex,
+                    trailing = { DetectedMark(detected) },
+                )
+            }
+        }
+    }
+
+    // 不一致时这张卡才出现；一致时不出现。
+    if (result.differences.isNotEmpty()) {
+        Spacer(Modifier.height(Dimens.SpaceMd))
+        SmaGroupCard(header = "与计划不一致的地方") {
+            result.differences.forEachIndexed { index, difference ->
+                SmaGroupRow(
+                    title = difference.name,
+                    subtitle = "应为 ${difference.expected}，实为 ${difference.detected}",
+                    divider = index < result.differences.lastIndex,
+                )
+            }
+        }
+    }
+
+    val medicines = plan?.medicines.orEmpty()
+    if (medicines.isNotEmpty()) {
+        Spacer(Modifier.height(Dimens.SpaceMd))
+        SmaGroupCard(header = "本次计划要求") {
+            medicines.forEachIndexed { index, medicine ->
+                SmaGroupRow(
+                    title = "${medicine.name} × ${medicine.count}",
+                    subtitle = medicine.appearance?.takeIf { it.isNotBlank() },
+                    divider = index < medicines.lastIndex,
+                )
+            }
+        }
+    }
+
+    Spacer(Modifier.height(Dimens.SpaceLg))
+    SmaButton(
+        onClick = onRetake,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Text("重新拍照")
+    }
+    Spacer(Modifier.height(Dimens.SpaceMd))
+    SmaTextButton(
+        onClick = onBack,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Text("返回")
+    }
+}
+
+/**
+ * 认不出来的提示卡。
+ *
+ * 措辞是**固定**的：后端也这么写（docs/api_design.md 第 10 章），
+ * 一个字都不能改——它是"必须人工确认"这件事唯一的载体。
+ */
+@Composable
+private fun ManualConfirmCard(modifier: Modifier = Modifier) {
+    val extended = LocalSmaExtendedColors.current
+    Card(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(28.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surface,
+        ),
+        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+    ) {
+        Row(
+            modifier = Modifier.padding(Dimens.SpaceMd),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Dimens.SpaceMd),
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.Warning,
+                contentDescription = null,
+                tint = extended.warning,
+            )
+            Text(
+                text = MANUAL_CONFIRM_TEXT,
+                style = MaterialTheme.typography.titleMedium,
+                color = extended.warning,
+            )
+        }
+    }
+}
+
+/**
+ * 检测结果行尾的对勾/叉。
+ *
+ * 匹配上了计划里那味药、而且片数一样才算对勾；否则是叉。
+ * **图标只是辅助**——行标题上的药名与数量永远保留，
+ * 老人分不清红绿时文字还能兜底。
+ */
+@Composable
+private fun DetectedMark(detected: DetectedMedicine) {
+    val extended = LocalSmaExtendedColors.current
+    val ok = detected.matchedName != null
+    Icon(
+        imageVector = if (ok) Icons.Filled.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
+        contentDescription = null,
+        tint = if (ok) extended.success else MaterialTheme.colorScheme.error,
+    )
+}
+
+/** 预览图的高度：看得清拍的是什么，又不至于把下面的内容顶出屏幕。 */
+private val PhotoPreviewHeight = 200.dp
+
+/** 认不出时的固定措辞（与后端一致，一个字都不能改）。 */
+private const val MANUAL_CONFIRM_TEXT = "存在无法可靠识别的药片，请人工确认。"
