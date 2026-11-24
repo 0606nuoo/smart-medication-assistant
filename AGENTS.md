@@ -42,11 +42,14 @@
 ### 后端
 
 所有命令从仓库根目录执行，安装、启动和测试使用同一个 Python 虚拟环境。
-仓库**没有** `requirements.txt` / `pyproject.toml`。安装运行所需依赖：
+依赖清单在 `backend/requirements.txt`（仓库没有 `pyproject.toml`）：
 
 ```bash
-python3 -m venv .venv && .venv/bin/python -m pip install fastapi uvicorn pydantic
+python3 -m venv .venv && .venv/bin/python -m pip install -r backend/requirements.txt
 ```
+
+其中 `python-multipart` 是 `POST /verify-image`（multipart 上传）的**硬依赖**——
+starlette 的 `request.form()` 本身也要它，不只是 `UploadFile`。
 
 启动后端开发服务器：
 
@@ -221,6 +224,51 @@ cd android
   与 `legacy/flutter-app/android` 相同的已验证组合。AGP 会提示可以迁移到内置 Kotlin，
   那次迁移会连带改 DSL 风格，别顺手改。
 
+拍照核对（`POST /verify-image`）这一条链路，客户端这边还有这些坑：
+
+- **上传走 multipart，`ApiClient` 的 `envelopeData` 加了 `requestBody` 参数**——
+  JSON 分支的表达式保持 `requestBody ?: (body ?: JsonNull).toString().toRequestBody(...)`，
+  一个字都不能动：动了 `ApiClientWriteTest` 的逐字节断言就全红。
+  **失败判定的顺序也没动**（状态码 → 严格 UTF-8 → 信封 → payload）。
+- **上传要显式设 `readTimeout`**：默认的 `callTimeout(15s)` 之外，
+  **OkHttp 的 `readTimeout` 默认只有 10 秒**，模型还没回完就被判超时，
+  用户看到的是「网络连接失败」。`verifyImage` 走 `httpClient.newBuilder()` 派生的客户端
+  （共享 dispatcher 与连接池，**不要**对它调 `close()`）。
+- **照片必须压到长边 ≤1280px 且 <900KB**：后端的 multipart 上限是 2MB，
+  而 Starlette 的默认上限只有 1MB。压不好会拿到 HTTP 400 而不是中文业务失败。
+  压缩在 `data/media/ImageCompressor.kt`：先 `inSampleSize` 粗采样
+  （12MP 直解会 OOM），再精确缩放，JPEG 质量 85→75→65 逐级降，仍超才缩边，
+  **长边不得小于 640**（再小就认不出药片了）。
+- **EXIF 旋转必须处理**：相机竖拍的照片靠 EXIF Orientation 标记，
+  而 `BitmapFactory` **不认**这个标记——不处理的话传上去的照片是躺着的，
+  识别率直接崩，用户还完全看不出为什么。用 `android.media.ExifInterface` 转正。
+- **不要声明 `android.permission.CAMERA`**：走 `ACTION_IMAGE_CAPTURE`
+  （`ActivityResultContracts.TakePicture()`）**不需要运行时权限弹窗**；
+  一旦声明了，系统就要求运行时授权，反而多一个弹窗，而且 CAMERA 是敏感权限，
+  上架还要额外说明。拍照的文件放 `cacheDir/verify/`，
+  `res/xml/file_paths.xml` **只暴露这个子目录**——别用 `<files-path path=".">`
+  把整个应用目录暴露出去。
+- **拍照核对页有自己的一套状态机**（`ui/verify/VerifyImageViewModel.kt` 的
+  `VerifyPhase`：Idle / Working / Done / Failed），
+  **不复用 `UiState`**：「还没拍照」不是 Loading，
+  用通用三态会在没识别完的时候显示成「没有结果」——
+  那是替老人断言「你没吃药」，假终态比慢一拍严重得多。
+  「没有识别到药片」只在服务端**确实返回空结果**时才出现。
+- **失败时保留已拍的照片**：`retry()` 用同一张重传，
+  别让老人为了网络抖一下就重新摆药、重拍一遍。
+- **这一页绝不写数据**：核对结果不回写服药计划、不写服药记录。
+  代码里禁止出现 `recordRepository.confirm` / `planRepository.updatePlan` 调用。
+- **计划药品的「外观描述」（`appearance`）是可选字段，但它的同步有个坑**：
+  `Reconciler.sameContent` 比的是 `local.medicines == remote.medicines`（data class 等值），
+  所以**远端快照的映射必须带上 `appearance`**
+  （`SyncEngine.fetchRemotePlans` 里那处 `LocalMedicineEntity(...)`）。
+  漏了的话远端恒为 null、本地有值 → 每轮同步都判成「远端漂移」→
+  转 `PENDING_UPDATE` → **每 60 秒推一次 PUT，永远推不完**，
+  「待同步」计数也永远挂着。`LocalMedicineEntity` 全仓库只有两处构造点，两处都要改。
+- **`plan_json` 里的 `appearance` 没填时传空字符串，绝不传 null**：
+  后端把它声明成 `str`，传 null 会让 pydantic 校验失败，
+  整个请求被回成「计划信息格式不正确」。
+
 ### 后端
 
 - **后端现在是客户端的"远端镜像"，不是客户端的读取路径。** 契约一个字没改，
@@ -346,6 +394,17 @@ AI 药片核对（`POST /verify-image`）还有这些坑：
   - `TodayPlannerTest` — 客户端挑"下一顿"的规则（逐条对齐后端 `get_today_plans`）。
   - `IconContrastTest` — 图标片前景/圆底对比度 ≥ 4.5:1。
   - `AlarmRequestCodeTest` — 请求码映射与"每日/稍后同码但 action 不同"。
+- 拍照核对之后新增的测试：
+  - 后端 `backend/tests/test_ai.py` — AI 模块的**纯函数**用例（比对算法、提示词、
+    配置读取、识别器切换、VLM 线格式与容错解析）。不碰网络不碰数据库。
+    `backend/tests/test_api.py` 里另有 12 条 `/verify-image` 接口用例，
+    其中依赖 multipart 解析的那些带 `skipUnless` 护栏——**没装 `python-multipart`
+    时会跳过而不是失败**（装上就全绿）。
+  - 客户端 `ApiClientVerifyTest` — multipart 请求形状与全部失败路径。
+  - 客户端 `VerifyRepositoryTest` — 计划快照 JSON（`appearance` 空值传 `""` 不传 null）。
+  - 客户端 `ImageCompressorTest` — 压缩策略的**纯函数**部分（质量降级、缩边下限）。
+  - `ReconcilerTest` 里有三条用例专门钉住「`appearance` 必须跟着远端快照一起回来」
+    ——漏了映射就是每轮同步推一次 PUT 的无限循环。
 - 仪器测试（`androidTest/`）需要模拟器，默认不在单元测试里跑。
 
 ## 修改前先看
