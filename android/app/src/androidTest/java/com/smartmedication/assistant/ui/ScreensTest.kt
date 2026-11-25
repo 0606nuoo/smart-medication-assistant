@@ -520,6 +520,41 @@ class ScreensTest {
     }
 
     @Test
+    fun 人工确认卡片显示的是后端给的那句话而不是写死的措辞() {
+        // 需要人工确认有三种情形，各有各的说法：
+        // ①有药片认不出来；②认得出外观但认不出药名；③药名疑似同药但规格可能不同。
+        // 卡片上写死一句会把「计划没填外观描述」误报成「有药片认不出来」——
+        // 那是**事实错误**。所以卡片必须显示后端返回的原文。
+        content(
+            phase = VerifyPhase.Done(
+                VerifyResult(
+                    matched = false,
+                    detected = listOf(
+                        DetectedMedicine(
+                            name = "白色圆形片",
+                            count = 2,
+                            confidence = 0.9,
+                            source = "appearance",
+                            appearance = "白色圆形片",
+                            matchedName = null,
+                        ),
+                    ),
+                    differences = emptyList(),
+                    resultMessage = "计划中的「A类药物」没有填写外观描述，无法核对散装药片，请人工确认。",
+                    needsManualConfirmation = true,
+                )
+            )
+        )
+
+        // 后端给的那句原样显示。
+        composeRule
+            .onNodeWithText("计划中的「A类药物」没有填写外观描述，无法核对散装药片，请人工确认。")
+            .assertIsDisplayed()
+        // 低置信度那句**不该**出现——这次并不是「有药片认不出来」。
+        composeRule.onNodeWithText("存在无法可靠识别的药片，请人工确认。").assertDoesNotExist()
+    }
+
+    @Test
     fun 拍照与相册按钮都不小于64dp() {
         content(phase = VerifyPhase.Idle)
 

@@ -321,9 +321,13 @@ private fun DoneContent(
     onBack: () -> Unit,
 ) {
     if (result.needsManualConfirmation) {
-        // 认不出就认不出：琥珀色提示卡 + 固定的"请人工确认"措辞。
-        // 这一条**取代**大标题，避免同一句话在屏幕上出现两遍。
-        ManualConfirmCard()
+        // 需要人工确认：琥珀色提示卡。
+        // 卡片上的话**必须是后端给的那句原文**——需要人工确认有三种情形
+        //（有药片认不出 / 认得出外观认不出药名 / 药名疑似同药但规格可能不同），
+        // 各有各的说法。写死一句会把「计划没填外观描述」误报成
+        // 「有药片认不出来」，那是**事实错误**。
+        // 这一条取代大标题，避免同一句话在屏幕上出现两遍。
+        ManualConfirmCard(message = result.resultMessage)
         Spacer(Modifier.height(Dimens.SpaceMd))
     } else {
         Text(
@@ -395,13 +399,17 @@ private fun DoneContent(
 }
 
 /**
- * 认不出来的提示卡。
+ * 需要人工确认的提示卡。
  *
- * 措辞是**固定**的：后端也这么写（docs/api_design.md 第 10 章），
- * 一个字都不能改——它是"必须人工确认"这件事唯一的载体。
+ * [message] 是**后端返回的原文**，一个字都不改：
+ * 需要人工确认有三种情形（见 docs/api_design.md 第 10 章）——
+ * ①有药片认不出来；②认得出外观但认不出药名（散装药片路线）；
+ * ③药名疑似同一种药但剂型规格可能不同。
+ * 三种情形的说法各不相同，写死一句会把「计划没填外观描述」
+ * 误报成「有药片认不出来」，那是事实错误。
  */
 @Composable
-private fun ManualConfirmCard(modifier: Modifier = Modifier) {
+private fun ManualConfirmCard(message: String, modifier: Modifier = Modifier) {
     val extended = LocalSmaExtendedColors.current
     Card(
         modifier = modifier.fillMaxWidth(),
@@ -422,7 +430,7 @@ private fun ManualConfirmCard(modifier: Modifier = Modifier) {
                 tint = extended.warning,
             )
             Text(
-                text = MANUAL_CONFIRM_TEXT,
+                text = message,
                 style = MaterialTheme.typography.titleMedium,
                 color = extended.warning,
             )
@@ -450,6 +458,3 @@ private fun DetectedMark(detected: DetectedMedicine) {
 
 /** 预览图的高度：看得清拍的是什么，又不至于把下面的内容顶出屏幕。 */
 private val PhotoPreviewHeight = 200.dp
-
-/** 认不出时的固定措辞（与后端一致，一个字都不能改）。 */
-private const val MANUAL_CONFIRM_TEXT = "存在无法可靠识别的药片，请人工确认。"
