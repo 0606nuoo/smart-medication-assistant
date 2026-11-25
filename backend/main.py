@@ -631,7 +631,12 @@ async def verify_image(request: Request):
 
     if not isinstance(image, UploadFile):
         return business_failure("请重新拍照")
-    image_bytes = await image.read()
+    try:
+        image_bytes = await image.read()
+    finally:
+        # 上传的文件落在临时文件里，不关就是资源泄漏
+        # （starlette 会抛 ResourceWarning: Unclosed file）。
+        await image.close()
     if not image_bytes:
         return business_failure("请重新拍照")
     if len(image_bytes) > MAX_IMAGE_BYTES:

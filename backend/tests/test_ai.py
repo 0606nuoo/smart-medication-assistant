@@ -11,8 +11,13 @@ from unittest.mock import patch
 from ai.compare import (
     APPEARANCE_MATCH_THRESHOLD,
     LOW_CONFIDENCE_THRESHOLD,
+    NAME_RELATION_IDENTICAL,
+    NAME_RELATION_RELATED,
+    NAME_RELATION_UNRELATED,
     compare,
+    establishes_identity,
     name_match_score,
+    name_relation,
     normalize_appearance,
     normalize_name,
 )
@@ -141,6 +146,12 @@ class CompareTests(unittest.TestCase):
         self.assertIn(LOW_CONFIDENCE_SENTENCE, outcome.result_message)
 
     def test_scattered_pill_matches_by_appearance(self):
+        """散装药片：外观与数量对得上，但**认不出药名**，不能判「一致」。
+
+        外观再像也不能证明它就是这味药（白片长得都差不多），
+        判成一致就是给老人一个假保证。所以配对照旧（好去比数量），
+        但一定要人工确认。
+        """
         plan = make_plan(
             PlanMedicine("阿司匹林肠溶片", 1, "白色圆形片，一面刻有字母"),
         )
@@ -151,10 +162,30 @@ class CompareTests(unittest.TestCase):
 
         outcome = compare(plan, recognized)
 
-        self.assertTrue(outcome.matched)
-        self.assertEqual(outcome.differences, ())
-        self.assertFalse(outcome.needs_manual_confirmation)
+        # 配上了：能指出这是计划里的哪一味药。
         self.assertEqual(outcome.detected[0].matched_name, "阿司匹林肠溶片")
+        # 数量一致 → 没有差异。
+        self.assertEqual(outcome.differences, ())
+        # 但身份没认定 → 不能说一致，必须人工确认。
+        self.assertFalse(outcome.matched)
+        self.assertTrue(outcome.needs_manual_confirmation)
+        self.assertIn("认不出药名", outcome.result_message)
+        self.assertIn("请人工确认", outcome.result_message)
+
+    def test_package_route_with_exact_name_can_match(self):
+        """药盒路线：读到药名且完全一致 → 这才认得出身份，可以判一致。"""
+        plan = make_plan(PlanMedicine("阿司匹林肠溶片", 1))
+        recognized = RecognitionResult(items=(
+            DetectedItem(name="阿司匹林肠溶片", count=1, confidence=0.96,
+                         source="package"),
+        ))
+
+        outcome = compare(plan, recognized)
+
+        self.assertTrue(outcome.matched)
+        self.assertFalse(outcome.needs_manual_confirmation)
+        self.assertEqual(outcome.differences, ())
+        self.assertEqual(outcome.result_message, "检测结果与当前服药计划一致")
 
     def test_missing_appearance_is_not_guessed(self):
         plan = make_plan(PlanMedicine("阿司匹林肠溶片", 1, ""))
@@ -198,13 +229,74 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(name_match_score("Aspirin 肠溶片", "aspirin肠溶片"), 1.0)
 
     def test_partial_name_is_contained_match(self):
+        """药名只是包含关系（阿司匹林 ⊂ 阿司匹林肠溶片）→ 不能认定身份。
+
+        这两个是**不同的产品**（肠溶、缓释、规格都可能不同），
+        拿子串包含当身份依据，等于告诉老人「这就是你要吃的药」——
+        假保证比多一句确认危险得多。所以：配对照旧（好去比数量），
+        但必须人工确认。
+        """
         plan = make_plan(PlanMedicine("阿司匹林肠溶片", 1))
         recognized = RecognitionResult(items=(
             DetectedItem(name="阿司匹林", count=1, confidence=0.9, source="package"),
         ))
         outcome = compare(plan, recognized)
-        self.assertTrue(outcome.matched)
+        # 配上了，能指出对应计划里的哪一味。
         self.assertEqual(outcome.detected[0].matched_name, "阿司匹林肠溶片")
+        # 数量一致 → 没有差异。
+        self.assertEqual(outcome.differences, ())
+        # 但身份没认定 → 不能判一致。
+        self.assertFalse(outcome.matched)
+        self.assertTrue(outcome.needs_manual_confirmation)
+        self.assertIn("剂型或规格可能不同", outcome.result_message)
+        self.assertIn("请人工确认", outcome.result_message)
+
+    def test_contained_name_of_different_drug_is_not_identity(self):
+        """同族不同药：阿莫西林 ⊂ 阿莫西林克拉维酸钾——抗生素配伍都不同。"""
+        plan = make_plan(PlanMedicine("阿莫西林克拉维酸钾", 1))
+        recognized = RecognitionResult(items=(
+            DetectedItem(name="阿莫西林", count=1, confidence=0.93, source="package"),
+        ))
+        outcome = compare(plan, recognized)
+        self.assertFalse(outcome.matched)
+        self.assertTrue(outcome.needs_manual_confirmation)
+        self.assertEqual(outcome.differences, ())
+
+    def test_name_relation_classifies_three_cases(self):
+        self.assertEqual(
+            name_relation("阿司匹林肠溶片", "阿司匹林肠溶片"),
+            NAME_RELATION_IDENTICAL,
+        )
+        # 归一化之后完全相同，也算 identical。
+        self.assertEqual(
+            name_relation(" Aspirin 肠溶片 ", "aspirin肠溶片"),
+            NAME_RELATION_IDENTICAL,
+        )
+        self.assertEqual(
+            name_relation("阿司匹林肠溶片", "阿司匹林"),
+            NAME_RELATION_RELATED,
+        )
+        self.assertEqual(
+            name_relation("阿司匹林", "维生素C片"),
+            NAME_RELATION_UNRELATED,
+        )
+
+    def test_appearance_source_never_establishes_identity(self):
+        """散装药片路线：哪怕名字碰巧与计划里的药名一字不差，也不认定身份。
+
+        散装药片压根没有药名可读，`name` 装的是外观描述。
+        外观描述碰巧等于某个药名是巧合，不能当成「读到了药名」。
+        """
+        medicine = PlanMedicine("白色圆形片", 1)
+        item = DetectedItem(name="白色圆形片", count=1, confidence=0.99,
+                            source="appearance", appearance="白色圆形片")
+        self.assertFalse(establishes_identity(medicine, item))
+
+    def test_package_route_with_exact_name_establishes_identity(self):
+        medicine = PlanMedicine("阿司匹林肠溶片", 1)
+        item = DetectedItem(name="阿司匹林肠溶片", count=1, confidence=0.96,
+                            source="package")
+        self.assertTrue(establishes_identity(medicine, item))
 
     def test_appearance_similarity_threshold_is_respected(self):
         # 描述完全对不上时不允许硬判成命中。

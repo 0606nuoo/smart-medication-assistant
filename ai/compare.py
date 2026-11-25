@@ -19,11 +19,25 @@ APPEARANCE_MATCH_THRESHOLD = 0.5
 # 名称完全一致的匹配得分。
 NAME_EXACT_SCORE = 1.0
 # 名称互相包含（长度 >= 2 字）的匹配得分。
+#
+# ⚠️ 这个得分只用来**配对**（好去比数量），**不构成身份认定**：
+# 「阿司匹林」是「阿司匹林肠溶片」的前缀，但它们是不同产品（肠溶、缓释、规格都不同）；
+# 「阿莫西林」是「阿莫西林克拉维酸钾」的前缀，更是不同的抗生素配伍。
+# 用子串包含当身份依据，会给老人一个「这些就是我要吃的药」的假保证——
+# 而假保证是这类工具最危险的失败模式。含包含关系的一律要人工确认。
 NAME_CONTAINS_SCORE = 0.9
 # 外观描述一方包含另一方的匹配得分。
+#
+# ⚠️ 同样只是**配对**用：外观再像也不能证明它就是这味药
+# （白片长得都差不多）。散装药片路线一律要人工确认。
 APPEARANCE_CONTAINS_SCORE = 0.8
 # bigram 相似度折算后的得分下限（折算区间是 0.5 ~ 0.8）。
 APPEARANCE_MIN_SCORE = 0.5
+
+# 名称关系的三种取值。
+NAME_RELATION_IDENTICAL = "identical"
+NAME_RELATION_RELATED = "related"
+NAME_RELATION_UNRELATED = "unrelated"
 
 
 @dataclass(frozen=True)
@@ -82,8 +96,29 @@ def _jaccard(left: str, right: str) -> float:
     return len(left_grams & right_grams) / len(union)
 
 
+def name_relation(plan_name: str, detected_name: str) -> str:
+    """判断两个药名是什么关系：完全相同 / 只是包含 / 无关。
+
+    「只是包含」要单独拎出来：前缀相同常常是**不同的药**
+    （阿司匹林 vs 阿司匹林肠溶片、阿莫西林 vs 阿莫西林克拉维酸钾），
+    拿它当身份依据会给老人一个「这些就是我要吃的药」的假保证。
+    """
+    left = normalize_name(plan_name)
+    right = normalize_name(detected_name)
+    if not left or not right:
+        return NAME_RELATION_UNRELATED
+    if left == right:
+        return NAME_RELATION_IDENTICAL
+    if len(left) >= 2 and len(right) >= 2 and (left in right or right in left):
+        return NAME_RELATION_RELATED
+    return NAME_RELATION_UNRELATED
+
+
 def name_match_score(plan_name: str, detected_name: str) -> float:
-    """按药名计算匹配得分：相等 1.0，互相包含（>= 2 字）0.9，否则 0。"""
+    """按药名计算配对得分：相等 1.0，互相包含（>= 2 字）0.9，否则 0。
+
+    **得分高不等于认定是同一种药**——认定看 [establishes_identity]。
+    """
     left = normalize_name(plan_name)
     right = normalize_name(detected_name)
     if not left or not right:
@@ -93,6 +128,22 @@ def name_match_score(plan_name: str, detected_name: str) -> float:
     if len(left) >= 2 and len(right) >= 2 and (left in right or right in left):
         return NAME_CONTAINS_SCORE
     return 0.0
+
+
+def establishes_identity(medicine: PlanMedicine, item: DetectedItem) -> bool:
+    """这一对能不能认定是**同一种药**。
+
+    只有「**读到药名**（source 不是 appearance）**且药名完全一致**」才算认定：
+
+    - 散装药片路线（`source == "appearance"`）压根没读到药名，
+      外观再像也不能说它就是这味药——白片长得都差不多；
+    - 药名只是互相包含也不行——那是不同产品的关系，剂型与规格都可能不一样。
+
+    认不出来的，一律交给人工确认（`needs_manual_confirmation`）。
+    """
+    if (item.source or "").strip().lower() == "appearance":
+        return False
+    return name_relation(medicine.name, item.name) == NAME_RELATION_IDENTICAL
 
 
 def appearance_match_score(plan_appearance: str, detected_appearance: Optional[str]) -> float:
@@ -183,6 +234,21 @@ def _difference_names(differences: Sequence[Difference]) -> str:
     return "、".join(names)
 
 
+def _identity_hint(medicine: PlanMedicine, item: DetectedItem) -> str:
+    """配上了、但认不出身份时，给老人看的一句说明。
+
+    宁可说「请人工确认」，也不说「一致」——
+    假保证（让他以为这堆药就是对的）比多一句确认危险得多。
+    """
+    if (item.source or "").strip().lower() == "appearance":
+        return "散装药片只能看出外观与数量对得上，认不出药名，请人工确认是不是这味药。"
+    relation = name_relation(medicine.name, item.name)
+    if relation == NAME_RELATION_RELATED:
+        return (f"「{medicine.name}」与「{item.name}」可能是同一种药，"
+                f"但剂型或规格可能不同，请人工确认。")
+    return f"「{item.name}」与计划里的「{medicine.name}」对不上，请人工确认。"
+
+
 def compare(plan: PlanSnapshot, recognized: RecognitionResult) -> CompareOutcome:
     """把识别结果和服药计划比对，得出核对结论。
 
@@ -230,11 +296,16 @@ def compare(plan: PlanSnapshot, recognized: RecognitionResult) -> CompareOutcome
     }
 
     differences: List[Difference] = []
+    # 配上了但**认不出身份**的那些：外观吻合、或者药名只是包含关系。
+    # 它们一律要人工确认——绝不据此说「与计划一致」。
+    identity_hints: List[str] = []
 
-    # 匹配上了但数量对不上。
+    # 配上了但数量对不上。
     for plan_index, item_index, _ in pairs:
         medicine = plan.medicines[plan_index]
         item = items[item_index]
+        if not establishes_identity(medicine, item):
+            identity_hints.append(_identity_hint(medicine, item))
         if item.count != medicine.count:
             differences.append(Difference(
                 name=medicine.name,
@@ -281,12 +352,20 @@ def compare(plan: PlanSnapshot, recognized: RecognitionResult) -> CompareOutcome
             reason="extra",
         ))
 
-    needs_manual_confirmation = bool(unreliable_indices) or bool(unverified_plan_indices)
+    needs_manual_confirmation = (
+        bool(unreliable_indices)
+        or bool(unverified_plan_indices)
+        or bool(identity_hints)
+    )
     matched = not differences and not needs_manual_confirmation
 
     parts: List[str] = []
     if unreliable_indices:
         parts.append("存在无法可靠识别的药片，请人工确认。")
+    if identity_hints:
+        parts.append(identity_hints[0])
+        if len(identity_hints) > 1:
+            parts.append(f"另有 {len(identity_hints) - 1} 处需要人工确认。")
     if unverified_plan_indices:
         name = plan.medicines[unverified_plan_indices[0]].name
         parts.append(f"计划中的「{name}」没有填写外观描述，无法核对散装药片，请人工确认。")
