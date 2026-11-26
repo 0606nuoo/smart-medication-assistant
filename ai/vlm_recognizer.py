@@ -1,19 +1,30 @@
-"""真实云端多模态识别实现。
+"""真实云端多模态实现。
 
 用标准库 urllib.request 发请求，不引入 httpx / requests；
 HTTPError / URLError 一律包成 AiRequestError，错误消息里不许带 key、不许带请求体。
+
+两个能力：
+- identify()：一张图；
+- judge()：当前照片 + N 张参考照片，**一次调用**（不要每味药调一次——
+  N+1 次调用会让核对页等上一分钟）。
 """
+
 
 import base64
 import json
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from ai.config import AiConfig
 from ai.errors import AiRequestError, AiResponseError, AiUnavailableError
-from ai.prompt import build_prompt
-from ai.schemas import DetectedItem, PlanSnapshot, RecognitionResult
+from ai.prompt import build_compare_prompt, build_identify_prompt
+from ai.schemas import (
+    IdentifiedMedicine,
+    MedicineVerdict,
+    PlanSnapshot,
+    VerifyJudgement,
+)
 
 
 # 可注入的传输层：url、请求头、请求体、超时 -> 响应字节。
@@ -73,6 +84,25 @@ def _extract_output_text(envelope) -> Optional[str]:
     return None
 
 
+def _image_media_type(image_bytes: bytes) -> str:
+    """按魔数判断图片类型——不信客户端说的，也不一律当 JPEG。
+
+    后端收到什么字节就是什么字节：客户端压缩出来的是 JPEG，所以平时碰巧对；
+    传进来的是 PNG 时，data URI 里的类型就是**假的**——模型按 JPEG 去解一张 PNG，
+    识别质量会莫名其妙地掉，而且**没人看得出来为什么**。
+    """
+    if image_bytes.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if image_bytes[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if image_bytes.startswith(b"RIFF") and image_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    # 认不出来就当 JPEG（客户端压缩出来的就是 JPEG）
+    return "image/jpeg"
+
+
 def _as_float(value) -> float:
     """把置信度转成 float；字符串数字也认，认不出就是 0.0（安全侧）。"""
     if isinstance(value, bool):
@@ -111,26 +141,51 @@ def _as_optional_text(value) -> Optional[str]:
     return text or None
 
 
-def _parse_item(raw: Dict) -> DetectedItem:
-    """解析模型给出的一个识别项；缺字段按「认不出」处理。"""
-    name = _as_optional_text(raw.get("name")) or ""
-    count = _as_int(raw.get("count"))
-    confidence = _as_float(raw.get("confidence"))
-    source = _as_optional_text(raw.get("source"))
-    if source is not None:
-        source = source.lower()
-    appearance = _as_optional_text(raw.get("appearance"))
-    return DetectedItem(
-        name=name,
-        count=count,
-        confidence=confidence,
-        source=source,
-        appearance=appearance,
-    )
+def _as_tristate(value) -> Optional[bool]:
+    """三态：True / False / None（说不准）。
+
+    **null 必须真的保留成 None**，不能当成 False——
+    「说不准」与「确定不是同一种药」是两件事，混起来就是硬判。
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("true", "yes", "1"):
+            return True
+        if text in ("false", "no", "0"):
+            return False
+        return None
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return None
+
+
+def _as_optional_bool(value) -> Optional[bool]:
+    """三态布尔：只认**明确的** true/false，认不出就是 None。
+
+    绝不能 fail-open 成 False——「模型没说有没有多余的药」不等于
+    「没有多余的药」，后者会凭空造出一个「一致」。
+
+    ⚠️ **数字不算 bool**：模型返回 1/0 说明它没按格式来，
+    不该由我们替它猜成 True/False——猜错了就是一句假保证。
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("true", "yes"):
+            return True
+        if text in ("false", "no"):
+            return False
+        return None
+    return None
 
 
 class VlmRecognizer:
-    """调用云端多模态模型识别药片。"""
+    """调用云端多模态模型。"""
 
     def __init__(self, config: AiConfig, transport: Optional[Transport] = None):
         if not config.api_key:
@@ -139,25 +194,87 @@ class VlmRecognizer:
         self._config = config
         self._transport = transport or urllib_transport
 
-    def recognize(self, image_bytes: bytes, plan: PlanSnapshot) -> RecognitionResult:
+    # ---------- 识别 ----------
+
+    def identify(self, image_bytes: bytes) -> IdentifiedMedicine:
         if not image_bytes:
             raise AiRequestError("图片为空")
 
-        # 线格式已实测可用，不要改：input 里一段文字 + 一段 base64 图片。
-        # 客户端压缩后的照片是 JPEG，所以这里固定用 image/jpeg。
+        data = self._call(
+            build_identify_prompt(),
+            [image_bytes],
+        )
+        return IdentifiedMedicine(
+            name=_as_optional_text(data.get("name")) or "",
+            appearance=_as_optional_text(data.get("appearance")) or "",
+            description=_as_optional_text(data.get("description")) or "",
+            count=_as_int(data.get("count")),
+            confidence=_as_float(data.get("confidence")),
+        )
+
+    # ---------- 判定 ----------
+
+    def judge(
+        self,
+        image_bytes: bytes,
+        references: Sequence[Tuple[int, bytes]],
+        plan: PlanSnapshot,
+    ) -> VerifyJudgement:
+        if not image_bytes:
+            raise AiRequestError("图片为空")
+
+        # 图片顺序：第一张是当前照片，其后按 references 的顺序是各味药的参考照片。
+        images = [image_bytes] + [bytes_ for _, bytes_ in references]
+        # 提示词里的图片编号必须和实际发过去的图片对得上，所以这里传实际的下标。
+        data = self._call(
+            build_compare_prompt(plan, [index for index, _ in references]),
+            images,
+        )
+
+        items = data.get("items")
+        if not isinstance(items, list):
+            raise AiResponseError("识别结果无法解析")
+
+        verdicts = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            verdicts.append(MedicineVerdict(
+                index=_as_int(item.get("index")),
+                is_same_drug=_as_tristate(item.get("is_same_drug")),
+                count=_as_int(item.get("count")),
+                confidence=_as_float(item.get("confidence")),
+                note=_as_optional_text(item.get("note")) or "",
+                appearance=_as_optional_text(item.get("appearance")),
+            ))
+
+        return VerifyJudgement(
+            verdicts=tuple(verdicts),
+            reference_indices=tuple(index for index, _ in references),
+            # 模型**没说**就是 None（说不准），不是 False（明确没有）。
+            has_extra_medicine=_as_optional_bool(data.get("has_extra_medicine")),
+            extra_name=_as_optional_text(data.get("extra_name")) or "",
+        )
+
+    # ---------- 内部 ----------
+
+    def _call(self, prompt: str, images: Sequence[bytes]) -> Dict:
+        """发一次请求，解析模型返回的 JSON。"""
+        content = [{"type": "input_text", "text": prompt}]
+        for image_bytes in images:
+            content.append({
+                "type": "input_image",
+                # 类型按**魔数**判断，不写死：写死的话传 PNG 时会拿 JPEG 的头去解 PNG。
+                "image_url": f"data:{_image_media_type(image_bytes)};base64," +
+                            base64.b64encode(image_bytes).decode("ascii"),
+            })
+
+        # 线格式已实测可用，不要改：input 里一段文字 + 若干段 base64 图片。
         payload = {
             "model": self._config.model,
             # reasoning.effort 必须锁 low：max 会烧掉 16k tokens，low 约 600 tokens。
             "reasoning": {"effort": "low"},
-            "input": [{
-                "role": "user",
-                "content": [
-                    {"type": "input_text", "text": build_prompt(plan)},
-                    {"type": "input_image",
-                     "image_url": "data:image/jpeg;base64," +
-                                 base64.b64encode(image_bytes).decode("ascii")},
-                ],
-            }],
+            "input": [{"role": "user", "content": content}],
         }
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = {
@@ -166,9 +283,9 @@ class VlmRecognizer:
         }
         url = self._config.base_url.rstrip("/") + "/responses"
         raw = self._transport(url, headers, body, self._config.timeout_seconds)
-        return self._parse(raw)
+        return self._parse_json(raw)
 
-    def _parse(self, raw: bytes) -> RecognitionResult:
+    def _parse_json(self, raw: bytes) -> Dict:
         """解析模型响应；解析不出来就报错，绝不编造结果。"""
         try:
             envelope = json.loads(raw.decode("utf-8"))
@@ -186,11 +303,4 @@ class VlmRecognizer:
             raise AiResponseError("识别结果无法解析") from None
         if not isinstance(data, dict):
             raise AiResponseError("识别结果无法解析")
-
-        items = data.get("items")
-        if not isinstance(items, list):
-            raise AiResponseError("识别结果无法解析")
-
-        return RecognitionResult(items=tuple(
-            _parse_item(item) for item in items if isinstance(item, dict)
-        ))
+        return data

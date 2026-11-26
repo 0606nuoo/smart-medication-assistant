@@ -3,14 +3,18 @@ package com.smartmedication.assistant.ui.records
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Medication
+import androidx.compose.material.icons.outlined.Warning
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
@@ -19,6 +23,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.smartmedication.assistant.domain.model.RecordsGroup
 import com.smartmedication.assistant.ui.components.LoadErrorView
@@ -29,6 +34,7 @@ import com.smartmedication.assistant.ui.components.SmaTextButton
 import com.smartmedication.assistant.ui.components.StatusLabel
 import com.smartmedication.assistant.ui.components.UiState
 import com.smartmedication.assistant.ui.theme.Dimens
+import com.smartmedication.assistant.ui.theme.LocalSmaExtendedColors
 
 /**
  * 服药记录：**底部弹层**，不是一页。
@@ -141,7 +147,19 @@ private fun RecordList(
                                 iconBackground = MaterialTheme.colorScheme.primaryContainer,
                                 iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
                                 divider = index != group.records.lastIndex,
-                                trailing = { StatusLabel(record.status) },
+                                trailing = {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(Dimens.SpaceSm),
+                                    ) {
+                                        // 「未核对」只对**已确认**的记录显示：
+                                        // pending 是「还没吃」，不是「漏核对」。
+                                        if (!record.verified && record.status.isCompleted) {
+                                            UnverifiedLabel()
+                                        }
+                                        StatusLabel(record.status)
+                                    }
+                                },
                             )
                         }
                     }
@@ -160,5 +178,33 @@ private fun RecordList(
             Text("立即同步")
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+    }
+}
+
+/**
+ * 「未核对」标记：这一顿**没有照片佐证**（走了例外入口，或老版本记的）。
+ *
+ * 用 warning 色（[LocalSmaExtendedColors]）——**不硬编码颜色**，
+ * 对比度由 `StatusContrastTest` 钉住。
+ */
+@Composable
+private fun UnverifiedLabel(modifier: Modifier = Modifier) {
+    val extended = LocalSmaExtendedColors.current
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Outlined.Warning,
+            contentDescription = null,
+            tint = extended.warning,
+            modifier = Modifier.size(20.dp),
+        )
+        Text(
+            text = "未核对",
+            style = MaterialTheme.typography.bodyMedium,
+            color = extended.warning,
+        )
     }
 }

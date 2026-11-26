@@ -20,6 +20,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material.icons.outlined.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -28,6 +29,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -35,6 +37,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -59,15 +62,16 @@ import com.smartmedication.assistant.ui.theme.Dimens
 import com.smartmedication.assistant.ui.theme.LocalSmaExtendedColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.launch
 import java.io.File
 
 /**
  * 药片核对页。
  *
- * 拍一张药盒或药片的照片，识别出来跟本次的服药计划比一遍。
+ * 拍一张药盒或药片的照片，跟计划里的**参考照片**比一遍；
+ * **核对通过才能完成服用**——点「确认已服用」才写服药记录。
  *
- * **这一页不写数据**：不改服药计划、不写服药记录、不决定该吃什么药、不做诊断。
- * 它只回答一句"对不对"。
+ * 这一页**只写服药记录**，**绝不改服药计划**、不决定该吃什么药、不做诊断。
  *
  * 四种状态必须分得开（见 [VerifyPhase]）：
  * 「还没拍照」「正在识别」「有结果」「失败」——
@@ -79,15 +83,24 @@ fun VerifyImageScreen(
     viewModel: VerifyImageViewModel,
     planLocalId: Long,
     onBack: () -> Unit,
+    onCompleted: () -> Unit,
 ) {
     val phase by viewModel.phase.collectAsStateWithLifecycle()
     val plan by viewModel.plan.collectAsStateWithLifecycle()
     val preview by viewModel.preview.collectAsStateWithLifecycle()
+    val completed by viewModel.completed.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    // 写服药记录是挂起调用（要落库、要排闹钟），得在协程里做。
+    val scope = rememberCoroutineScope()
 
     // 计划按本地 id 现读：本地库是事实来源，断网也能看。
     LaunchedEffect(planLocalId) {
         viewModel.load(planLocalId)
+    }
+
+    // 这一顿已经记上了 → 退回提醒页（提醒页会重新读本地库，显示「已完成」）。
+    LaunchedEffect(completed) {
+        if (completed) onCompleted()
     }
 
     // 相机拍的照片先落到 cache/verify/ 下，再把 Uri 交给相机 App。
@@ -135,6 +148,8 @@ fun VerifyImageScreen(
             onRetake = viewModel::reset,
             onRetry = viewModel::retry,
             onBack = onBack,
+            onConfirmTaken = { scope.launch { viewModel.confirmTaken() } },
+            onConfirmWithoutVerify = { scope.launch { viewModel.confirmWithoutVerify() } },
             modifier = Modifier.padding(padding),
         )
     }
@@ -156,8 +171,13 @@ internal fun VerifyContent(
     onRetake: () -> Unit,
     onRetry: () -> Unit,
     onBack: () -> Unit,
+    onConfirmTaken: () -> Unit,
+    onConfirmWithoutVerify: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    // 例外入口的二次确认：点它不等于立刻记录，先问一句。
+    var showSkipConfirm by remember { mutableStateOf(false) }
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -169,6 +189,7 @@ internal fun VerifyContent(
         if (phase !is VerifyPhase.Done) {
             PlanSummary(plan)
             Spacer(Modifier.height(Dimens.SpaceMd))
+            MissingReferenceHint(plan)
         }
 
         PhotoPreview(preview)
@@ -191,8 +212,41 @@ internal fun VerifyContent(
                 plan = plan,
                 onRetake = onRetake,
                 onBack = onBack,
+                onConfirmTaken = onConfirmTaken,
             )
         }
+
+        // **例外入口：任何时候都在**——摄像头坏了也得能吃药。
+        Spacer(Modifier.height(Dimens.SpaceLg))
+        SmaTextButton(
+            onClick = { showSkipConfirm = true },
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("无法核对，直接标记已服用")
+        }
+    }
+
+    if (showSkipConfirm) {
+        AlertDialog(
+            onDismissRequest = { showSkipConfirm = false },
+            title = { Text("直接标记已服用？") },
+            text = {
+                Text("这一顿没有照片佐证，记录里会标成「未核对」。确定吗？")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showSkipConfirm = false
+                    onConfirmWithoutVerify()
+                }) {
+                    Text("确定")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSkipConfirm = false }) {
+                    Text("取消")
+                }
+            },
+        )
     }
 }
 
@@ -214,7 +268,7 @@ private fun PlanSummary(plan: LocalPlan?, modifier: Modifier = Modifier) {
                 )
                 val appearance = medicine.appearance
                 if (!appearance.isNullOrBlank()) {
-                    // 外观描述是散装药片能自动比对的前提，写出来让人看得见。
+                    // 外观描述是 AI 识别出来的，写出来让人看得见。
                     Text(
                         text = appearance,
                         style = MaterialTheme.typography.bodyMedium,
@@ -223,6 +277,32 @@ private fun PlanSummary(plan: LocalPlan?, modifier: Modifier = Modifier) {
                 }
             }
         }
+    }
+}
+
+/**
+ * 计划里某味药**没有参考照片**时的提示。
+ *
+ * 参考照片**只在本机**：第二台设备上同步过来的计划没有参考照片，
+ * 核不了。界面要说清楚，别让老人以为是自己拍的照片没了。
+ */
+@Composable
+private fun MissingReferenceHint(plan: LocalPlan?, modifier: Modifier = Modifier) {
+    val missing = plan?.medicines.orEmpty().filter { it.photoPath.isNullOrBlank() }
+    if (missing.isEmpty()) return
+    val extended = LocalSmaExtendedColors.current
+    Column(modifier = modifier.fillMaxWidth()) {
+        Text(
+            text = "这条计划在本机没有参考照片，无法核对",
+            style = MaterialTheme.typography.titleMedium,
+            color = extended.warning,
+        )
+        Spacer(Modifier.height(Dimens.SpaceXs))
+        Text(
+            text = missing.joinToString("、") { "${it.name} × ${it.count}" },
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 
@@ -319,11 +399,11 @@ private fun DoneContent(
     plan: LocalPlan?,
     onRetake: () -> Unit,
     onBack: () -> Unit,
+    onConfirmTaken: () -> Unit,
 ) {
     if (result.needsManualConfirmation) {
         // 需要人工确认：琥珀色提示卡。
-        // 卡片上的话**必须是后端给的那句原文**——需要人工确认有三种情形
-        //（有药片认不出 / 认得出外观认不出药名 / 药名疑似同药但规格可能不同），
+        // 卡片上的话**必须是后端给的那句原文**——需要人工确认有多种情形，
         // 各有各的说法。写死一句会把「计划没填外观描述」误报成
         // 「有药片认不出来」，那是**事实错误**。
         // 这一条取代大标题，避免同一句话在屏幕上出现两遍。
@@ -382,7 +462,19 @@ private fun DoneContent(
         }
     }
 
-    Spacer(Modifier.height(Dimens.SpaceLg))
+    // 「确认已服用」**只在核对通过时出现**：
+    // 没核对清楚就不能写「已服用」这条记录。
+    if (result.matched && !result.needsManualConfirmation) {
+        Spacer(Modifier.height(Dimens.SpaceLg))
+        SmaButton(
+            onClick = onConfirmTaken,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("确认已服用")
+        }
+        Spacer(Modifier.height(Dimens.SpaceMd))
+    }
+
     SmaButton(
         onClick = onRetake,
         modifier = Modifier.fillMaxWidth(),
@@ -402,10 +494,8 @@ private fun DoneContent(
  * 需要人工确认的提示卡。
  *
  * [message] 是**后端返回的原文**，一个字都不改：
- * 需要人工确认有三种情形（见 docs/api_design.md 第 10 章）——
- * ①有药片认不出来；②认得出外观但认不出药名（散装药片路线）；
- * ③药名疑似同一种药但剂型规格可能不同。
- * 三种情形的说法各不相同，写死一句会把「计划没填外观描述」
+ * 需要人工确认有多种情形（见 docs/api_design.md 第 10 章），
+ * 各有各的说法。写死一句会把「计划没填外观描述」
  * 误报成「有药片认不出来」，那是事实错误。
  */
 @Composable

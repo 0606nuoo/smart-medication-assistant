@@ -29,6 +29,13 @@ data class LocalMedicine(
      * null = 没填。
      */
     val appearance: String? = null,
+    /**
+     * 参考照片：设备本地的相对路径（filesDir/medicine_photos/xxx.jpg）。
+     * null = 这味药没有参考照片。
+     *
+     * **设备本地的私事**：只在本机，不进远端镜像。
+     */
+    val photoPath: String? = null,
 )
 
 /**
@@ -50,6 +57,8 @@ data class LocalDoseRecord(
     val confirmedAt: Long? = null,
     /** 稍后提醒的分钟数。 */
     val delayMinutes: Int? = null,
+    /** 本次服药是否经过拍照核对。false = 走了例外入口（或老数据）。 */
+    val verified: Boolean = false,
 )
 
 /**

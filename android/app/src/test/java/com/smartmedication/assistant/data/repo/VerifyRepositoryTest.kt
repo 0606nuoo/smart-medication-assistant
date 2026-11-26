@@ -1,6 +1,7 @@
 package com.smartmedication.assistant.data.repo
 
 import com.smartmedication.assistant.data.media.CompressedImage
+import com.smartmedication.assistant.data.media.MedicinePhotoStore
 import com.smartmedication.assistant.data.remote.ApiClient
 import com.smartmedication.assistant.domain.model.LocalMedicine
 import com.smartmedication.assistant.domain.model.LocalPlan
@@ -19,6 +20,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.File
+import java.nio.file.Files
 
 /**
  * 拍照核对的仓库层。
@@ -32,6 +35,7 @@ class VerifyRepositoryTest {
     private lateinit var server: MockWebServer
     private lateinit var api: ApiClient
     private lateinit var repository: VerifyRepository
+    private lateinit var photoDir: File
 
     @Before
     fun setUp() {
@@ -39,7 +43,13 @@ class VerifyRepositoryTest {
         server.start()
         api = ApiClient(baseUrl = server.url("").toString().trimEnd('/'))
         // 计划查找用函数注入：仓库层单测不用起一个真的 PlanRepository（它要 Android Context）。
-        repository = VerifyRepository(api = api, planProvider = { localId -> plans[localId] })
+        // 参考照片仓库用临时目录：它只要一个 filesDir，不用 Android Context。
+        photoDir = Files.createTempDirectory("sma-photos").toFile()
+        repository = VerifyRepository(
+            api = api,
+            photoStore = MedicinePhotoStore(photoDir),
+            planProvider = { localId -> plans[localId] },
+        )
     }
 
     @After

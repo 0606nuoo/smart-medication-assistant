@@ -65,6 +65,12 @@ data class MedicationRecordDto(
     /** 计划名称快照，可能为 null（计划已删）。 */
     val title: String? = null,
     val status: String,
+    /**
+     * 本次服药是否经过拍照核对。
+     *
+     * 老后端不带这个字段 → 解码成 false（**诚实的默认**：没核对过就是没核对过）。
+     */
+    val verified: Boolean = false,
 )
 
 @Serializable
@@ -101,6 +107,15 @@ data class PlanCreateDto(
 @Serializable
 data class ConfirmRecordDto(
     @SerialName("plan_id") val planId: Int,
+    /**
+     * 本次服药是否经过拍照核对。
+     *
+     * 默认 false——**没核对过就是没核对过**，不猜。
+     *
+     * ApiClient 的 Json **没开** `encodeDefaults`，所以默认时这个字段
+     * 压根不进请求体——既有请求体逐字节不变（`ApiClientWriteTest` 钉着）。
+     */
+    val verified: Boolean = false,
 )
 
 @Serializable
@@ -216,4 +231,26 @@ data class PlanMedicinePayload(
      * 整个请求被回成「计划信息格式不正确」，老人根本看不出哪里错了。
      */
     val appearance: String = "",
+)
+
+// ---------- AI 识别药物（建计划时） ----------
+
+/**
+ * `POST /ai/identify` 的结果：一张照片识别出的药物。
+ *
+ * **识别只是替用户省打字**：name 可能认错，客户端必须允许用户改。
+ * 真正作为核对基准的是**照片**，不是这段文字。
+ */
+@Serializable
+data class IdentifyResultDto(
+    /** 识别出的药物名称。可能认错，允许用户改。 */
+    val name: String = "",
+    /** 外观描述（颜色、形状、刻字），回填到计划的 `appearance` 字段。 */
+    val appearance: String = "",
+    /** 一句话的整体描述（包装形态等），仅供显示。 */
+    val description: String = "",
+    /** 照片里数出的片数。 */
+    val count: Int = 0,
+    /** 识别置信度，0–1。 */
+    val confidence: Double = 0.0,
 )

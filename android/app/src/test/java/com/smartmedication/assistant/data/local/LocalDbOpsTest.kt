@@ -234,6 +234,73 @@ class LocalDbOpsTest {
     }
 
     @Test
+    fun `确认过之后重复确认不会把已核对降级`() {
+        // 要和后端的幂等语义对齐：后端「重复 confirm **不覆盖**已有的 verified」。
+        // 本地要是降级，本地与远端就会打架。
+        var db = LocalDb()
+        db = LocalDbOps.upsertRecord(
+            db,
+            LocalRecordEntity(
+                localId = 0L,
+                planLocalId = 1L,
+                date = "2026-11-15",
+                time = "08:00",
+                status = DoseStatus.COMPLETED,
+                op = RecordOp.CONFIRM,
+                verified = true,
+            ),
+        )
+        db = LocalDbOps.upsertRecord(
+            db,
+            LocalRecordEntity(
+                localId = 0L,
+                planLocalId = 1L,
+                date = "2026-11-15",
+                time = "08:00",
+                status = DoseStatus.COMPLETED,
+                op = RecordOp.CONFIRM,
+                verified = false,
+            ),
+        )
+
+        assertTrue(
+            "核对通过的记录不能被后来的重复确认抹掉",
+            db.records.single().verified,
+        )
+    }
+
+    @Test
+    fun `稍后提醒之后确认可以把已核对变成真`() {
+        var db = LocalDb()
+        db = LocalDbOps.upsertRecord(
+            db,
+            LocalRecordEntity(
+                localId = 0L,
+                planLocalId = 1L,
+                date = "2026-11-15",
+                time = "08:00",
+                status = DoseStatus.PENDING,
+                op = RecordOp.SNOOZE,
+                delayMinutes = 10,
+            ),
+        )
+        db = LocalDbOps.upsertRecord(
+            db,
+            LocalRecordEntity(
+                localId = 0L,
+                planLocalId = 1L,
+                date = "2026-11-15",
+                time = "08:00",
+                status = DoseStatus.COMPLETED,
+                op = RecordOp.CONFIRM,
+                verified = true,
+            ),
+        )
+
+        assertTrue(db.records.single().verified)
+    }
+
+    @Test
     fun `新建计划保留外观描述`() {
         val withAppearance = LocalMedicineEntity(
             name = "阿司匹林",

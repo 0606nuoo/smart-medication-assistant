@@ -20,6 +20,7 @@ internal fun LocalPlanEntity.toDomain(): LocalPlan = LocalPlan(
             count = it.count,
             note = it.note,
             appearance = it.appearance,
+            photoPath = it.photoPath,
         )
     },
     remoteId = remoteId,
@@ -34,6 +35,7 @@ internal fun LocalRecordEntity.toDomain(): LocalDoseRecord = LocalDoseRecord(
     status = status,
     confirmedAt = confirmTime?.let { parseConfirmTime(it) },
     delayMinutes = delayMinutes,
+    verified = verified,
 )
 
 /**

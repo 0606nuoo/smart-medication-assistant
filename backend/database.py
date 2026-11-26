@@ -28,6 +28,7 @@ def migrate_records_for_plan_deletion(conn):
             status TEXT NOT NULL DEFAULT 'pending',
             next_reminder_time TEXT,
             plan_title TEXT,
+            verified INTEGER NOT NULL DEFAULT 0,
             FOREIGN KEY (plan_id)
                 REFERENCES plans(plan_id)
                 ON DELETE SET NULL
@@ -38,10 +39,10 @@ def migrate_records_for_plan_deletion(conn):
         """
         INSERT INTO records_new (
             record_id, plan_id, scheduled_date, scheduled_time,
-            confirm_time, status, next_reminder_time, plan_title
+            confirm_time, status, next_reminder_time, plan_title, verified
         )
         SELECT record_id, plan_id, scheduled_date, scheduled_time,
-               confirm_time, status, next_reminder_time, plan_title
+               confirm_time, status, next_reminder_time, plan_title, verified
         FROM records
         """
     )
@@ -115,6 +116,11 @@ def init_db():
             conn.execute("ALTER TABLE records ADD COLUMN next_reminder_time TEXT")
         if "plan_title" not in {column["name"] for column in columns}:
             conn.execute("ALTER TABLE records ADD COLUMN plan_title TEXT")
+        # 本次服药是否经过拍照核对。没核对过就是没核对过——默认 0，不猜。
+        if "verified" not in {column["name"] for column in columns}:
+            conn.execute(
+                "ALTER TABLE records ADD COLUMN verified INTEGER NOT NULL DEFAULT 0"
+            )
 
         # 兼容已有数据库：medicines 缺 appearance 列时补上，老行的外观描述为空串。
         medicine_columns = conn.execute("PRAGMA table_info(medicines)").fetchall()

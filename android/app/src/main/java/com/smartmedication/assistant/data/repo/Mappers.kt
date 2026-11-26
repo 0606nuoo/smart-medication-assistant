@@ -1,6 +1,9 @@
 package com.smartmedication.assistant.data.repo
 
+import com.smartmedication.assistant.alarm.PlanSnapshot
+import com.smartmedication.assistant.data.local.LocalMedicineEntity
 import com.smartmedication.assistant.data.remote.ConfirmResultDto
+import com.smartmedication.assistant.data.remote.IdentifyResultDto
 import com.smartmedication.assistant.data.remote.MedicationRecordDto
 import com.smartmedication.assistant.data.remote.MedicineDto
 import com.smartmedication.assistant.data.remote.PlanDetailDto
@@ -12,6 +15,8 @@ import com.smartmedication.assistant.domain.DoseStatus
 import com.smartmedication.assistant.domain.model.ConfirmResult
 import com.smartmedication.assistant.domain.model.DetectedMedicine
 import com.smartmedication.assistant.domain.model.DoseRecord
+import com.smartmedication.assistant.domain.model.IdentifyResult
+import com.smartmedication.assistant.domain.model.LocalPlan
 import com.smartmedication.assistant.domain.model.Medicine
 import com.smartmedication.assistant.domain.model.MedicineDifference
 import com.smartmedication.assistant.domain.model.PlanDetail
@@ -38,6 +43,7 @@ internal fun MedicationRecordDto.toDomain(): DoseRecord = DoseRecord(
     time = time,
     title = title,
     status = DoseStatus.fromWire(status),
+    verified = verified,
 )
 
 internal fun RecordsGroupDto.toDomain(): RecordsGroup = RecordsGroup(
@@ -92,3 +98,41 @@ internal fun VerifyDifferenceDto.toDomain(): MedicineDifference = MedicineDiffer
     detected = detected,
     reason = reason,
 )
+
+/**
+ * AI 识别药物的结果 → 领域模型。
+ *
+ * 和这个文件里其它映射一样：**界面永远不碰 DTO**。
+ */
+internal fun IdentifyResultDto.toDomain(): IdentifyResult = IdentifyResult(
+    name = name,
+    appearance = appearance,
+    description = description,
+    count = count,
+    confidence = confidence,
+)
+
+/**
+ * 本地计划 → 排闹钟用的快照。
+ *
+ * 提醒页与核对页都要用它排/撤闹钟，放在映射层免得两处各写一份。
+ */
+internal fun LocalPlan.toAlarmSnapshot(): PlanSnapshot = PlanSnapshot(
+    localId = localId,
+    title = title,
+    time = time,
+    medicines = medicines.map { "${it.name} × ${it.count}" },
+)
+
+// ---------- 同步比对用的投影 ----------
+
+/**
+ * 设备本地的字段不参与同步比对：参考照片只在本机，远端镜像里没有。
+ *
+ * 比对前必须过这个投影，否则本地有 photoPath、远端恒为 null →
+ * 每轮同步都判成「远端漂移」→ 转 PENDING_UPDATE → 每 60 秒推一次 PUT，永远推不完，
+ * 「待同步」计数也永远挂着。
+ *
+ * **两边都要过**（本地与远端对称），只过一边照样不相等。
+ */
+internal fun LocalMedicineEntity.syncComparable(): LocalMedicineEntity = copy(photoPath = null)

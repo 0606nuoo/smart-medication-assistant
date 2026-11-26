@@ -52,6 +52,7 @@ private fun groupByDate(
                         time = it.time,
                         title = it.titleSnapshot,
                         status = it.status,
+                        verified = it.verified,
                     )
                 }
                 .foldByTime(),
@@ -70,7 +71,16 @@ private fun groupByDate(
  */
 internal fun List<DoseRecord>.foldByTime(): List<DoseRecord> =
     groupBy { it.time to it.title }
-        .map { (_, records) -> records.maxBy { it.status.displayPriority } }
+        .map { (_, records) ->
+            val best = records.maxBy { it.status.displayPriority }
+            // 折叠进来的**已确认**记录里只要有一条没核对过，折叠结果就算没核对过——
+            // 宁可提醒，不要漏。
+            //
+            // 只看**已确认**的：`pending`（snooze 产生的待完成）本来就没核对过，
+            // 但那不是「漏核对」，是「还没吃」——别混为一谈。
+            val confirmed = records.filter { it.status.isCompleted }
+            best.copy(verified = confirmed.isEmpty() || confirmed.all { it.verified })
+        }
         .sortedBy { it.time }
 
 /** 同一条记录有多条时，哪条的状态最"好"（最该展示给用户）。 */

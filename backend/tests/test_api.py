@@ -16,6 +16,9 @@ from urllib.request import Request, urlopen
 
 import uvicorn
 
+from ai.config import AiConfig
+from ai.errors import AiResponseError
+from ai.vlm_recognizer import VlmRecognizer
 from backend import database
 
 
@@ -256,11 +259,14 @@ class ApiTests(unittest.TestCase):
             "message": "获取成功",
             "data": [
                 {"date": "2026-10-07", "records": [
-                    {"time": "08:00", "title": "Plan 08:00", "status": "completed"},
-                    {"time": "20:00", "title": "Plan 20:00", "status": "pending"},
+                    {"time": "08:00", "title": "Plan 08:00", "status": "completed",
+                     "verified": False},
+                    {"time": "20:00", "title": "Plan 20:00", "status": "pending",
+                     "verified": False},
                 ]},
                 {"date": "2026-10-06", "records": [
-                    {"time": "20:00", "title": "Plan 20:00", "status": "delayed"},
+                    {"time": "20:00", "title": "Plan 20:00", "status": "delayed",
+                     "verified": False},
                 ]},
             ],
         })
@@ -371,9 +377,43 @@ class ApiTests(unittest.TestCase):
         self.assertIsNone(self.today()["next_plan"])
         history = self.request("GET", "/records")["data"]
         self.assertEqual(history[0]["records"], [
-            {"time": "13:00", "title": "Plan 13:00", "status": "pending"},
-            {"time": "13:00", "title": "Plan 13:00", "status": "completed"},
+            {"time": "13:00", "title": "Plan 13:00", "status": "pending",
+             "verified": False},
+            {"time": "13:00", "title": "Plan 13:00", "status": "completed",
+             "verified": False},
         ])
+
+    def test_confirm_with_verified_true_is_visible_in_records(self):
+        plan = self.create_plan("13:00")
+        self.request("POST", "/records/confirm",
+                     {"plan_id": plan, "verified": True})
+        history = self.request("GET", "/records")["data"]
+        self.assertTrue(history[0]["records"][0]["verified"])
+
+    def test_confirm_without_verified_defaults_to_false(self):
+        plan = self.create_plan("13:00")
+        self.request("POST", "/records/confirm", {"plan_id": plan})
+        history = self.request("GET", "/records")["data"]
+        self.assertFalse(history[0]["records"][0]["verified"])
+
+    def test_repeated_confirm_does_not_overwrite_verified(self):
+        # 幂等语义：已存在的完成记录**不覆盖**它的 verified。
+        plan = self.create_plan("13:00")
+        self.request("POST", "/records/confirm",
+                     {"plan_id": plan, "verified": True})
+        self.request("POST", "/records/confirm",
+                     {"plan_id": plan, "verified": False})
+        history = self.request("GET", "/records")["data"]
+        self.assertEqual(len(history[0]["records"]), 1)
+        self.assertTrue(history[0]["records"][0]["verified"])
+
+    def test_snooze_record_is_not_verified(self):
+        # 还没确认服用，谈不上核对过。
+        plan = self.create_plan("13:00")
+        self.request("POST", "/records/snooze",
+                     {"plan_id": plan, "delay_minutes": 10})
+        history = self.request("GET", "/records")["data"]
+        self.assertFalse(history[0]["records"][0]["verified"])
 
     def test_confirm_unknown_plan_does_not_create_record(self):
         self.assertEqual(self.request("POST", "/records/confirm", {
@@ -796,6 +836,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/records")["data"], [{
             "date": "2026-10-07", "records": [{
                 "time": "18:30", "title": "Plan 18:30", "status": "completed",
+                "verified": False,
             }],
         }])
 
@@ -805,6 +846,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.saved_records(plan)[0]["plan_title"], "Plan 18:30")
         self.assertEqual(self.request("GET", "/records")["data"][0]["records"], [{
             "time": "18:30", "title": "Plan 18:30", "status": "pending",
+            "verified": False,
         }])
 
     def test_delete_keeps_title_snapshot_in_history(self):
@@ -858,8 +900,10 @@ class ApiTests(unittest.TestCase):
         self.assertEqual([row["plan_title"] for row in self.saved_records(plan)],
                          ["Plan 18:30", "New title"])
         self.assertEqual(self.request("GET", "/records")["data"][0]["records"], [
-            {"time": "18:30", "title": "Plan 18:30", "status": "pending"},
-            {"time": "18:30", "title": "New title", "status": "completed"},
+            {"time": "18:30", "title": "Plan 18:30", "status": "pending",
+             "verified": False},
+            {"time": "18:30", "title": "New title", "status": "completed",
+             "verified": False},
         ])
 
     def test_unknown_legacy_title_is_returned_as_null(self):
@@ -871,6 +915,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/records")["data"], [{
             "date": "2026-10-06", "records": [{
                 "time": "18:30", "title": None, "status": "completed",
+                "verified": False,
             }],
         }])
 
@@ -925,6 +970,19 @@ class ApiTests(unittest.TestCase):
             ],
         }, ensure_ascii=False)
 
+    def reference_files(self, *indices, current=True):
+        """造核对请求的文件 part：本次照片 + 各味药的参考照片。
+
+        参考照片的 part 名带下标（reference_0、reference_1……），
+        与 plan_json.medicines[i] 一一对应。
+        """
+        files = {}
+        if current:
+            files["image"] = (PNG_1X1, "current.png")
+        for index in indices:
+            files[f"reference_{index}"] = (PNG_1X1, f"reference_{index}.png")
+        return files
+
     def test_encode_multipart_builds_valid_body(self):
         body, content_type = encode_multipart(
             {"plan_id": "3"}, {"image": (PNG_1X1, "photo.png")}
@@ -942,7 +1000,7 @@ class ApiTests(unittest.TestCase):
         with self.ai_env(mock="echo"):
             result = self.post_multipart("/verify-image", {
                 "plan_json": self.sample_plan_json(),
-            }, {"image": (PNG_1X1, "photo.png")})
+            }, self.reference_files(0, 1))
         self.assertTrue(result["success"])
         self.assertEqual(result["message"], "核对完成")
         data = result["data"]
@@ -953,38 +1011,188 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(data["result_message"], "检测结果与当前服药计划一致")
         self.assertEqual([item["name"] for item in data["detected"]],
                          ["A类药物", "B类药物"])
-        self.assertEqual(data["detected"][0]["matched_name"], "A类药物")
+        # 两味药都核对通过，matched_name 各自是计划里的药名。
+        self.assertEqual([item["matched_name"] for item in data["detected"]],
+                         ["A类药物", "B类药物"])
+        # 这一轮走的是「图对图」路线。
+        self.assertEqual([item["source"] for item in data["detected"]],
+                         ["reference", "reference"])
 
     @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
     def test_verify_image_reports_missing_medicine(self):
-        with self.ai_env(mock="short"):
+        with self.ai_env(mock="different"):
             result = self.post_multipart("/verify-image", {
                 "plan_json": self.sample_plan_json(),
-            }, {"image": (PNG_1X1, "photo.png")})
+            }, self.reference_files(0, 1))
         self.assertTrue(result["success"])
         data = result["data"]
         self.assertFalse(data["matched"])
-        self.assertEqual(len(data["differences"]), 1)
+        self.assertEqual(len(data["differences"]), 2)
+        for difference, (name, expected) in zip(
+            data["differences"], [("A类药物", 1), ("B类药物", 2)]
+        ):
+            self.assertEqual(difference["name"], name)
+            self.assertEqual(difference["expected"], expected)
+            self.assertEqual(difference["detected"], 0)
+            self.assertEqual(difference["reason"], "missing")
+        # 没通过就不能填 matched_name——界面靠它画 ✓ 还是 ✗。
+        self.assertIsNone(data["detected"][0]["matched_name"])
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_verify_image_reports_count_mismatch(self):
+        with self.ai_env(mock="mismatch"):
+            result = self.post_multipart("/verify-image", {
+                "plan_json": self.sample_plan_json(),
+            }, self.reference_files(0, 1))
+        self.assertTrue(result["success"])
+        data = result["data"]
+        self.assertFalse(data["matched"])
+        self.assertEqual(len(data["differences"]), 2)
         difference = data["differences"][0]
-        self.assertEqual(difference["name"], "B类药物")
-        self.assertEqual(difference["expected"], 2)
-        self.assertEqual(difference["detected"], 0)
-        self.assertEqual(difference["reason"], "missing")
+        self.assertEqual(difference["name"], "A类药物")
+        self.assertEqual(difference["expected"], 1)
+        # 判定片数比计划多一片。
+        self.assertEqual(difference["detected"], 2)
+        self.assertEqual(difference["reason"], "count_mismatch")
         self.assertIn("数量与计划不一致", data["result_message"])
+        self.assertIsNone(data["detected"][0]["matched_name"])
 
     @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
     def test_verify_image_reports_low_confidence(self):
         with self.ai_env(mock="unknown"):
             result = self.post_multipart("/verify-image", {
                 "plan_json": self.sample_plan_json(),
-            }, {"image": (PNG_1X1, "photo.png")})
+            }, self.reference_files(0, 1))
         self.assertTrue(result["success"])
         data = result["data"]
         self.assertFalse(data["matched"])
         self.assertTrue(data["needs_manual_confirmation"])
         self.assertEqual(data["differences"], [])
-        self.assertEqual(data["detected"][0]["name"], "unknown")
+        # name 是**计划里的**药名（界面显示「这次该吃什么」），不是模型读到的 unknown。
+        self.assertEqual([item["name"] for item in data["detected"]],
+                         ["A类药物", "B类药物"])
         self.assertIn("存在无法可靠识别的药片，请人工确认。", data["result_message"])
+        self.assertIsNone(data["detected"][0]["matched_name"])
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_verify_image_model_did_not_say_about_extra_medicine_needs_confirmation(self):
+        """模型**没说**有没有计划外的药 → 不能凭空判「一致」。
+
+        这条钉的是 **fail-open**：解析层把缺失字段当 False（明确没有）时，
+        compare() 会得出 matched=true、文案「检测结果与当前服药计划一致」——
+        而模型从来没说过这句话。那是**凭空的假保证**。
+
+        这里用假 transport 造一个**缺 has_extra_medicine 字段**的模型响应。
+        """
+        def transport(url, headers, body, timeout):
+            payload = {
+                "items": [
+                    {"index": 0, "is_same_drug": True, "count": 1,
+                     "confidence": 0.96},
+                    {"index": 1, "is_same_drug": True, "count": 2,
+                     "confidence": 0.96},
+                ],
+                # **故意不给** has_extra_medicine。
+            }
+            return json.dumps({
+                "output_text": json.dumps(payload, ensure_ascii=False),
+            }).encode("utf-8")
+
+        recognizer = VlmRecognizer(AiConfig(api_key="test-key"), transport)
+        with patch.object(self.main, "get_recognizer", return_value=recognizer):
+            result = self.post_multipart("/verify-image", {
+                "plan_json": self.sample_plan_json(),
+            }, self.reference_files(0, 1))
+
+        self.assertTrue(result["success"])
+        data = result["data"]
+        # 模型没说 → 转人工确认，**绝不**判「一致」。
+        self.assertFalse(data["matched"])
+        self.assertTrue(data["needs_manual_confirmation"])
+        # 也不下「不一致」的结论：模型没说有，就不能说有。
+        self.assertEqual(data["differences"], [])
+        self.assertIn("请人工确认", data["result_message"])
+        self.assertNotIn("检测结果与当前服药计划一致", data["result_message"])
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_verify_image_reports_extra_medicine(self):
+        """模型**明确说**有计划外的药 → differences 里有一条 extra。"""
+        with self.ai_env(mock="extra"):
+            result = self.post_multipart("/verify-image", {
+                "plan_json": self.sample_plan_json(),
+            }, self.reference_files(0, 1))
+        self.assertTrue(result["success"])
+        data = result["data"]
+        self.assertFalse(data["matched"])
+        self.assertEqual(len(data["differences"]), 1)
+        self.assertEqual(data["differences"][0]["reason"], "extra")
+        self.assertEqual(data["differences"][0]["name"], "维生素C片")
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_verify_image_missing_reference_photo_is_not_judged(self):
+        # 两味药只发 reference_0 → 第二味药没有参考照片，不参与判定。
+        with self.ai_env(mock="echo"):
+            result = self.post_multipart("/verify-image", {
+                "plan_json": self.sample_plan_json(),
+            }, self.reference_files(0))
+        self.assertTrue(result["success"])
+        data = result["data"]
+        self.assertFalse(data["matched"])
+        self.assertTrue(data["needs_manual_confirmation"])
+        self.assertIn("没有参考照片", data["result_message"])
+        self.assertIn("B类药物", data["result_message"])
+        # 第一味药照常核对通过。
+        self.assertEqual(data["detected"][0]["matched_name"], "A类药物")
+        self.assertIsNone(data["detected"][1]["matched_name"])
+        self.assertEqual(data["differences"], [])
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_verify_image_without_any_reference_photo_needs_confirmation(self):
+        with self.ai_env(mock="echo"):
+            result = self.post_multipart("/verify-image", {
+                "plan_json": self.sample_plan_json(),
+            }, self.reference_files())
+        self.assertTrue(result["success"])
+        data = result["data"]
+        self.assertFalse(data["matched"])
+        self.assertTrue(data["needs_manual_confirmation"])
+        self.assertIn("没有参考照片", data["result_message"])
+        self.assertEqual(len(data["detected"]), 2)
+        self.assertEqual([item["matched_name"] for item in data["detected"]],
+                         [None, None])
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_verify_image_ignores_extra_reference_photo(self):
+        # 计划只有两味药，多传的参考图必须被忽略，不能报错。
+        with self.ai_env(mock="echo"):
+            result = self.post_multipart("/verify-image", {
+                "plan_json": self.sample_plan_json(),
+            }, self.reference_files(0, 1, 2, 5))
+        self.assertTrue(result["success"])
+        data = result["data"]
+        self.assertTrue(data["matched"])
+        self.assertEqual(len(data["detected"]), 2)
+        self.assertEqual(data["differences"], [])
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_verify_image_reference_index_follows_medicine_order(self):
+        """reference_<i> 对应的是第 i 味药——错位就会比对错药。
+
+        这里只发 reference_1：B类药物（计划 2 片）参与判定，
+        A类药物没有参考照片所以不参与。
+        """
+        with self.ai_env(mock="echo"):
+            result = self.post_multipart("/verify-image", {
+                "plan_json": self.sample_plan_json(),
+            }, self.reference_files(1))
+        self.assertTrue(result["success"])
+        data = result["data"]
+        self.assertEqual(data["detected"][1]["name"], "B类药物")
+        self.assertEqual(data["detected"][1]["count"], 2)
+        self.assertEqual(data["detected"][1]["matched_name"], "B类药物")
+        # 第一味药没有参考照片 → 不参与判定。
+        self.assertIsNone(data["detected"][0]["matched_name"])
+        self.assertIn("没有参考照片", data["result_message"])
 
     @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
     def test_verify_image_without_ai_configuration_fails(self):
@@ -1004,12 +1212,13 @@ class ApiTests(unittest.TestCase):
         with self.ai_env(mock="echo"):
             result = self.post_multipart("/verify-image", {
                 "plan_id": str(plan_id),
-            }, {"image": (PNG_1X1, "photo.png")})
+            }, self.reference_files(0))
         self.assertTrue(result["success"])
         data = result["data"]
         self.assertEqual(data["plan_source"], "plan_id")
         self.assertTrue(data["matched"])
         self.assertEqual(data["differences"], [])
+        self.assertEqual(data["detected"][0]["matched_name"], "A类药物")
 
     @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
     def test_verify_image_ignores_unknown_plan_id(self):
@@ -1059,6 +1268,83 @@ class ApiTests(unittest.TestCase):
             }, {"image": (PNG_1X1, "photo.png")})
         self.assertFalse(result["success"])
         self.assertEqual(result["message"], "计划信息格式不正确")
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_identify_returns_editable_fields(self):
+        with self.ai_env(mock="echo"):
+            result = self.post_multipart("/ai/identify", {}, {
+                "image": (PNG_1X1, "photo.png"),
+            })
+        self.assertTrue(result["success"])
+        self.assertEqual(result["message"], "识别完成")
+        data = result["data"]
+        self.assertEqual(set(data),
+                         {"name", "appearance", "description", "count", "confidence"})
+        self.assertEqual(data["name"], "阿司匹林肠溶片")
+        self.assertTrue(data["appearance"])
+        self.assertTrue(data["description"])
+        self.assertEqual(data["count"], 1)
+        self.assertGreater(data["confidence"], 0.5)
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_identify_without_image_fails(self):
+        with self.ai_env(mock="echo"):
+            result = self.post_multipart("/ai/identify", {}, {})
+        self.assertFalse(result["success"])
+        self.assertEqual(result["message"], "请重新拍照")
+        self.assertIsNone(result["data"])
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_identify_rejects_oversized_image_as_business_failure(self):
+        with self.ai_env(mock="echo"):
+            result = self.post_multipart("/ai/identify", {}, {
+                "image": (b"0" * 1_600_000, "big.jpg"),
+            })
+        self.assertFalse(result["success"])
+        self.assertEqual(result["message"], "图片太大，请重新拍照")
+        self.assertIsNone(result["data"])
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_identify_without_ai_configuration_fails(self):
+        # 没配 key 就该失败——**不许退化成 mock**。
+        with self.ai_env():
+            result = self.post_multipart("/ai/identify", {}, {
+                "image": (PNG_1X1, "photo.png"),
+            })
+        self.assertFalse(result["success"])
+        self.assertEqual(result["message"], "AI 识别服务未配置")
+        self.assertIsNone(result["data"])
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_identify_unknown_name_is_a_successful_response(self):
+        # 认不出药名也是**合法的成功响应**（不是业务失败）：
+        # 必填的是照片，不是「AI 识别成功」，用户可以自己手打药名。
+        with self.ai_env(mock="unknown"):
+            result = self.post_multipart("/ai/identify", {}, {
+                "image": (PNG_1X1, "photo.png"),
+            })
+        self.assertTrue(result["success"])
+        self.assertEqual(result["message"], "识别完成")
+        self.assertEqual(result["data"]["name"], "unknown")
+        self.assertLess(result["data"]["confidence"], 0.6)
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_identify_with_unparsable_result_fails(self):
+        class BrokenRecognizer:
+            def identify(self, image_bytes):
+                raise AiResponseError("识别结果无法解析")
+
+            def judge(self, image_bytes, references, plan):
+                raise AiResponseError("识别结果无法解析")
+
+        with patch.object(self.main, "get_recognizer",
+                          return_value=BrokenRecognizer()):
+            result = self.post_multipart("/ai/identify", {}, {
+                "image": (PNG_1X1, "photo.png"),
+            })
+        self.assertFalse(result["success"])
+        self.assertEqual(result["message"], "识别结果无法解析，请重新拍照")
+        self.assertIsNone(result["data"])
 
     def test_medicine_appearance_round_trip(self):
         plan = self.create_plan("20:00", [
@@ -1140,6 +1426,8 @@ class DatabaseMigrationTests(unittest.TestCase):
                     for row in rows:
                         self.assertIsNone(row.pop("next_reminder_time"))
                         self.assertEqual(row.pop("plan_title"), "Existing plan")
+                        # 新增的「是否核对过」列：老记录一律是 0（没核对过）。
+                        self.assertEqual(row.pop("verified"), 0)
                 if table == "medicines":
                     for row in rows:
                         self.assertEqual(row.pop("appearance"), "")
@@ -1229,7 +1517,7 @@ class DatabaseMigrationTests(unittest.TestCase):
         conn = database.get_connection()
         try:
             self.assertEqual(dict(conn.execute("SELECT * FROM records").fetchone()),
-                             dict(before, plan_title="Existing plan"))
+                             dict(before, plan_title="Existing plan", verified=0))
             cursor = conn.execute("""
                 INSERT INTO records (plan_id, scheduled_date, scheduled_time)
                 VALUES (7, '2026-10-07', '08:00')
@@ -1340,8 +1628,8 @@ class DatabaseMigrationTests(unittest.TestCase):
         try:
             rows = [dict(row) for row in conn.execute("SELECT * FROM records ORDER BY record_id")]
             self.assertEqual(rows, [
-                dict(before[0], plan_title="Existing plan"),
-                dict(before[1], plan_title=None),
+                dict(before[0], plan_title="Existing plan", verified=0),
+                dict(before[1], plan_title=None, verified=0),
             ])
             column = next(row for row in conn.execute("PRAGMA table_info(records)")
                           if row["name"] == "plan_title")

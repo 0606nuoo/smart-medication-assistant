@@ -49,3 +49,28 @@ data class MedicineDifference(
     /** "missing" / "extra" / "count_mismatch"；后端没给就是 null。 */
     val reason: String?,
 )
+
+/**
+ * AI 识别药物的结果（**建计划时**用）。
+ *
+ * **识别只是替用户省打字**：name 可能认错，用户可以改。
+ * 真正作为核对基准的是**照片**，不是这段文字——
+ * 所以「AI 识别成功」**不是**建计划的硬前置。
+ */
+data class IdentifyResult(
+    /** 识别出的药物名称。可能认错，允许用户改。 */
+    val name: String,
+    /** 外观描述（颜色、形状、刻字），回填到计划的 `appearance` 字段。 */
+    val appearance: String,
+    /** 一句话的整体描述（包装形态等），仅供显示。 */
+    val description: String,
+    /** 照片里数出的片数。 */
+    val count: Int,
+    /** 识别置信度 0~1。 */
+    val confidence: Double,
+    /**
+     * 存好的参考照片相对路径（filesDir/medicine_photos/xxx.jpg）。
+     * 空串 = 还没存。
+     */
+    val photoPath: String = "",
+)

@@ -196,7 +196,7 @@ class SyncEngine(
             for (op in recordOps) {
                 try {
                     if (op.confirm) {
-                        api.confirm(op.remotePlanId)
+                        api.confirm(op.remotePlanId, op.verified)
                     } else {
                         api.snooze(op.remotePlanId, op.delayMinutes ?: DEFAULT_SNOOZE_MINUTES)
                     }
@@ -267,6 +267,8 @@ class SyncEngine(
                             count = it.count,
                             note = it.note,
                             appearance = it.appearance,
+                            // **参考照片只在本机**，远端镜像里没有 → photoPath 保持 null。
+                            // 比对时由 `syncComparable()` 投影忽略它（见 Reconciler）。
                         )
                     },
                 )

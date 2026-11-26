@@ -156,10 +156,15 @@ class ApiClient(
      * `confirm_time` 是**原来的**时间），不是错误。客户端要展示后端给的既有结果，
      * 不覆盖、不新增。
      */
-    suspend fun confirm(planId: Int): ConfirmResultDto = envelopeData(
+    suspend fun confirm(planId: Int, verified: Boolean = false): ConfirmResultDto = envelopeData(
         "POST",
         "/records/confirm",
-        body = buildJsonObject { put("plan_id", planId) },
+        // 用 DTO 构造请求体：ApiClient 的 Json **没开** `encodeDefaults`，
+        // 所以 verified=false 时这个字段压根不进请求体——既有请求体逐字节不变
+        // （`ApiClientWriteTest` 钉着）；verified=true 时才带上。
+        body = json.encodeToJsonElement(
+            ConfirmRecordDto(planId = planId, verified = verified)
+        ),
         formatErrorMessage = FORMAT_ERROR_CONFIRM,
     ) { element ->
         json.decodeFromJsonElement<ConfirmResultDto>(element)
@@ -199,6 +204,15 @@ class ApiClient(
         imageMediaType: String = "image/jpeg",
         planJson: String,
         planId: Int? = null,
+        /**
+         * 各味药的**参考照片**，下标与 `planJson` 里的 medicines 一一对应；
+         * null = 那味药没有参考照片（**那个 part 就不发**）。
+         *
+         * ⚠️ **绝不能压缩掉空缺**：计划里第 0 味药没照片、第 1 味药有照片时，
+         * 压成 `[bytes_of_medicine1]` 再发成 `reference_0`，后端就会拿**第 1 味药的
+         * 参考图**去跟**第 0 味药**比——**比对错药**，而且是静默的，看不出来。
+         * */
+        references: List<ByteArray?> = emptyList(),
     ): VerifyImageResultDto {
         val multipart = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
@@ -223,6 +237,17 @@ class ApiClient(
                         planId.toString().toRequestBody(TEXT_MEDIA_TYPE),
                     )
                 }
+                // 参考照片：**part 名带下标**，与 plan_json.medicines[i] 一一对应。
+                // 靠 multipart 的先后顺序对应是错的——顺序一旦错位就比对错药。
+                references.forEachIndexed { index, bytes ->
+                    if (bytes != null) {
+                        addFormDataPart(
+                            "reference_$index",
+                            "reference_$index.jpg",
+                            bytes.toRequestBody(imageMediaType.toMediaType()),
+                        )
+                    }
+                }
             }
             .build()
 
@@ -234,6 +259,40 @@ class ApiClient(
             client = verifyClient,
         ) { element ->
             json.decodeFromJsonElement<VerifyImageResultDto>(element)
+        }
+    }
+
+    /**
+     * `POST /ai/identify`：上传一张照片，识别出药名与外观（**建计划时用**）。
+     *
+     * 单图 multipart，part 名就是 `image`。
+     * 走**同一个** [verifyClient]：模型要十几秒，默认的 readTimeout 只有 10 秒，
+     * 会误报成「网络连接失败」。
+     *
+     * 识别只是**替用户省打字**：认出来的药名可能错，客户端必须允许用户改。
+     */
+    suspend fun identifyMedicine(
+        imageBytes: ByteArray,
+        imageFileName: String = "medication.jpg",
+        imageMediaType: String = "image/jpeg",
+    ): IdentifyResultDto {
+        val multipart = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart(
+                "image",
+                imageFileName,
+                imageBytes.toRequestBody(imageMediaType.toMediaType()),
+            )
+            .build()
+
+        return envelopeData(
+            method = "POST",
+            path = "/ai/identify",
+            formatErrorMessage = FORMAT_ERROR_IDENTIFY,
+            requestBody = multipart,
+            client = verifyClient,
+        ) { element ->
+            json.decodeFromJsonElement<IdentifyResultDto>(element)
         }
     }
 
@@ -358,6 +417,7 @@ class ApiClient(
         private const val FORMAT_ERROR_CONFIRM = "服药记录保存失败，请稍后重试"
         private const val FORMAT_ERROR_SNOOZE = "提醒设置失败，请稍后重试"
         private const val FORMAT_ERROR_VERIFY = "识别结果数据格式不正确，请稍后重试"
+        private const val FORMAT_ERROR_IDENTIFY = "药物识别结果数据格式不正确，请稍后重试"
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
             // 覆盖整个调用（含读响应体），与 Dart 侧 `.timeout(15s)` 的语义一致。

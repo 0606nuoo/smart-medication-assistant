@@ -3,6 +3,8 @@ package com.smartmedication.assistant.ui.records
 import com.smartmedication.assistant.domain.DoseStatus
 import com.smartmedication.assistant.domain.model.DoseRecord
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -51,5 +53,45 @@ class RecordsFoldTest {
         val folded = records.foldByTime()
 
         assertEquals(listOf("08:00", "20:00"), folded.map { it.time })
+    }
+
+    @Test
+    fun `折叠进来的记录里有未核对的就标成未核对`() {
+        // 宁可提醒，不要漏：漏标一次「未核对」，老人就以为这一顿核对过了。
+        val records = listOf(
+            DoseRecord("08:00", "早餐药", DoseStatus.COMPLETED, verified = true),
+            DoseRecord("08:00", "早餐药", DoseStatus.COMPLETED, verified = false),
+        )
+
+        val folded = records.foldByTime()
+
+        assertEquals(1, folded.size)
+        assertFalse("有一条没核对过，折叠结果就不能说核对过了", folded.single().verified)
+    }
+
+    @Test
+    fun `全都核对过就还是核对过`() {
+        val records = listOf(
+            DoseRecord("08:00", "早餐药", DoseStatus.COMPLETED, verified = true),
+            DoseRecord("08:00", "早餐药", DoseStatus.DELAYED, verified = true),
+        )
+
+        val folded = records.foldByTime()
+
+        assertTrue(folded.single().verified)
+    }
+
+    @Test
+    fun `待完成的记录不算未核对`() {
+        // pending 是「还没吃」，不是「漏核对」——别混为一谈。
+        val records = listOf(
+            DoseRecord("08:00", "早餐药", DoseStatus.PENDING, verified = false),
+            DoseRecord("08:00", "早餐药", DoseStatus.COMPLETED, verified = true),
+        )
+
+        val folded = records.foldByTime()
+
+        assertEquals(DoseStatus.COMPLETED, folded.single().status)
+        assertTrue(folded.single().verified)
     }
 }

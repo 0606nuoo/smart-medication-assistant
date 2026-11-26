@@ -1,6 +1,12 @@
 package com.smartmedication.assistant.ui.plans
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -8,43 +14,71 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TimePicker
 import androidx.compose.material3.TopAppBar
-import com.smartmedication.assistant.ui.components.BackButton
-import com.smartmedication.assistant.ui.components.SmaButton
-import com.smartmedication.assistant.ui.components.SmaTextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.smartmedication.assistant.data.media.decodePreviewImage
 import com.smartmedication.assistant.domain.TimeFormat
+import com.smartmedication.assistant.ui.components.BackButton
+import com.smartmedication.assistant.ui.components.SmaButton
+import com.smartmedication.assistant.ui.components.SmaOutlinedButton
+import com.smartmedication.assistant.ui.components.SmaTextButton
 import com.smartmedication.assistant.ui.components.LoadingView
 import com.smartmedication.assistant.ui.theme.Dimens
+import com.smartmedication.assistant.ui.verify.PhotoCapture
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
 
+/**
+ * 服药计划表单（新建 / 编辑）。
+ *
+ * **每味药都要拍一张参考照片**——它就是以后核对的基准。
+ * 「+ 添加药物」打开「识别药物」子流程（底部弹层）：
+ * 拍照 → AI 识别回填药名与外观 → 用户确认或手改 → 加入列表。
+ *
+ * ⚠️ **必填的是「照片」，不是「AI 识别成功」**：
+ * AI 挂了、拍糊了，用户自己手打药名照样能把这一味药加进计划。
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PlanFormScreen(
@@ -59,8 +93,33 @@ fun PlanFormScreen(
     val medicines by viewModel.medicines.collectAsStateWithLifecycle()
     val formState by viewModel.formState.collectAsStateWithLifecycle()
     val loading by viewModel.loading.collectAsStateWithLifecycle()
+    val identifySheetOpen by viewModel.identifySheetOpen.collectAsStateWithLifecycle()
+    val identifyPhase by viewModel.identifyPhase.collectAsStateWithLifecycle()
+    val identifyDraft by viewModel.identifyDraft.collectAsStateWithLifecycle()
+    val identifyTargetIndex by viewModel.identifyTargetIndex.collectAsStateWithLifecycle()
 
     var showTimePicker by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+
+    // 相机拍的照片先落到 cache/verify/ 下，再把 Uri 交给相机 App。
+    // ⚠️ 那是**临时**的拍照落点；真正长期保存的是压缩后的字节（MedicinePhotoStore，
+    // 存在 filesDir 下——系统会清 cacheDir）。两者别搞混。
+    var captureFile by remember { mutableStateOf<File?>(null) }
+    val takePictureLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.TakePicture()
+    ) { success ->
+        val file = captureFile
+        captureFile = null
+        if (success && file != null) {
+            viewModel.onIdentifyPhoto(PhotoCapture.uriFor(context, file))
+        }
+    }
+    // 相册：走系统 Photo Picker，**不需要** READ_MEDIA_IMAGES 权限（系统代选）。
+    val pickMediaLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        uri?.let { viewModel.onIdentifyPhoto(it) }
+    }
 
     LaunchedEffect(planLocalId) {
         viewModel.start(planLocalId)
@@ -87,6 +146,8 @@ fun PlanFormScreen(
             else -> Unit
         }
     }
+
+    val identifySheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     Scaffold(
         topBar = {
@@ -140,6 +201,11 @@ fun PlanFormScreen(
 
             Spacer(Modifier.height(Dimens.SpaceMd))
             Text("药物", style = MaterialTheme.typography.titleMedium)
+            Text(
+                text = "每种药都要拍一张参考照片——它是以后拍照核对的基准",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
 
             medicines.forEachIndexed { index, medicine ->
                 Spacer(Modifier.height(Dimens.SpaceSm))
@@ -147,12 +213,14 @@ fun PlanFormScreen(
                     medicine = medicine,
                     onChange = { viewModel.onMedicineChange(index, it) },
                     onRemove = { viewModel.removeMedicine(index) },
+                    onIdentify = { viewModel.openIdentify(index) },
                     canRemove = medicines.size > 1,
+                    loadPhoto = viewModel::photoBytes,
                 )
             }
 
             Spacer(Modifier.height(Dimens.SpaceSm))
-            SmaTextButton(onClick = viewModel::addMedicine) {
+            SmaTextButton(onClick = { viewModel.openIdentify(null) }) {
                 Icon(Icons.Outlined.Add, contentDescription = null)
                 Spacer(Modifier.width(Dimens.SpaceSm))
                 Text("添加药物")
@@ -170,6 +238,37 @@ fun PlanFormScreen(
         }
     }
 
+    if (identifySheetOpen) {
+        ModalBottomSheet(
+            onDismissRequest = viewModel::dismissIdentify,
+            sheetState = identifySheetState,
+        ) {
+            IdentifySheet(
+                phase = identifyPhase,
+                draft = identifyDraft,
+                editing = identifyTargetIndex != null,
+                onNameChange = viewModel::onIdentifyNameChange,
+                onAppearanceChange = viewModel::onIdentifyAppearanceChange,
+                onCountChange = viewModel::onIdentifyCountChange,
+                onTakePhoto = {
+                    val file = PhotoCapture.newCaptureFile(context)
+                    captureFile = file
+                    takePictureLauncher.launch(PhotoCapture.uriFor(context, file))
+                },
+                onPickPhoto = {
+                    pickMediaLauncher.launch(
+                        PickVisualMediaRequest(
+                            ActivityResultContracts.PickVisualMedia.ImageOnly
+                        )
+                    )
+                },
+                onRetry = viewModel::retryIdentify,
+                onConfirm = viewModel::confirmIdentify,
+                loadPhoto = viewModel::photoBytes,
+            )
+        }
+    }
+
     if (showTimePicker) {
         TimePickerSheet(
             initialTime = time,
@@ -182,63 +281,329 @@ fun PlanFormScreen(
     }
 }
 
+/**
+ * 药物列表里的一行：缩略图 + 药名 + 数量 + 备注 + 外观描述（小字）。
+ *
+ * **外观描述不在这里编辑**——它是 AI 回填的，在「识别药物」子流程里改。
+ * 这里只作小字展示，让人看得见这味药长什么样。
+ */
 @Composable
 private fun MedicineRow(
     medicine: MedicineForm,
     onChange: ((MedicineForm) -> MedicineForm) -> Unit,
     onRemove: () -> Unit,
+    onIdentify: () -> Unit,
     canRemove: Boolean,
+    loadPhoto: suspend (String) -> ByteArray?,
 ) {
-    Column {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth(),
-        ) {
+    val photoBytes by produceState<ByteArray?>(initialValue = null, medicine.photoPath) {
+        value = medicine.photoPath?.let { loadPhoto(it) }
+    }
+    Row(
+        verticalAlignment = Alignment.Top,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        PhotoThumbnail(
+            bytes = photoBytes,
+            hasPhoto = medicine.photoPath != null,
+            onClick = onIdentify,
+        )
+        Spacer(Modifier.width(Dimens.SpaceSm))
+        Column(modifier = Modifier.weight(1f)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                OutlinedTextField(
+                    value = medicine.name,
+                    onValueChange = { value -> onChange { it.copy(name = value) } },
+                    label = { Text("药物名称") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(Dimens.SpaceSm))
+                OutlinedTextField(
+                    value = medicine.count,
+                    onValueChange = { value ->
+                        onChange { it.copy(count = value.filter(Char::isDigit).take(3)) }
+                    },
+                    label = { Text("数量") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.width(96.dp),
+                )
+                if (canRemove) {
+                    IconButton(onClick = onRemove) {
+                        Icon(
+                            Icons.Outlined.Delete,
+                            contentDescription = "删除该药物",
+                            tint = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(Dimens.SpaceSm))
             OutlinedTextField(
-                value = medicine.name,
-                onValueChange = { value -> onChange { it.copy(name = value) } },
-                label = { Text("药物名称") },
+                value = medicine.note,
+                onValueChange = { value -> onChange { it.copy(note = value) } },
+                label = { Text("备注（如：饭后）") },
                 singleLine = true,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.fillMaxWidth(),
             )
-            Spacer(Modifier.width(Dimens.SpaceSm))
-            OutlinedTextField(
-                value = medicine.count,
-                onValueChange = { value ->
-                    onChange { it.copy(count = value.filter(Char::isDigit).take(3)) }
-                },
-                label = { Text("数量") },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                modifier = Modifier.width(96.dp),
+            if (medicine.appearance.isNotBlank()) {
+                Spacer(Modifier.height(Dimens.SpaceXs))
+                Text(
+                    text = medicine.appearance,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            SmaTextButton(onClick = onIdentify) {
+                Icon(Icons.Outlined.PhotoCamera, contentDescription = null)
+                Spacer(Modifier.width(Dimens.SpaceSm))
+                Text(if (medicine.photoPath == null) "拍照识别" else "重新识别")
+            }
+        }
+    }
+}
+
+/**
+ * 参考照片的缩略图；没照片时是一个「拍照」占位。
+ *
+ * 点它就打开「识别药物」子流程。
+ */
+@Composable
+private fun PhotoThumbnail(
+    bytes: ByteArray?,
+    hasPhoto: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val bitmap by produceState<ImageBitmap?>(initialValue = null, bytes) {
+        value = if (bytes == null) null else withContext(Dispatchers.IO) { decodePreviewImage(bytes) }
+    }
+    val current = bitmap
+    Box(
+        modifier = modifier
+            .size(ThumbnailSize)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClickLabel = "拍照识别", onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (current != null) {
+            Image(
+                bitmap = current,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
             )
-            if (canRemove) {
-                IconButton(onClick = onRemove) {
-                    Icon(
-                        Icons.Outlined.Delete,
-                        contentDescription = "删除该药物",
-                        tint = MaterialTheme.colorScheme.error,
+        } else {
+            Icon(
+                imageVector = Icons.Outlined.PhotoCamera,
+                contentDescription = if (hasPhoto) null else "拍照识别",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+/**
+ * 「识别药物」子流程（底部弹层）。
+ *
+ * 四种状态必须分得开：「还没选图」「正在识别」「有结果」「失败」。
+ * **失败时照片还在**——用户可以「手动填写」照样把这一味药加进计划。
+ */
+@Composable
+private fun IdentifySheet(
+    phase: IdentifyPhase,
+    draft: IdentifyDraft,
+    editing: Boolean,
+    onNameChange: (String) -> Unit,
+    onAppearanceChange: (String) -> Unit,
+    onCountChange: (String) -> Unit,
+    onTakePhoto: () -> Unit,
+    onPickPhoto: () -> Unit,
+    onRetry: () -> Unit,
+    onConfirm: () -> Unit,
+    loadPhoto: suspend (String) -> ByteArray?,
+) {
+    val photoBytes by produceState<ByteArray?>(initialValue = null, draft.photoPath) {
+        value = draft.photoPath?.let { loadPhoto(it) }
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(Dimens.FormPadding),
+    ) {
+        Text(
+            text = if (editing) "重新识别药物" else "识别药物",
+            style = MaterialTheme.typography.titleLarge,
+        )
+        Spacer(Modifier.height(Dimens.SpaceMd))
+
+        if (photoBytes != null) {
+            PhotoThumbnail(bytes = photoBytes, hasPhoto = true, onClick = onTakePhoto)
+            Spacer(Modifier.height(Dimens.SpaceMd))
+        }
+
+        when (phase) {
+            is IdentifyPhase.Idle -> {
+                Text(
+                    text = "把药盒或药片拍清楚，系统帮你把药名填好",
+                    style = MaterialTheme.typography.bodyLarge,
+                )
+                Spacer(Modifier.height(Dimens.SpaceLg))
+                SmaButton(
+                    onClick = onTakePhoto,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("拍照")
+                }
+                Spacer(Modifier.height(Dimens.SpaceMd))
+                SmaOutlinedButton(
+                    onClick = onPickPhoto,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("从相册选择")
+                }
+                Spacer(Modifier.height(Dimens.SpaceMd))
+                // 隐私透明告知：照片要发到服务器，不能偷偷发。
+                Text(
+                    text = "照片会发送到服务器识别",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            is IdentifyPhase.Working -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = Dimens.SpaceXl),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(48.dp),
+                        strokeWidth = 4.dp,
+                    )
+                    Spacer(Modifier.height(Dimens.SpaceMd))
+                    Text(
+                        text = "正在识别药物，请稍候…",
+                        style = MaterialTheme.typography.titleMedium,
+                        textAlign = TextAlign.Center,
                     )
                 }
             }
+
+            is IdentifyPhase.Done -> {
+                IdentifyFields(
+                    draft = draft,
+                    onNameChange = onNameChange,
+                    onAppearanceChange = onAppearanceChange,
+                    onCountChange = onCountChange,
+                )
+                Spacer(Modifier.height(Dimens.SpaceLg))
+                SmaButton(
+                    onClick = onConfirm,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(if (editing) "保存修改" else "加入计划")
+                }
+                Spacer(Modifier.height(Dimens.SpaceSm))
+                SmaTextButton(
+                    onClick = onRetry,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("重新识别")
+                }
+            }
+
+            is IdentifyPhase.Failed -> {
+                // 失败提示用后端返回的中文原文，不要自己编。
+                Text(
+                    text = phase.message,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.error,
+                )
+                Spacer(Modifier.height(Dimens.SpaceSm))
+                if (draft.photoPath != null) {
+                    // **照片没丢**：用户可以自己打药名，一样能把这一味药加进计划。
+                    Text(
+                        text = "照片已经存好了，可以直接手写药名",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(Dimens.SpaceSm))
+                    IdentifyFields(
+                        draft = draft,
+                        onNameChange = onNameChange,
+                        onAppearanceChange = onAppearanceChange,
+                        onCountChange = onCountChange,
+                    )
+                    Spacer(Modifier.height(Dimens.SpaceLg))
+                    SmaButton(
+                        onClick = onConfirm,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(if (editing) "保存修改" else "手动填写并加入计划")
+                    }
+                    Spacer(Modifier.height(Dimens.SpaceSm))
+                }
+                SmaOutlinedButton(
+                    onClick = onRetry,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("重试")
+                }
+            }
         }
-        Spacer(Modifier.height(Dimens.SpaceSm))
-        OutlinedTextField(
-            value = medicine.note,
-            onValueChange = { value -> onChange { it.copy(note = value) } },
-            label = { Text("备注（如：饭后）") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Spacer(Modifier.height(Dimens.SpaceSm))
-        // 外观描述：散装药片读不出药名，拍照核对时靠这句人工标注把它和计划对上。
-        OutlinedTextField(
-            value = medicine.appearance,
-            onValueChange = { value -> onChange { it.copy(appearance = value) } },
-            label = { Text("外观描述") },
-            supportingText = { Text("散装药片请写颜色、形状、刻字，例如：白色圆形片") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
+    }
+}
+
+/** 识别结果里可编辑的字段：药名、外观描述、数量、置信度提示。 */
+@Composable
+private fun IdentifyFields(
+    draft: IdentifyDraft,
+    onNameChange: (String) -> Unit,
+    onAppearanceChange: (String) -> Unit,
+    onCountChange: (String) -> Unit,
+) {
+    OutlinedTextField(
+        value = draft.name,
+        onValueChange = onNameChange,
+        label = { Text("药物名称") },
+        // AI 认错了要能改——照片才是核对的基准。
+        supportingText = { Text("AI 认错了可以直接改") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    Spacer(Modifier.height(Dimens.SpaceSm))
+    OutlinedTextField(
+        value = draft.appearance,
+        onValueChange = onAppearanceChange,
+        label = { Text("外观描述") },
+        supportingText = { Text("颜色、形状、刻字；例如：白色圆形片") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    Spacer(Modifier.height(Dimens.SpaceSm))
+    OutlinedTextField(
+        value = draft.count,
+        onValueChange = onCountChange,
+        label = { Text("数量") },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        modifier = Modifier.width(96.dp),
+    )
+    if (draft.confidence > 0.0) {
+        Spacer(Modifier.height(Dimens.SpaceXs))
+        Text(
+            text = "识别置信度 ${(draft.confidence * 100).toInt()}%",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
 }
@@ -284,3 +649,7 @@ private fun TimePickerSheet(
         },
     )
 }
+
+/** 缩略图边长：够看清是哪个药盒就行。 */
+private val ThumbnailSize = 56.dp
+

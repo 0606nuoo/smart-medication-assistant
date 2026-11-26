@@ -56,6 +56,15 @@ data class LocalMedicineEntity(
      * 所以本地的 `schemaVersion` 保持 1 不变。
      */
     val appearance: String? = null,
+    /**
+     * 参考照片：设备本地的相对路径（filesDir/medicine_photos/xxx.jpg）。
+     * null = 这味药没有参考照片。
+     *
+     * ⚠️ **设备本地字段，不进远端镜像**——后端不知道参考照片长什么样。
+     * 所以同步比对时必须忽略它（见 `syncComparable`），否则本地有值、远端恒为 null
+     * → 每轮都判成「远端漂移」→ 每 60 秒推一次 PUT，永远推不完。
+     */
+    val photoPath: String? = null,
 )
 
 /**
@@ -86,4 +95,11 @@ data class LocalRecordEntity(
     val delayMinutes: Int? = null,
     /** 确认时间 `yyyy-MM-dd HH:mm:ss`（用户点了「已服用」的时刻）。 */
     val confirmTime: String? = null,
+    /**
+     * 本次服药是否经过拍照核对。false = 走了例外入口（或老数据）。
+     *
+     * 纯增量字段：老记录解出来是 false——**诚实的默认**
+     * （老版本根本没有核对这回事）。
+     */
+    val verified: Boolean = false,
 )

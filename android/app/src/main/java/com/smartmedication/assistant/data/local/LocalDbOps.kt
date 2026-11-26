@@ -1,6 +1,7 @@
 package com.smartmedication.assistant.data.local
 
 import com.smartmedication.assistant.domain.PlanSyncState
+import com.smartmedication.assistant.domain.RecordOp
 import com.smartmedication.assistant.domain.RecordSyncState
 import com.smartmedication.assistant.domain.TimeFormat
 
@@ -150,6 +151,15 @@ object LocalDbOps {
                         record.copy(
                             localId = existing.localId,
                             syncState = RecordSyncState.PENDING_UPLOAD,
+                            // **verified 只升不降**：要和后端的幂等语义对齐——
+                            // 后端「重复 confirm 不覆盖已有的 verified」。
+                            // 核对通过的记录不能被后来的重复确认抹掉；
+                            // 而 snooze→confirm 时要从 false 变成 true。
+                            verified = if (existing.op == RecordOp.CONFIRM) {
+                                existing.verified
+                            } else {
+                                record.verified
+                            },
                         )
                     } else {
                         it

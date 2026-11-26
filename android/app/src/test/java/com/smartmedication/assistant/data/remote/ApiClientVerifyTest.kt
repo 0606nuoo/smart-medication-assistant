@@ -163,6 +163,71 @@ class ApiClientVerifyTest {
         assertTrue(body.contains("7"))
     }
 
+    @Test
+    fun `参考照片的 part 名带下标`() = runBlocking {
+        enqueue(SUCCESS_BODY)
+
+        client.verifyImage(
+            imageBytes = IMAGE_BYTES,
+            planJson = PLAN_JSON,
+            references = listOf(REFERENCE_0, REFERENCE_1),
+        )
+
+        val body = server.takeRequest().body.readUtf8()
+        // part 名必须带下标，与 plan_json.medicines[i] 一一对应。
+        assertTrue("要有 reference_0 这个 part", body.contains("name=\"reference_0\""))
+        assertTrue("要有 reference_1 这个 part", body.contains("name=\"reference_1\""))
+    }
+
+    @Test
+    fun `没有参考照片的那味药不发那个 part`() = runBlocking {
+        // 后端就是靠「没有 reference_<i> 这个 part」知道那味药没有参考照片的。
+        enqueue(SUCCESS_BODY)
+
+        client.verifyImage(
+            imageBytes = IMAGE_BYTES,
+            planJson = PLAN_JSON,
+            references = listOf(null, REFERENCE_1),
+        )
+
+        val body = server.takeRequest().body.readUtf8()
+        assertFalse(
+            "第 0 味药没有参考照片就不该发 reference_0",
+            body.contains("name=\"reference_0\""),
+        )
+        assertTrue("第 1 味药有参考照片，仍要发 reference_1", body.contains("name=\"reference_1\""))
+    }
+
+    @Test
+    fun `identifyMedicine 的 part 名是 image`() = runBlocking {
+        enqueue(IDENTIFY_SUCCESS_BODY)
+
+        val result = client.identifyMedicine(imageBytes = IMAGE_BYTES)
+
+        assertEquals("阿司匹林肠溶片", result.name)
+        assertEquals("白色圆形片", result.appearance)
+        assertEquals("铝塑板包装", result.description)
+        assertEquals(1, result.count)
+        assertEquals(0.96, result.confidence, 0.0001)
+
+        val request = server.takeRequest()
+        assertEquals("POST", request.method)
+        assertEquals("/ai/identify", request.path)
+        val body = request.body.readUtf8()
+        assertTrue("part 名是 image", body.contains("name=\"image\""))
+        assertTrue("照片内容要在", body.contains("FAKE-JPEG-BYTES"))
+    }
+
+    @Test
+    fun `confirm 带上 verified`() = runBlocking {
+        enqueue("""{"success":true,"message":"确认成功","data":{"plan_id":3,"status":"completed"}}""")
+
+        client.confirm(3, verified = true)
+
+        val body = server.takeRequest().body.readUtf8()
+        assertTrue("请求体要带 verified：$body", body.contains("\"verified\":true"))
+    }
+
     // ---------- 失败路径 ----------
 
     @Test
@@ -249,10 +314,17 @@ class ApiClientVerifyTest {
         /** 假图片字节：只要在请求体里能看见就行。 */
         private val IMAGE_BYTES = "FAKE-JPEG-BYTES".toByteArray()
 
+        /** 假参考照片字节。 */
+        private val REFERENCE_0 = "FAKE-REF-0".toByteArray()
+        private val REFERENCE_1 = "FAKE-REF-1".toByteArray()
+
         private const val PLAN_JSON =
             """{"title":"晚间服药","time":"20:00","medicines":[{"name":"阿司匹林肠溶片","count":1,"appearance":"白色圆形片"}]}"""
 
         private const val SUCCESS_BODY =
             """{"success":true,"message":"核对完成","data":{"matched":true,"detected":[],"differences":[],"result_message":"检测结果与当前服药计划一致","needs_manual_confirmation":false,"plan_source":"plan_json"}}"""
+
+        private const val IDENTIFY_SUCCESS_BODY =
+            """{"success":true,"message":"识别完成","data":{"name":"阿司匹林肠溶片","appearance":"白色圆形片","description":"铝塑板包装","count":1,"confidence":0.96}}"""
     }
 }

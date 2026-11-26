@@ -1,33 +1,28 @@
-"""AI 模块的纯函数测试：比对算法、提示词、配置与识别器切换。
+"""AI 模块的纯函数测试：图对图判定、提示词、配置与识别器切换。
 
-这里不碰网络、不碰数据库，全部离线运行。
+不碰网络、不碰数据库，全部离线运行。
 """
+
 
 import json
 import os
 import unittest
 from unittest.mock import patch
 
-from ai.compare import (
-    APPEARANCE_MATCH_THRESHOLD,
-    LOW_CONFIDENCE_THRESHOLD,
-    NAME_RELATION_IDENTICAL,
-    NAME_RELATION_RELATED,
-    NAME_RELATION_UNRELATED,
-    compare,
-    establishes_identity,
-    name_match_score,
-    name_relation,
-    normalize_appearance,
-    normalize_name,
-)
+from ai.compare import LOW_CONFIDENCE_THRESHOLD, compare
 from ai.config import AiConfig, load_config
 from ai.errors import AiRequestError, AiResponseError, AiUnavailableError
 from ai.mock_recognizer import MockRecognizer
-from ai.prompt import build_prompt
+from ai.prompt import build_compare_prompt, build_identify_prompt
 from ai.recognizer import UnavailableRecognizer, get_recognizer
-from ai.schemas import DetectedItem, PlanMedicine, PlanSnapshot, RecognitionResult
-from ai.vlm_recognizer import VlmRecognizer
+from ai.schemas import (
+    IdentifiedMedicine,
+    MedicineVerdict,
+    PlanMedicine,
+    PlanSnapshot,
+    VerifyJudgement,
+)
+from ai.vlm_recognizer import VlmRecognizer, _image_media_type
 
 
 LOW_CONFIDENCE_SENTENCE = "存在无法可靠识别的药片，请人工确认。"
@@ -42,326 +37,284 @@ def make_plan(*medicines):
     )
 
 
+def verdict(index, is_same_drug, count=1, confidence=0.95, note="", appearance=None):
+    """造一条判定。is_same_drug 是三态：True / False / None（说不准）。"""
+    return MedicineVerdict(
+        index=index,
+        is_same_drug=is_same_drug,
+        count=count,
+        confidence=confidence,
+        note=note,
+        appearance=appearance,
+    )
+
+
+def judgement(*verdicts, references=None, has_extra=False, extra_name=""):
+    """造一次判定结果。references 缺省时用全部 verdict 的下标。
+
+    `has_extra` 缺省是 False，意思是「模型**明确说**没有计划外的药」——
+    这条用例只关心别的维度。要测「模型**没说**」那条路径，就显式传 None。
+    """
+    indices = tuple(v.index for v in verdicts) if references is None else tuple(references)
+    return VerifyJudgement(
+        verdicts=tuple(verdicts),
+        reference_indices=indices,
+        has_extra_medicine=has_extra,
+        extra_name=extra_name,
+    )
+
+
 class CompareTests(unittest.TestCase):
-    def test_matching_plan_is_consistent(self):
+    """图对图核对的规则表，逐条钉住。"""
+
+    def test_全部通过时判一致(self):
         plan = make_plan(
             PlanMedicine("阿司匹林肠溶片", 1),
             PlanMedicine("维生素C片", 2),
         )
-        recognized = RecognitionResult(items=(
-            DetectedItem(name="阿司匹林肠溶片", count=1, confidence=0.96,
-                         source="package"),
-            DetectedItem(name="维生素C片", count=2, confidence=0.93, source="package"),
+        result = compare(plan, judgement(
+            verdict(0, True, count=1),
+            verdict(1, True, count=2),
         ))
 
-        outcome = compare(plan, recognized)
-
-        self.assertTrue(outcome.matched)
-        self.assertEqual(outcome.differences, ())
-        self.assertFalse(outcome.needs_manual_confirmation)
-        self.assertEqual(outcome.result_message, "检测结果与当前服药计划一致")
-        self.assertEqual([item.matched_name for item in outcome.detected],
+        self.assertTrue(result.matched)
+        self.assertEqual(result.differences, ())
+        self.assertFalse(result.needs_manual_confirmation)
+        self.assertEqual(result.result_message, "检测结果与当前服药计划一致")
+        self.assertEqual([item.matched_name for item in result.detected],
                          ["阿司匹林肠溶片", "维生素C片"])
 
-    def test_count_mismatch_is_reported(self):
-        plan = make_plan(PlanMedicine("A类药物", 2))
-        recognized = RecognitionResult(items=(
-            DetectedItem(name="A类药物", count=1, confidence=0.91, source="package"),
+    def test_散装药片也能判一致(self):
+        """新路线下散装药片**可以**判一致——图对图由模型直接判定身份。
+
+        上一版「散装药片路线永远不判一致」的前提（认不出药名 → 无法认定身份）
+        已经不存在了，那套规则整体作废。
+        """
+        plan = make_plan(PlanMedicine("阿司匹林肠溶片", 1, "白色圆形片"))
+        result = compare(plan, judgement(
+            verdict(0, True, count=1, note="颜色形状一致"),
         ))
 
-        outcome = compare(plan, recognized)
+        self.assertTrue(result.matched)
+        self.assertEqual(result.differences, ())
+        self.assertEqual(result.detected[0].matched_name, "阿司匹林肠溶片")
 
-        self.assertFalse(outcome.matched)
-        self.assertEqual(len(outcome.differences), 1)
-        difference = outcome.differences[0]
+    def test_数量不符时给数量不一致(self):
+        plan = make_plan(PlanMedicine("A类药物", 2))
+        result = compare(plan, judgement(verdict(0, True, count=1)))
+
+        self.assertFalse(result.matched)
+        self.assertEqual(len(result.differences), 1)
+        difference = result.differences[0]
         self.assertEqual(difference.name, "A类药物")
         self.assertEqual(difference.expected, 2)
         self.assertEqual(difference.detected, 1)
         self.assertEqual(difference.reason, "count_mismatch")
-        self.assertEqual(outcome.result_message,
-                         "A类药物数量与计划不一致，请重新核对")
+        self.assertEqual(result.result_message,
+                         "「A类药物」数量与计划不一致，请重新核对。")
+        # 没通过就不能填 matched_name——界面靠它画 ✓ 还是 ✗。
+        self.assertIsNone(result.detected[0].matched_name)
 
-    def test_plan_medicine_not_photographed_is_missing(self):
-        plan = make_plan(
-            PlanMedicine("A类药物", 1),
-            PlanMedicine("B类药物", 2),
-        )
-        recognized = RecognitionResult(items=(
-            DetectedItem(name="A类药物", count=1, confidence=0.9, source="package"),
-        ))
+    def test_不是同一种药时算没拍到(self):
+        plan = make_plan(PlanMedicine("A类药物", 1))
+        result = compare(plan, judgement(verdict(0, False, count=0)))
 
-        outcome = compare(plan, recognized)
-
-        self.assertFalse(outcome.matched)
-        self.assertEqual(len(outcome.differences), 1)
-        difference = outcome.differences[0]
-        self.assertEqual(difference.name, "B类药物")
-        self.assertEqual(difference.expected, 2)
+        self.assertFalse(result.matched)
+        self.assertEqual(len(result.differences), 1)
+        difference = result.differences[0]
+        self.assertEqual(difference.name, "A类药物")
+        self.assertEqual(difference.expected, 1)
         self.assertEqual(difference.detected, 0)
         self.assertEqual(difference.reason, "missing")
+        self.assertIsNone(result.detected[0].matched_name)
 
-    def test_detected_medicine_outside_plan_is_extra(self):
+    def test_说不准时只提示人工确认(self):
         plan = make_plan(PlanMedicine("A类药物", 1))
-        recognized = RecognitionResult(items=(
-            DetectedItem(name="A类药物", count=1, confidence=0.9, source="package"),
-            DetectedItem(name="C类药物", count=1, confidence=0.8, source="package"),
+        result = compare(plan, judgement(verdict(0, None, count=0, confidence=0.9)))
+
+        self.assertFalse(result.matched)
+        self.assertTrue(result.needs_manual_confirmation)
+        # **说不准不是「不一致」**：不进 differences。
+        self.assertEqual(result.differences, ())
+        self.assertIn("无法确定参考照片与本次照片是不是同一种药，请人工确认。",
+                      result.result_message)
+        self.assertIsNone(result.detected[0].matched_name)
+
+    def test_置信度不够时不硬判(self):
+        plan = make_plan(PlanMedicine("A类药物", 1))
+        result = compare(plan, judgement(
+            verdict(0, True, count=1, confidence=LOW_CONFIDENCE_THRESHOLD - 0.01),
         ))
 
-        outcome = compare(plan, recognized)
+        self.assertFalse(result.matched)
+        self.assertTrue(result.needs_manual_confirmation)
+        self.assertIn(LOW_CONFIDENCE_SENTENCE, result.result_message)
+        self.assertEqual(result.differences, ())
+        self.assertIsNone(result.detected[0].matched_name)
 
-        self.assertFalse(outcome.matched)
-        self.assertEqual(len(outcome.differences), 1)
-        difference = outcome.differences[0]
-        self.assertEqual(difference.name, "C类药物")
+    def test_低置信度且不是同一种药时也不下不一致的结论(self):
+        plan = make_plan(PlanMedicine("A类药物", 1))
+        result = compare(plan, judgement(
+            verdict(0, False, count=0, confidence=0.3),
+        ))
+
+        self.assertFalse(result.matched)
+        self.assertTrue(result.needs_manual_confirmation)
+        self.assertEqual(result.differences, ())
+        self.assertIn(LOW_CONFIDENCE_SENTENCE, result.result_message)
+
+    def test_没有参考照片的药不参与判定(self):
+        plan = make_plan(
+            PlanMedicine("A类药物", 1),
+            PlanMedicine("B类药物", 1),
+        )
+        # 只有第 0 味有参考照片。
+        result = compare(plan, judgement(
+            verdict(0, True, count=1),
+            references=(0,),
+        ))
+
+        self.assertFalse(result.matched)
+        self.assertTrue(result.needs_manual_confirmation)
+        self.assertIn("计划中的「B类药物」没有参考照片，无法核对，请人工确认。",
+                      result.result_message)
+        self.assertEqual(len(result.detected), 2)
+        self.assertEqual(result.detected[1].count, 0)
+        self.assertIsNone(result.detected[1].matched_name)
+
+    def test_有参考照片但缺判定时转人工确认(self):
+        plan = make_plan(
+            PlanMedicine("A类药物", 1),
+            PlanMedicine("B类药物", 1),
+        )
+        result = compare(plan, judgement(
+            verdict(0, True, count=1),
+            references=(0, 1),
+        ))
+
+        self.assertFalse(result.matched)
+        self.assertTrue(result.needs_manual_confirmation)
+        self.assertIn("计划中的「B类药物」缺少本次的判定结果，无法核对，请人工确认。",
+                      result.result_message)
+
+    def test_照片里有计划外的药(self):
+        plan = make_plan(PlanMedicine("A类药物", 1))
+        result = compare(plan, judgement(
+            verdict(0, True, count=1),
+            has_extra=True,
+            extra_name="益生菌",
+        ))
+
+        self.assertFalse(result.matched)
+        self.assertEqual(len(result.differences), 1)
+        difference = result.differences[0]
+        self.assertEqual(difference.name, "益生菌")
         self.assertEqual(difference.expected, 0)
         self.assertEqual(difference.detected, 1)
         self.assertEqual(difference.reason, "extra")
 
-    def test_low_confidence_item_never_matches(self):
+    def test_没有计划外的药名时用兜底名字(self):
         plan = make_plan(PlanMedicine("A类药物", 1))
-        recognized = RecognitionResult(items=(
-            DetectedItem(name="unknown", count=1, confidence=0.4),
+        result = compare(plan, judgement(
+            verdict(0, True, count=1),
+            has_extra=True,
         ))
 
-        outcome = compare(plan, recognized)
+        self.assertEqual(result.differences[0].name, "计划外的药片")
+        self.assertEqual(result.differences[0].reason, "extra")
 
-        self.assertFalse(outcome.matched)
-        self.assertTrue(outcome.needs_manual_confirmation)
-        self.assertIn(LOW_CONFIDENCE_SENTENCE, outcome.result_message)
-        # 认不出的项不进差异：不能把「认不出」说成「没拍到」。
-        self.assertEqual(outcome.differences, ())
+    def test_模型没说有没有计划外的药时转人工确认(self):
+        """**这个 bug 的钉子**。
 
-    def test_confidence_below_threshold_is_low_confidence(self):
+        模型没给 `has_extra_medicine`（或给的是认不出的值）时，它**从来没说过**
+        「没有多余的药」——它只是没说。
+        当成「没有」就会凭空造出一个「一致」，那是本项目最要防的假保证。
+        """
         plan = make_plan(PlanMedicine("A类药物", 1))
-        recognized = RecognitionResult(items=(
-            DetectedItem(name="A类药物", count=1,
-                         confidence=LOW_CONFIDENCE_THRESHOLD - 0.01,
-                         source="package"),
+        result = compare(plan, judgement(
+            verdict(0, True, count=1),
+            has_extra=None,
         ))
 
-        outcome = compare(plan, recognized)
+        self.assertFalse(result.matched, "模型没说就不能判一致")
+        self.assertTrue(result.needs_manual_confirmation)
+        # **不**下「不一致」的结论：模型没说有，就不能说有。
+        self.assertEqual(result.differences, ())
+        self.assertIn("无法确定照片里有没有计划外的药片，请人工确认。",
+                      result.result_message)
 
-        self.assertFalse(outcome.matched)
-        self.assertTrue(outcome.needs_manual_confirmation)
-        self.assertIn(LOW_CONFIDENCE_SENTENCE, outcome.result_message)
-
-    def test_scattered_pill_matches_by_appearance(self):
-        """散装药片：外观与数量对得上，但**认不出药名**，不能判「一致」。
-
-        外观再像也不能证明它就是这味药（白片长得都差不多），
-        判成一致就是给老人一个假保证。所以配对照旧（好去比数量），
-        但一定要人工确认。
-        """
-        plan = make_plan(
-            PlanMedicine("阿司匹林肠溶片", 1, "白色圆形片，一面刻有字母"),
-        )
-        recognized = RecognitionResult(items=(
-            DetectedItem(name="白色圆形片", count=1, confidence=0.88,
-                         source="appearance", appearance="白色圆形片"),
-        ))
-
-        outcome = compare(plan, recognized)
-
-        # 配上了：能指出这是计划里的哪一味药。
-        self.assertEqual(outcome.detected[0].matched_name, "阿司匹林肠溶片")
-        # 数量一致 → 没有差异。
-        self.assertEqual(outcome.differences, ())
-        # 但身份没认定 → 不能说一致，必须人工确认。
-        self.assertFalse(outcome.matched)
-        self.assertTrue(outcome.needs_manual_confirmation)
-        self.assertIn("认不出药名", outcome.result_message)
-        self.assertIn("请人工确认", outcome.result_message)
-
-    def test_package_route_with_exact_name_can_match(self):
-        """药盒路线：读到药名且完全一致 → 这才认得出身份，可以判一致。"""
-        plan = make_plan(PlanMedicine("阿司匹林肠溶片", 1))
-        recognized = RecognitionResult(items=(
-            DetectedItem(name="阿司匹林肠溶片", count=1, confidence=0.96,
-                         source="package"),
-        ))
-
-        outcome = compare(plan, recognized)
-
-        self.assertTrue(outcome.matched)
-        self.assertFalse(outcome.needs_manual_confirmation)
-        self.assertEqual(outcome.differences, ())
-        self.assertEqual(outcome.result_message, "检测结果与当前服药计划一致")
-
-    def test_missing_appearance_is_not_guessed(self):
-        plan = make_plan(PlanMedicine("阿司匹林肠溶片", 1, ""))
-        recognized = RecognitionResult(items=(
-            DetectedItem(name="白色圆形片", count=1, confidence=0.88,
-                         source="appearance", appearance="白色圆形片"),
-        ))
-
-        outcome = compare(plan, recognized)
-
-        self.assertFalse(outcome.matched)
-        self.assertTrue(outcome.needs_manual_confirmation)
-        self.assertIn("没有填写外观描述", outcome.result_message)
-        # 没填外观描述就不伪造差异。
-        self.assertEqual(outcome.differences, ())
-
-    def test_empty_recognition_asks_for_new_photo(self):
+    def test_明确没有计划外的药时不算差异(self):
         plan = make_plan(PlanMedicine("A类药物", 1))
-
-        outcome = compare(plan, RecognitionResult(items=()))
-
-        self.assertFalse(outcome.matched)
-        self.assertIn("请重新拍照", outcome.result_message)
-        self.assertEqual(len(outcome.differences), 1)
-        self.assertEqual(outcome.differences[0].reason, "missing")
-        self.assertEqual(outcome.differences[0].detected, 0)
-
-    def test_normalization_ignores_spaces_and_case(self):
-        self.assertEqual(normalize_name("  Aspirin   肠溶片 "), "aspirin肠溶片")
-        self.assertEqual(normalize_name("维生素Ｃ片"), "维生素c片")
-        self.assertEqual(normalize_appearance("白色圆形片， 一面刻有字母"),
-                         "白色圆形片一面刻有字母")
-
-        plan = make_plan(PlanMedicine("Aspirin 肠溶片", 1))
-        recognized = RecognitionResult(items=(
-            DetectedItem(name="aspirin肠溶片", count=1, confidence=0.9,
-                         source="package"),
+        result = compare(plan, judgement(
+            verdict(0, True, count=1),
+            has_extra=False,
         ))
-        outcome = compare(plan, recognized)
-        self.assertTrue(outcome.matched)
-        self.assertEqual(name_match_score("Aspirin 肠溶片", "aspirin肠溶片"), 1.0)
 
-    def test_partial_name_is_contained_match(self):
-        """药名只是包含关系（阿司匹林 ⊂ 阿司匹林肠溶片）→ 不能认定身份。
+        self.assertEqual(result.differences, ())
+        self.assertFalse(result.needs_manual_confirmation)
+        self.assertTrue(result.matched)
 
-        这两个是**不同的产品**（肠溶、缓释、规格都可能不同），
-        拿子串包含当身份依据，等于告诉老人「这就是你要吃的药」——
-        假保证比多一句确认危险得多。所以：配对照旧（好去比数量），
-        但必须人工确认。
-        """
-        plan = make_plan(PlanMedicine("阿司匹林肠溶片", 1))
-        recognized = RecognitionResult(items=(
-            DetectedItem(name="阿司匹林", count=1, confidence=0.9, source="package"),
+    def test_明确有计划外的药时给多余差异(self):
+        plan = make_plan(PlanMedicine("A类药物", 1))
+        result = compare(plan, judgement(
+            verdict(0, True, count=1),
+            has_extra=True,
+            extra_name="益生菌",
         ))
-        outcome = compare(plan, recognized)
-        # 配上了，能指出对应计划里的哪一味。
-        self.assertEqual(outcome.detected[0].matched_name, "阿司匹林肠溶片")
-        # 数量一致 → 没有差异。
-        self.assertEqual(outcome.differences, ())
-        # 但身份没认定 → 不能判一致。
-        self.assertFalse(outcome.matched)
-        self.assertTrue(outcome.needs_manual_confirmation)
-        self.assertIn("剂型或规格可能不同", outcome.result_message)
-        self.assertIn("请人工确认", outcome.result_message)
 
-    def test_contained_name_of_different_drug_is_not_identity(self):
-        """同族不同药：阿莫西林 ⊂ 阿莫西林克拉维酸钾——抗生素配伍都不同。"""
-        plan = make_plan(PlanMedicine("阿莫西林克拉维酸钾", 1))
-        recognized = RecognitionResult(items=(
-            DetectedItem(name="阿莫西林", count=1, confidence=0.93, source="package"),
-        ))
-        outcome = compare(plan, recognized)
-        self.assertFalse(outcome.matched)
-        self.assertTrue(outcome.needs_manual_confirmation)
-        self.assertEqual(outcome.differences, ())
+        self.assertFalse(result.matched)
+        self.assertEqual(len(result.differences), 1)
+        self.assertEqual(result.differences[0].reason, "extra")
+        self.assertEqual(result.differences[0].name, "益生菌")
 
-    def test_name_relation_classifies_three_cases(self):
-        self.assertEqual(
-            name_relation("阿司匹林肠溶片", "阿司匹林肠溶片"),
-            NAME_RELATION_IDENTICAL,
-        )
-        # 归一化之后完全相同，也算 identical。
-        self.assertEqual(
-            name_relation(" Aspirin 肠溶片 ", "aspirin肠溶片"),
-            NAME_RELATION_IDENTICAL,
-        )
-        self.assertEqual(
-            name_relation("阿司匹林肠溶片", "阿司匹林"),
-            NAME_RELATION_RELATED,
-        )
-        self.assertEqual(
-            name_relation("阿司匹林", "维生素C片"),
-            NAME_RELATION_UNRELATED,
-        )
+    def test_detected_里是计划里的药名(self):
+        plan = make_plan(PlanMedicine("A类药物", 1))
+        result = compare(plan, judgement(verdict(0, True, count=1)))
 
-    def test_appearance_source_never_establishes_identity(self):
-        """散装药片路线：哪怕名字碰巧与计划里的药名一字不差，也不认定身份。
-
-        散装药片压根没有药名可读，`name` 装的是外观描述。
-        外观描述碰巧等于某个药名是巧合，不能当成「读到了药名」。
-        """
-        medicine = PlanMedicine("白色圆形片", 1)
-        item = DetectedItem(name="白色圆形片", count=1, confidence=0.99,
-                            source="appearance", appearance="白色圆形片")
-        self.assertFalse(establishes_identity(medicine, item))
-
-    def test_package_route_with_exact_name_establishes_identity(self):
-        medicine = PlanMedicine("阿司匹林肠溶片", 1)
-        item = DetectedItem(name="阿司匹林肠溶片", count=1, confidence=0.96,
-                            source="package")
-        self.assertTrue(establishes_identity(medicine, item))
-
-    def test_appearance_similarity_threshold_is_respected(self):
-        # 描述完全对不上时不允许硬判成命中。
-        plan = make_plan(PlanMedicine("阿司匹林肠溶片", 1, "白色圆形片一面刻有字母"))
-        recognized = RecognitionResult(items=(
-            DetectedItem(name="白色片状", count=1, confidence=0.9,
-                         source="appearance", appearance="白色片状"),
-        ))
-        outcome = compare(plan, recognized)
-        self.assertFalse(outcome.matched)
-        self.assertGreater(APPEARANCE_MATCH_THRESHOLD, 0)
+        self.assertEqual(result.detected[0].name, "A类药物")
+        self.assertEqual(result.detected[0].source, "reference")
 
 
-class MockRecognizerTests(unittest.TestCase):
-    def setUp(self):
-        self.plan = make_plan(
+class PromptTests(unittest.TestCase):
+    def test_判定提示词写清了图片顺序(self):
+        prompt = build_compare_prompt(make_plan(
             PlanMedicine("A类药物", 1),
             PlanMedicine("B类药物", 2),
+        ))
+
+        self.assertIn("第一张是**本次要吃的药**的照片", prompt)
+        self.assertIn("A类药物", prompt)
+        self.assertIn("B类药物", prompt)
+        # 参考图的编号必须和图片顺序对得上。
+        self.assertIn("第 1 张参考照片", prompt)
+        self.assertIn("第 2 张参考照片", prompt)
+        self.assertIn("null", prompt)
+        self.assertIn("is_same_drug", prompt)
+
+    def test_识别提示词要求只输出json(self):
+        prompt = build_identify_prompt()
+
+        self.assertIn("只输出 JSON", prompt)
+        self.assertIn("appearance", prompt)
+        self.assertIn("description", prompt)
+        self.assertIn("count", prompt)
+        self.assertIn("confidence", prompt)
+
+    def test_缺参考照片时编号按实际发送的算(self):
+        """第 0 味药没有参考照片时，第 1 张参考照片其实是第 1 味药的。
+
+        编号说错，模型就会把 A 类药的参考图当成 B 类药的——判错药。
+        """
+        prompt = build_compare_prompt(
+            make_plan(
+                PlanMedicine("A类药物", 1),
+                PlanMedicine("B类药物", 2),
+            ),
+            reference_indices=[1],
         )
 
-    def test_echo_mode_is_deterministic(self):
-        recognizer = MockRecognizer("echo")
-        first = recognizer.recognize(b"\x89PNG", self.plan)
-        second = recognizer.recognize(b"\x89PNG", self.plan)
-        self.assertEqual(first, second)
-        self.assertEqual([item.name for item in first.items], ["A类药物", "B类药物"])
-        self.assertEqual([item.count for item in first.items], [1, 2])
-        self.assertEqual([item.confidence for item in first.items], [0.95, 0.95])
-        self.assertEqual([item.source for item in first.items], ["package", "package"])
-
-    def test_short_mode_drops_last_medicine(self):
-        result = MockRecognizer("short").recognize(b"\x89PNG", self.plan)
-        self.assertEqual([item.name for item in result.items], ["A类药物"])
-
-    def test_unknown_mode_returns_low_confidence_item(self):
-        result = MockRecognizer("unknown").recognize(b"\x89PNG", self.plan)
-        self.assertEqual(len(result.items), 1)
-        self.assertEqual(result.items[0].name, "unknown")
-        self.assertLess(result.items[0].confidence, LOW_CONFIDENCE_THRESHOLD)
-
-    def test_empty_image_is_rejected(self):
-        with self.assertRaises(AiRequestError):
-            MockRecognizer("echo").recognize(b"", self.plan)
-
-
-class RecognizerFactoryTests(unittest.TestCase):
-    def test_mock_mode_wins(self):
-        with patch.dict(os.environ, {"SMA_AI_MOCK": "echo", "SMA_AI_API_KEY": "x"}):
-            self.assertIsInstance(get_recognizer(), MockRecognizer)
-
-    def test_api_key_uses_real_recognizer(self):
-        with patch.dict(os.environ, {"SMA_AI_MOCK": "", "SMA_AI_API_KEY": "not-a-real-key"}):
-            recognizer = get_recognizer()
-        self.assertIsInstance(recognizer, VlmRecognizer)
-
-    def test_without_key_recognizer_is_unavailable(self):
-        with patch.dict(os.environ, {"SMA_AI_MOCK": "", "SMA_AI_API_KEY": ""}):
-            recognizer = get_recognizer()
-        self.assertIsInstance(recognizer, UnavailableRecognizer)
-        with self.assertRaises(AiUnavailableError):
-            recognizer.recognize(b"\x89PNG", make_plan(PlanMedicine("A类药物", 1)))
-
-    def test_real_recognizer_never_falls_back_to_mock(self):
-        with self.assertRaises(AiUnavailableError):
-            VlmRecognizer(AiConfig(api_key=""))
+        self.assertIn("第 1 张参考照片对应计划里的「B类药物」（下标 1", prompt)
+        self.assertNotIn("A类药物", prompt)
 
 
 class ConfigTests(unittest.TestCase):
@@ -394,49 +347,130 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.timeout_seconds, 45)
 
 
-class PromptTests(unittest.TestCase):
-    def test_prompt_contains_reference_and_hard_rules(self):
-        prompt = build_prompt(make_plan(
-            PlanMedicine("阿司匹林肠溶片", 1, "白色圆形片"),
-            PlanMedicine("维生素C片", 2, ""),
-        ))
-        self.assertIn("阿司匹林肠溶片", prompt)
-        self.assertIn("白色圆形片", prompt)
-        self.assertIn("package", prompt)
-        self.assertIn("appearance", prompt)
-        self.assertIn("unknown", prompt)
-        self.assertIn('"items"', prompt)
-        self.assertIn("不要输出解释、建议或诊断", prompt)
+class RecognizerFactoryTests(unittest.TestCase):
+    def test_mock_mode_wins(self):
+        with patch.dict(os.environ, {"SMA_AI_MOCK": "echo", "SMA_AI_API_KEY": "x"}):
+            self.assertIsInstance(get_recognizer(), MockRecognizer)
+
+    def test_api_key_uses_real_recognizer(self):
+        with patch.dict(os.environ, {"SMA_AI_MOCK": "", "SMA_AI_API_KEY": "not-a-real-key"}):
+            recognizer = get_recognizer()
+        self.assertIsInstance(recognizer, VlmRecognizer)
+
+    def test_without_key_recognizer_is_unavailable(self):
+        with patch.dict(os.environ, {"SMA_AI_MOCK": "", "SMA_AI_API_KEY": ""}):
+            recognizer = get_recognizer()
+        self.assertIsInstance(recognizer, UnavailableRecognizer)
+        with self.assertRaises(AiUnavailableError):
+            recognizer.identify(b"photo")
+        with self.assertRaises(AiUnavailableError):
+            recognizer.judge(b"photo", [], make_plan(PlanMedicine("A类药物", 1)))
+
+    def test_real_recognizer_never_falls_back_to_mock(self):
+        with self.assertRaises(AiUnavailableError):
+            VlmRecognizer(AiConfig(api_key=""))
+
+
+class MockRecognizerTests(unittest.TestCase):
+    def setUp(self):
+        self.plan = make_plan(
+            PlanMedicine("A类药物", 1),
+            PlanMedicine("B类药物", 2),
+        )
+
+    def test_echo_judge_marks_everything_same(self):
+        result = MockRecognizer("echo").judge(
+            b"photo", [(0, b"a"), (1, b"b")], self.plan
+        )
+
+        self.assertEqual(result.reference_indices, (0, 1))
+        self.assertEqual([v.is_same_drug for v in result.verdicts], [True, True])
+        self.assertEqual([v.count for v in result.verdicts], [1, 2])
+
+    def test_short_mode_drops_last_verdict(self):
+        result = MockRecognizer("short").judge(
+            b"photo", [(0, b"a"), (1, b"b")], self.plan
+        )
+
+        self.assertEqual(len(result.verdicts), 1)
+        self.assertEqual(result.reference_indices, (0, 1))
+
+    def test_unknown_mode_is_unsure(self):
+        result = MockRecognizer("unknown").judge(
+            b"photo", [(0, b"a")], self.plan
+        )
+
+        self.assertEqual([v.is_same_drug for v in result.verdicts], [None])
+        self.assertLess(result.verdicts[0].confidence, LOW_CONFIDENCE_THRESHOLD)
+        # ⚠️ has_extra_medicine 也是三态：unknown 模式给的是 **None**（说不准），
+        # 不是 False（明确没有）——否则又是凭空造出来的「一致」。
+        self.assertIsNone(result.has_extra_medicine)
+
+    def test_extra_mode_reports_extra_medicine(self):
+        """extra 模式：明确说照片里有计划外的药。"""
+        result = MockRecognizer("extra").judge(
+            b"photo", [(0, b"a"), (1, b"b")], self.plan
+        )
+
+        self.assertIs(result.has_extra_medicine, True)
+        self.assertEqual(result.extra_name, "维生素C片")
+        # 其余判定照旧是「同一种药且数量照计划」。
+        self.assertEqual([v.is_same_drug for v in result.verdicts], [True, True])
+
+    def test_echo_mode_says_there_is_no_extra_medicine(self):
+        """echo 模式**明确**没有计划外的药（False，不是 None）。"""
+        result = MockRecognizer("echo").judge(
+            b"photo", [(0, b"a")], self.plan
+        )
+
+        self.assertIs(result.has_extra_medicine, False)
+
+    def test_identify_returns_something_editable(self):
+        identified = MockRecognizer("echo").identify(b"photo")
+
+        self.assertEqual(identified.name, "阿司匹林肠溶片")
+        self.assertTrue(identified.appearance)
+        self.assertGreater(identified.confidence, 0.5)
+
+    def test_empty_image_is_rejected(self):
+        with self.assertRaises(AiRequestError):
+            MockRecognizer("echo").identify(b"")
+        with self.assertRaises(AiRequestError):
+            MockRecognizer("echo").judge(b"", [(0, b"a")], self.plan)
 
 
 class VlmRecognizerTests(unittest.TestCase):
     def setUp(self):
-        self.plan = make_plan(PlanMedicine("阿司匹林肠溶片", 1, "白色圆形片"))
+        self.plan = make_plan(
+            PlanMedicine("A类药物", 1),
+            PlanMedicine("B类药物", 2),
+        )
         self.requests = []
 
-    def transport(self, payload_text):
+    def transport(self, payload):
         """假传输层：记录请求并返回指定内容。"""
         def send(url, headers, body, timeout):
             self.requests.append((url, headers, body, timeout))
-            return json.dumps(payload_text).encode("utf-8")
+            return json.dumps(payload).encode("utf-8")
         return send
 
-    def test_request_shape_and_parsing(self):
+    def test_识别请求的形状与解析(self):
         transport = self.transport({
             "output_text": json.dumps({
-                "items": [{"name": "阿司匹林肠溶片", "count": 1,
-                            "confidence": "0.96", "source": "package",
-                            "appearance": "白色圆形片"}],
+                "name": "阿司匹林肠溶片",
+                "appearance": "白色圆形片",
+                "description": "铝塑板包装",
+                "count": 2,
+                "confidence": "0.96",
             }, ensure_ascii=False),
         })
         recognizer = VlmRecognizer(AiConfig(api_key="test-key"), transport)
 
-        result = recognizer.recognize(b"\xff\xd8photo", self.plan)
+        result = recognizer.identify(b"photo")
 
         url, headers, body, timeout = self.requests[0]
         self.assertEqual(url, "https://api.minimax.cn/v1/responses")
         self.assertEqual(headers["Authorization"], "Bearer test-key")
-        self.assertEqual(timeout, 45)
         payload = json.loads(body.decode("utf-8"))
         self.assertEqual(payload["model"], "MiniMax-M3.1-Flash")
         # reasoning.effort 必须锁 low。
@@ -444,64 +478,149 @@ class VlmRecognizerTests(unittest.TestCase):
         content = payload["input"][0]["content"]
         self.assertEqual(content[0]["type"], "input_text")
         self.assertEqual(content[1]["type"], "input_image")
-        self.assertTrue(content[1]["image_url"].startswith("data:image/jpeg;base64,"))
 
-        self.assertEqual(len(result.items), 1)
-        item = result.items[0]
-        self.assertEqual(item.name, "阿司匹林肠溶片")
-        self.assertEqual(item.count, 1)
+        self.assertEqual(result.name, "阿司匹林肠溶片")
+        self.assertEqual(result.appearance, "白色圆形片")
+        self.assertEqual(result.description, "铝塑板包装")
+        self.assertEqual(result.count, 2)
         # 字符串形式的置信度也要认。
-        self.assertAlmostEqual(item.confidence, 0.96)
-        self.assertEqual(item.source, "package")
-        self.assertEqual(item.appearance, "白色圆形片")
+        self.assertAlmostEqual(result.confidence, 0.96)
 
-    def test_code_fence_and_output_content_fallback(self):
+    def test_判定请求一次带上全部图片(self):
+        transport = self.transport({
+            "output_text": json.dumps({
+                "items": [
+                    {"index": 0, "is_same_drug": True, "count": 1, "confidence": 0.96},
+                    {"index": 1, "is_same_drug": None, "count": 0, "confidence": 0.5},
+                ],
+                "has_extra_medicine": False,
+                "extra_name": "",
+            }, ensure_ascii=False),
+        })
+        recognizer = VlmRecognizer(AiConfig(api_key="test-key"), transport)
+
+        result = recognizer.judge(
+            b"current", [(0, b"ref0"), (1, b"ref1")], self.plan
+        )
+
+        # **一次调用**：当前照片 + 两张参考照片 = 三张图。
+        payload = json.loads(self.requests[0][2].decode("utf-8"))
+        content = payload["input"][0]["content"]
+        images = [part for part in content if part["type"] == "input_image"]
+        self.assertEqual(len(images), 3)
+
+        self.assertEqual(result.reference_indices, (0, 1))
+        self.assertEqual(len(result.verdicts), 2)
+        self.assertIs(result.verdicts[0].is_same_drug, True)
+        # **null 必须保留成 None**，不能当成 False。
+        self.assertIsNone(result.verdicts[1].is_same_drug)
+
+    def test_代码围栏被剥掉(self):
         fenced = (
             "```json\n"
-            "{\"items\": [{\"name\": \"A类药物\", \"count\": 2, "
-            "\"confidence\": 0.9}]}"
-            "\n```"
+            "{\"items\": [{\"index\": 0, \"is_same_drug\": true, \"count\": 1, "
+            "\"confidence\": 0.9}]}\n"
+            "```"
         )
-        payload = {
-            "output": [{"content": [{"type": "output_text", "text": fenced}]}],
-        }
-        recognizer = VlmRecognizer(AiConfig(api_key="test-key"),
-                                   self.transport(payload))
+        transport = self.transport({"output_text": fenced})
+        recognizer = VlmRecognizer(AiConfig(api_key="test-key"), transport)
 
-        result = recognizer.recognize(b"photo", self.plan)
+        result = recognizer.judge(b"current", [(0, b"ref0")], self.plan)
 
-        self.assertEqual(len(result.items), 1)
-        self.assertEqual(result.items[0].name, "A类药物")
-        self.assertEqual(result.items[0].count, 2)
+        self.assertEqual(len(result.verdicts), 1)
+        self.assertIs(result.verdicts[0].is_same_drug, True)
 
-    def test_missing_confidence_is_treated_as_zero(self):
-        payload = {"output_text": json.dumps(
-            {"items": [{"name": "A类药物", "count": 1}]}, ensure_ascii=False
-        )}
-        recognizer = VlmRecognizer(AiConfig(api_key="test-key"),
-                                   self.transport(payload))
+    def test_缺字段当零分(self):
+        transport = self.transport({
+            "output_text": json.dumps({"items": [{"index": 0}]}, ensure_ascii=False),
+        })
+        recognizer = VlmRecognizer(AiConfig(api_key="test-key"), transport)
 
-        result = recognizer.recognize(b"photo", self.plan)
+        result = recognizer.judge(b"current", [(0, b"ref0")], self.plan)
 
-        self.assertEqual(result.items[0].confidence, 0.0)
+        self.assertEqual(result.verdicts[0].confidence, 0.0)
+        # 缺 is_same_drug → 说不准（None），不是 False。
+        self.assertIsNone(result.verdicts[0].is_same_drug)
 
-    def test_unparsable_response_raises(self):
+    def test_模型没给有没有计划外的药时是说不准(self):
+        """**这个 bug 的钉子**（解析侧）。
+
+        模型**漏掉** `has_extra_medicine` 字段时，解析结果必须是 None（说不准），
+        **不能**是 False（明确没有）——后者会凭空造出一个「一致」。
+        """
+        transport = self.transport({
+            "output_text": json.dumps({
+                "items": [
+                    {"index": 0, "is_same_drug": True, "count": 1, "confidence": 0.96},
+                ],
+                # **故意不给** has_extra_medicine。
+            }, ensure_ascii=False),
+        })
+        recognizer = VlmRecognizer(AiConfig(api_key="test-key"), transport)
+
+        result = recognizer.judge(b"current", [(0, b"ref0")], self.plan)
+
+        self.assertIsNone(result.has_extra_medicine)
+
+    def test_有没有计划外的药只认明确的值(self):
+        """只认明确的 true/false；「maybe」这类认不出的、以及数字，一律当 None。
+
+        ⚠️ 数字不算 bool：模型返回 1 说明它没按格式来，
+        不该由我们替它猜成 True——猜错了就是一句假保证。
+        """
+        def parse(value_marker):
+            payload = {
+                "items": [
+                    {"index": 0, "is_same_drug": True, "count": 1, "confidence": 0.96},
+                ],
+                "has_extra_medicine": value_marker,
+            }
+            transport = self.transport({
+                "output_text": json.dumps(payload, ensure_ascii=False),
+            })
+            recognizer = VlmRecognizer(AiConfig(api_key="test-key"), transport)
+            return recognizer.judge(b"current", [(0, b"ref0")], self.plan)
+
+        self.assertIs(parse(True).has_extra_medicine, True)
+        self.assertIs(parse(False).has_extra_medicine, False)
+        # 字符串形式也认。
+        self.assertIs(parse("true").has_extra_medicine, True)
+        self.assertIs(parse("false").has_extra_medicine, False)
+        # 认不出 → None。
+        self.assertIsNone(parse("maybe").has_extra_medicine)
+        self.assertIsNone(parse("").has_extra_medicine)
+        # 数字不算 bool。
+        self.assertIsNone(parse(1).has_extra_medicine)
+        self.assertIsNone(parse(0).has_extra_medicine)
+
+    def test_解析失败抛异常(self):
         recognizer = VlmRecognizer(AiConfig(api_key="test-key"),
                                    self.transport({"output_text": "不是 JSON"}))
         with self.assertRaises(AiResponseError):
-            recognizer.recognize(b"photo", self.plan)
+            recognizer.judge(b"current", [(0, b"ref0")], self.plan)
 
-    def test_missing_output_raises(self):
+    def test_缺输出抛异常(self):
         recognizer = VlmRecognizer(AiConfig(api_key="test-key"),
                                    self.transport({"nothing": "here"}))
         with self.assertRaises(AiResponseError):
-            recognizer.recognize(b"photo", self.plan)
+            recognizer.identify(b"photo")
 
-    def test_empty_image_is_rejected(self):
+    def test_图片类型按魔数判断(self):
+        """data URI 里的类型必须是真的——写死 JPEG 会让模型按 JPEG 去解 PNG。"""
+        self.assertEqual("image/jpeg", _image_media_type(b"\xff\xd8\xff\xe0photo"))
+        self.assertEqual("image/png", _image_media_type(b"\x89PNG\r\n\x1a\nphoto"))
+        self.assertEqual("image/gif", _image_media_type(b"GIF89aphoto"))
+        self.assertEqual("image/webp", _image_media_type(b"RIFF\x00\x00\x00\x00WEBPVP8 "))
+        # 认不出来就当 JPEG（客户端压缩出来的就是 JPEG）
+        self.assertEqual("image/jpeg", _image_media_type(b"not-an-image"))
+
+    def test_空图片被拒(self):
         recognizer = VlmRecognizer(AiConfig(api_key="test-key"),
                                    self.transport({"output_text": "{}"}))
         with self.assertRaises(AiRequestError):
-            recognizer.recognize(b"", self.plan)
+            recognizer.identify(b"")
+        with self.assertRaises(AiRequestError):
+            recognizer.judge(b"", [(0, b"ref0")], self.plan)
 
 
 if __name__ == "__main__":

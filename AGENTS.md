@@ -48,7 +48,8 @@
 python3 -m venv .venv && .venv/bin/python -m pip install -r backend/requirements.txt
 ```
 
-其中 `python-multipart` 是 `POST /verify-image`（multipart 上传）的**硬依赖**——
+其中 `python-multipart` 是 `POST /ai/identify` 与 `POST /verify-image`
+（multipart 上传）的**硬依赖**——
 starlette 的 `request.form()` 本身也要它，不只是 `UploadFile`。
 
 启动后端开发服务器：
@@ -224,7 +225,7 @@ cd android
   与 `legacy/flutter-app/android` 相同的已验证组合。AGP 会提示可以迁移到内置 Kotlin，
   那次迁移会连带改 DSL 风格，别顺手改。
 
-拍照核对（`POST /verify-image`）这一条链路，客户端这边还有这些坑：
+拍照核对（`POST /ai/identify` + `POST /verify-image`）这一条链路，客户端这边还有这些坑：
 
 - **上传走 multipart，`ApiClient` 的 `envelopeData` 加了 `requestBody` 参数**——
   JSON 分支的表达式保持 `requestBody ?: (body ?: JsonNull).toString().toRequestBody(...)`，
@@ -256,18 +257,44 @@ cd android
   「没有识别到药片」只在服务端**确实返回空结果**时才出现。
 - **失败时保留已拍的照片**：`retry()` 用同一张重传，
   别让老人为了网络抖一下就重新摆药、重拍一遍。
-- **这一页绝不写数据**：核对结果不回写服药计划、不写服药记录。
-  代码里禁止出现 `recordRepository.confirm` / `planRepository.updatePlan` 调用。
+- **核对页只写服药记录，绝不改服药计划**：新流程正是要让核对页写记录——
+  核对通过才写（`verified=true`），例外入口走完写 `verified=false`（未核对）。
+  但 `planRepository.updatePlan` **仍然禁止出现**——核对结果不回写计划，
+  更不自动决定该吃什么药。
 - **计划药品的「外观描述」（`appearance`）是可选字段，但它的同步有个坑**：
-  `Reconciler.sameContent` 比的是 `local.medicines == remote.medicines`（data class 等值），
+  `Reconciler.sameContent` 比的是 `local.medicines == remote.medicines`（data class 等值，
+  **两边都过了 `syncComparable()` 投影**——投影只抹掉设备本地的 `photoPath`，
+  `appearance` 是远端也有的字段，**照常参与比对**），
   所以**远端快照的映射必须带上 `appearance`**
   （`SyncEngine.fetchRemotePlans` 里那处 `LocalMedicineEntity(...)`）。
   漏了的话远端恒为 null、本地有值 → 每轮同步都判成「远端漂移」→
   转 `PENDING_UPDATE` → **每 60 秒推一次 PUT，永远推不完**，
   「待同步」计数也永远挂着。`LocalMedicineEntity` 全仓库只有两处构造点，两处都要改。
+  ⚠️ **凡是「只有本机有、远端镜像里没有」的字段，都得进 `syncComparable()` 投影**——
+  这正是 `photoPath` 的处理方式（见上面「参考照片只在本机」那条）。
 - **`plan_json` 里的 `appearance` 没填时传空字符串，绝不传 null**：
   后端把它声明成 `str`，传 null 会让 pydantic 校验失败，
   整个请求被回成「计划信息格式不正确」。
+- **参考照片存 `filesDir`（不是 `cacheDir`）**：系统会清 cacheDir，
+  参考图丢了就再也核不了——它是核对的基准，不是临时文件。
+- **参考照片只在本机，不进远端镜像**：后端不知道参考照片长什么样，
+  同步时也**不要**把它推上去。所以客户端对账时必须用**投影**忽略它，
+  否则本地多出来的参考图会被当成「远端漂移」，转成 `PENDING_UPDATE`，
+  每轮同步都推一次 PUT，推不完。
+- **参考照片绝不 base64 进本地库 JSON**：本地库是单 key JSON，
+  每次 mutate 都全量重写——一张照片几百 KB 塞进去，
+  而且会把整张照片混进可能被记进日志的健康数据。存路径，读取时现读文件。
+- **识别与核对是两个端点、两件事**：识别读药名（`POST /ai/identify`，
+  建计划时用），核对比图（`POST /verify-image`，服用前用）。
+  别把两者混成一个——**必填的是照片，不是「AI 识别成功」**：
+  AI 挂了用户手打药名照样能建计划，而识别出的药名**允许改**。
+- **multipart 里靠顺序对应参考图与药品是错的**：part 名必须带下标
+  `reference_<i>`，与 `plan_json.medicines[i]` 一一对应。
+  靠先后顺序一旦错位，就会拿 A 药的参考图去比 B 药——**比对错药**。
+  某味药没有参考照片就**不要发那个 part**（后端据此判「无法核对」）。
+- **`is_same_drug` 是三态**（true / false / **null**）：null 是「说不准」，
+  只提示人工确认，**不下「不一致」的结论**。
+  把 null 当成 false 就是硬判——老人会以为药不对，而其实只是 AI 没把握。
 
 ### 后端
 
@@ -292,9 +319,10 @@ cd android
 - **测试启动真实 uvicorn 服务器**（端口 0，系统分配），通过 `urllib.request` 发 HTTP 请求。
   **不是** `fastapi.testclient.TestClient`。
 
-AI 药片核对（`POST /verify-image`）还有这些坑：
+AI 识别药物与药片核对（`POST /ai/identify` + `POST /verify-image`）还有这些坑：
 
-- **新增端点 `POST /verify-image` 用 multipart/form-data**：`python-multipart` 是**硬依赖**——
+- **两个端点 `POST /ai/identify` 与 `POST /verify-image` 都用 multipart/form-data**：
+  `python-multipart` 是**硬依赖**——
   starlette 的 `request.form()` 本身也要它，不只是 `UploadFile`；
   `starlette` 与 `fastapi` 都要求 `python-multipart>=0.0.18`。
 - **Starlette 的 `max_part_size` 默认 1MB，手机照片必超。** FastAPI 的 `File()` / `Form()`
@@ -308,27 +336,40 @@ AI 药片核对（`POST /verify-image`）还有这些坑：
   `SMA_AI_BASE_URL`（默认 `https://api.minimax.cn/v1`）、`SMA_AI_API_KEY`（**空 = 未配置**，
   此时返回业务失败「AI 识别服务未配置」，**绝不能退化成 mock**）、`SMA_AI_MODEL`
   （默认 `MiniMax-M3.1-Flash`）、`SMA_AI_TIMEOUT_SECONDS`（默认 45）、
-  `SMA_AI_MOCK`（`echo`/`short`/`unknown`，**测试专用**，非空时强制走假实现）。
+  `SMA_AI_MOCK`（`echo`/`different`/`mismatch`/`short`/`unknown`，**测试专用**，
+  非空时强制走假实现）。
   **API key 绝不进仓库**，异常消息里也不许带 key。
 - **调模型用标准库 `urllib.request`**，不引入 httpx/requests——仓库的依赖清单里本来就没有它们。
-- **低置信度不许硬判**：置信度低于阈值（0.60）或识别项名字是 `unknown` 时，
+- **低置信度不许硬判**：置信度低于阈值（0.60）时，
   `matched` 必须为 false、`needs_manual_confirmation` 必须为 true、
   文案必须含「存在无法可靠识别的药片，请人工确认。」，且该项**不进 `differences`**。
   宁可要人工确认，也不能给一个错误的「一致」结论。
-- **药名不能用「子串包含」当身份依据**：「阿司匹林」⊂「阿司匹林肠溶片」是**不同的产品**
-  （剂型、规格都可能不同），「阿莫西林」⊂「阿莫西林克拉维酸钾」是**不同的抗生素配伍**。
-  子串包含只能用来**配对**（好去比数量），不能用来认定身份——
-  拿前缀相同当身份依据，等于告诉老人「这些就是你要吃的药」，那是**假保证**。
-- **散装药片路线永远不能判「一致」**：`source == "appearance"` 时模型压根没读到药名，
-  外观再像也不能证明它就是这味药（白片长得都差不多）。散装路线最多只能核**数量**，
-  身份一律交给人工确认。判成一致就是给老人一个假保证——
-  **假保证比多一句确认危险得多**。
+- **身份认定只看「图对图」的判定**：`ai/compare.py` 里唯一的身份依据是
+  模型对「参考照片与本次照片是不是同一种药」的回答（`is_same_drug`）加足够的置信度。
+  **不再比对药名文字**——上一版的「子串包含只用来配对」「散装药片永远不判一致」
+  那套规则已随旧路线整体作废：照片才是证据，文字只是描述。
+- **`is_same_drug` 是三态**（true / false / **null**）：null 是「说不准」，
+  只提示人工确认，**不下「不一致」的结论**，也**不进 `differences`**。
+  把 null 当成 false 就是硬判——老人会以为药不对，而其实只是 AI 没把握。
+  类型上必须真的区分开，不许用 `0`/`1`/`""` 之类的假值代替。
+- **参考照片与药品靠 part 名对应，不靠 multipart 顺序**：
+  part 名必须带下标 `reference_<i>`，与 `plan_json.medicines[i]` 一一对应。
+  靠先后顺序一旦错位，就会拿 A 药的参考图去比 B 药——**比对错药**。
+  某味药没有参考照片就**不要发那个 part**，后端据此判「无法核对」。
+- **核对只调一次模型**：当前照片 + 全部参考照片一起发，
+  不要每味药调一次——N+1 次调用会让核对页等上一分钟。
+- **`records.verified` 默认 0，重复 confirm 不覆盖已有的 `verified`**：
+  `verified` 记「本次服药是否经过拍照核对」，没核对过就是没核对过——不猜。
+  重复 confirm 走的是幂等分支（直接返回已有记录），**不覆盖**它原来的 `verified`；
+  snooze 新建的待完成记录 `verified = 0`（还没确认服用，谈不上核对过）。
 - **日志里不许出现计划内容、识别结果、图片字节**——那些是健康数据。
 
 ### 仓库
 
 - **`ai/` 是 AI 识别模块的 Python 包**，内含 mock 与云端两种识别实现：
   mock 供测试用（`SMA_AI_MOCK`），云端实现走环境变量里的配置。
+  它有**两个**能力：`identify()`（建计划时识别药名与外观）与
+  `judge()`（核对时判定参考照片与本次照片是不是同一种药）。
 - **没有 CI 配置、没有 pre-commit、没有 lint/format 工具配置**——不要假设存在这些。
 - **没有远程子模块、`.env` 示例、Dockerfile**——本地开发就是直接 `pip install` + `uvicorn`。
 
@@ -405,14 +446,23 @@ AI 药片核对（`POST /verify-image`）还有这些坑：
 - 拍照核对之后新增的测试：
   - 后端 `backend/tests/test_ai.py` — AI 模块的**纯函数**用例（比对算法、提示词、
     配置读取、识别器切换、VLM 线格式与容错解析）。不碰网络不碰数据库。
-    `backend/tests/test_api.py` 里另有 12 条 `/verify-image` 接口用例，
+    `backend/tests/test_api.py` 里另有 `/ai/identify` 与 `/verify-image` 的接口用例，
     其中依赖 multipart 解析的那些带 `skipUnless` 护栏——**没装 `python-multipart`
     时会跳过而不是失败**（装上就全绿）。
-  - 客户端 `ApiClientVerifyTest` — multipart 请求形状与全部失败路径。
+  - 客户端 `ApiClientVerifyTest` — multipart 请求形状与全部失败路径
+    （含 **`reference_<i>` 的 part 名与下标对应**）。
   - 客户端 `VerifyRepositoryTest` — 计划快照 JSON（`appearance` 空值传 `""` 不传 null）。
   - 客户端 `ImageCompressorTest` — 压缩策略的**纯函数**部分（质量降级、缩边下限）。
+  - 客户端 `MedicinePhotoStoreTest` — 参考照片仓库的**纯逻辑**部分
+    （相对路径拼接、**路径穿越防护**）。
+  - 客户端 `PlanFormViewModelTest` — 建计划表单的校验与识别流程
+    （**照片必填**、**AI 识别成功不是必填**、识别失败时**照片不丢**）。
+  - 客户端 `VerifyImageViewModelTest` — `confirmTaken()` 在**核对没通过时拒绝执行**。
+  - 客户端 `RecordsFoldTest` — 折叠同日同刻记录时**未核对优先**。
   - `ReconcilerTest` 里有三条用例专门钉住「`appearance` 必须跟着远端快照一起回来」
-    ——漏了映射就是每轮同步推一次 PUT 的无限循环。
+    ——漏了映射就是每轮同步推一次 PUT 的无限循环；
+    另有几条钉住「**本地有 `photoPath`、远端没有时不得判成内容不同**」
+    （`syncComparable()` 投影的钉子）。
 - 仪器测试（`androidTest/`）需要模拟器，默认不在单元测试里跑。
 
 ## 修改前先看

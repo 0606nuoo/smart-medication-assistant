@@ -5,11 +5,16 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import com.smartmedication.assistant.alarm.ReminderScheduler
 import com.smartmedication.assistant.alarm.ReminderSync
+import com.smartmedication.assistant.alarm.PlanSnapshot
 import com.smartmedication.assistant.data.local.LocalStore
+import com.smartmedication.assistant.data.media.MedicinePhotoStore
+import com.smartmedication.assistant.data.media.ContentResolverPhotoBytesReader
 import com.smartmedication.assistant.data.media.PhotoBytesReader
 import com.smartmedication.assistant.data.prefs.SettingsStore
 import com.smartmedication.assistant.data.remote.ApiClient
 import com.smartmedication.assistant.data.repo.PlanRepository
+import com.smartmedication.assistant.data.repo.ApiIdentifyRepository
+import com.smartmedication.assistant.data.repo.IdentifyRepository
 import com.smartmedication.assistant.data.repo.RecordRepository
 import com.smartmedication.assistant.data.repo.RecordsRepository
 import com.smartmedication.assistant.data.repo.VerifyRepository
@@ -21,6 +26,8 @@ import com.smartmedication.assistant.ui.records.RecordsViewModel
 import com.smartmedication.assistant.ui.reminder.ReminderViewModel
 import com.smartmedication.assistant.ui.settings.SettingsViewModel
 import com.smartmedication.assistant.ui.verify.VerifyImageViewModel
+import com.smartmedication.assistant.ui.verify.MedicationCompleter
+import com.smartmedication.assistant.domain.model.LocalPlan
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -72,12 +79,25 @@ class AppContainer(context: Context) {
         RecordRepository(localStore) { syncEngine.requestSync() }
 
     /**
+     * 参考照片的文件仓库。
+     *
+     * **一个存储一个主人**：只在容器里创建，界面不要自己 new。
+     * 存 `filesDir/medicine_photos/`（不是 cacheDir——系统会清 cacheDir，
+     * 参考图丢了就再也核不了）。
+     */
+    val medicinePhotoStore: MedicinePhotoStore = MedicinePhotoStore(appContext)
+
+    /**
      * 拍照核对。
      *
      * 复用**同一个** [apiClient]：另建一个就是两套连接池，
      * 上传超时与关闭也得分两处管。
+     *
+     * ⚠️ 必须声明在 [medicinePhotoStore] **之后**——Kotlin 的属性按声明顺序初始化，
+     * 写在前面会注入到还没初始化的对象（null）。
      */
-    val verifyRepository: VerifyRepository = VerifyRepository(planRepository, apiClient)
+    val verifyRepository: VerifyRepository =
+        VerifyRepository(planRepository, apiClient, medicinePhotoStore)
 
     /**
      * 读照片字节。
@@ -85,7 +105,15 @@ class AppContainer(context: Context) {
      * **由容器创建**：ContentResolver 要 Context，
      * 界面层不许自己 new 一个（那就把"谁持有 Context"搞乱了）。
      */
-    val photoBytesReader: PhotoBytesReader = PhotoBytesReader(appContext.contentResolver)
+    val photoBytesReader: PhotoBytesReader =
+        ContentResolverPhotoBytesReader(appContext.contentResolver)
+
+    /**
+     * AI 识别药物（**建计划时**用）。
+     *
+     * 与拍照核对是**两件事、两个端点**——别把两者混成一个。
+     */
+    val identifyRepository: IdentifyRepository = ApiIdentifyRepository(apiClient)
 
     /**
      * 应用级提示条的消息通道。
@@ -151,7 +179,12 @@ class SmaViewModelFactory(private val container: AppContainer) : ViewModelProvid
             PlanListViewModel(container.planRepository)
 
         modelClass.isAssignableFrom(PlanFormViewModel::class.java) ->
-            PlanFormViewModel(container.planRepository)
+            PlanFormViewModel(
+                repository = container.planRepository,
+                identifyRepository = container.identifyRepository,
+                photoReader = container.photoBytesReader,
+                photoStore = container.medicinePhotoStore,
+            )
 
         modelClass.isAssignableFrom(ReminderViewModel::class.java) ->
             ReminderViewModel(
@@ -159,6 +192,7 @@ class SmaViewModelFactory(private val container: AppContainer) : ViewModelProvid
                 recordRepository = container.recordRepository,
                 scheduler = container.reminderScheduler,
                 store = container.settingsStore,
+                records = container.localStore.records,
             )
 
         modelClass.isAssignableFrom(SettingsViewModel::class.java) ->
@@ -171,11 +205,39 @@ class SmaViewModelFactory(private val container: AppContainer) : ViewModelProvid
 
         modelClass.isAssignableFrom(VerifyImageViewModel::class.java) ->
             VerifyImageViewModel(
-                plans = container.planRepository,
+                planProvider = container.planRepository::plan,
                 verifyRepository = container.verifyRepository,
                 photoReader = container.photoBytesReader,
+                completer = AppMedicationCompleter(
+                    container.recordRepository,
+                    container.reminderScheduler,
+                ),
+                photoStore = container.medicinePhotoStore,
             )
 
         else -> throw IllegalArgumentException("未知的 ViewModel：${modelClass.name}")
     } as T
+}
+
+/**
+ * 把真的记录仓库与闹钟调度器适配成核对页要的那个窄接口。
+ *
+ * **一个存储一个主人**：这两个对象都只在 [AppContainer] 里创建。
+ */
+private class AppMedicationCompleter(
+    private val records: RecordRepository,
+    private val scheduler: ReminderScheduler,
+) : MedicationCompleter {
+
+    override suspend fun confirm(
+        plan: LocalPlan,
+        verified: Boolean,
+    ) {
+        records.confirm(plan, verified = verified)
+    }
+
+    override fun cancelSnooze(planLocalId: Long) = scheduler.cancelSnooze(planLocalId)
+
+    override suspend fun markHandledToday(plan: PlanSnapshot) =
+        scheduler.markHandledToday(plan)
 }

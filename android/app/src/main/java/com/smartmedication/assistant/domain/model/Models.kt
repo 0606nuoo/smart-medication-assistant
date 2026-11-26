@@ -42,6 +42,8 @@ data class DoseRecord(
     /** 计划名称快照；null = 计划已删且快照取不回来。 */
     val title: String?,
     val status: DoseStatus,
+    /** 本次服药是否经过拍照核对。老记录（老后端）没有这个字段 → false。 */
+    val verified: Boolean = false,
 )
 
 /** 远端的一组记录（按日期）。 */

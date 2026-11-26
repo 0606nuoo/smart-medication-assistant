@@ -1,6 +1,7 @@
 package com.smartmedication.assistant.data.repo
 
 import com.smartmedication.assistant.data.media.CompressedImage
+import com.smartmedication.assistant.data.media.MedicinePhotoStore
 import com.smartmedication.assistant.data.remote.ApiClient
 import com.smartmedication.assistant.data.remote.PlanMedicinePayload
 import com.smartmedication.assistant.data.remote.PlanSnapshotPayload
@@ -19,6 +20,8 @@ import kotlinx.serialization.json.Json
  */
 class VerifyRepository(
     private val api: ApiClient,
+    /** 参考照片的文件仓库（只在本机，不进远端镜像）。 */
+    private val photoStore: MedicinePhotoStore,
     /**
      * 按本地 id 找计划。
      *
@@ -33,7 +36,11 @@ class VerifyRepository(
      *
      * 计划以**本机**为准——所以查的是本地库，不是后端。
      */
-    constructor(plans: PlanRepository, api: ApiClient) : this(api, plans::plan)
+    constructor(
+        plans: PlanRepository,
+        api: ApiClient,
+        photoStore: MedicinePhotoStore,
+    ) : this(api, photoStore, plans::plan)
 
     /**
      * 计划快照 JSON——multipart 里 `plan_json` 字段的内容。
@@ -68,17 +75,48 @@ class VerifyRepository(
      *
      * 远端 id 一并带上（后端优先用计划快照，远端 id 只是兜底，查不到也不报错）。
      */
-    suspend fun verify(plan: LocalPlan, image: CompressedImage): VerifyResult {
+    suspend fun verify(plan: LocalPlan, image: CompressedImage): VerifyResult =
+        verify(plan, image, loadReferences(plan))
+
+    /**
+     * 上传照片并核对，参考照片由调用方给。
+     *
+     * [references] 的**下标就是 `plan.medicines` 的下标**，null = 那味药没有参考照片。
+     * 绝不能压缩掉空缺——那会让后端拿别的药的参考图去比（比对错药，且是静默的）。
+     */
+    suspend fun verify(
+        plan: LocalPlan,
+        image: CompressedImage,
+        references: List<ByteArray?>,
+    ): VerifyResult {
         val result = api.verifyImage(
             imageBytes = image.bytes,
             imageFileName = IMAGE_FILE_NAME,
             imageMediaType = image.mimeType,
             planJson = planJson(plan),
             planId = plan.remoteId,
+            references = references,
         )
         return result.toDomain()
     }
 
+    /**
+     * 按计划里的顺序读出各味药的参考照片。
+     *
+     * **读不到（文件没了）就当没有参考照片**（null），不抛异常打断整次核对——
+     * 后端会把那味药判成「无法核对，请人工确认」。
+     */
+    private suspend fun loadReferences(plan: LocalPlan): List<ByteArray?> =
+        plan.medicines.map { medicine ->
+            val path = medicine.photoPath ?: return@map null
+            photoStore.read(path)
+        }
+
+    /**
+     * 识别一张照片里的药物（**建计划时**用）。
+     *
+     * 识别只是替用户省打字——认出来的药名可能错，界面必须允许用户改。
+     */
     companion object {
         private const val IMAGE_FILE_NAME = "medication.jpg"
 

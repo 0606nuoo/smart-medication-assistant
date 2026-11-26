@@ -306,6 +306,89 @@ class ReconcilerTest {
         assertNull(adopted.single().remoteId)
     }
 
+    @Test
+    fun `本地有参考照片而远端没有 判成内容相同 不产生更新`() {
+        // 参考照片**只在本机**，后端不知道它 → 远端恒为 null。
+        // 少了这一条：本地有 photoPath、远端没有 → 每轮都判成「远端漂移」
+        // → 转 PENDING_UPDATE → 每 60 秒推一次 PUT，永远推不完，
+        // 「待同步」计数也永远挂着。
+        val local = localPlan(
+            remoteId = 7,
+            syncState = PlanSyncState.SYNCED,
+            medicines = listOf(
+                LocalMedicineEntity("阿司匹林", 1, null, null, "medicine_photos/a.jpg"),
+            ),
+        )
+        val remote = remotePlan(
+            medicines = listOf(LocalMedicineEntity("阿司匹林", 1, null, null, null)),
+        )
+
+        assertTrue(Reconciler.sameContent(local, remote))
+
+        val result = Reconciler.reconcile(listOf(local), listOf(remote))
+
+        assertTrue("内容一样就不该再推一次", result.ops.isEmpty())
+    }
+
+    @Test
+    fun `本地有参考照片时也能认领远端计划`() {
+        val adopted = Reconciler.adoptMatchingRemote(
+            listOf(
+                localPlan(
+                    remoteId = null,
+                    syncState = PlanSyncState.PENDING_CREATE,
+                    medicines = listOf(
+                        LocalMedicineEntity("阿司匹林", 1, null, null, "medicine_photos/a.jpg"),
+                    ),
+                )
+            ),
+            listOf(
+                remotePlan(
+                    remoteId = 7,
+                    medicines = listOf(LocalMedicineEntity("阿司匹林", 1, null, null, null)),
+                )
+            ),
+        )
+
+        assertEquals(7, adopted.single().remoteId)
+        assertEquals(
+            "认领不能把本地的参考照片弄丢",
+            "medicine_photos/a.jpg",
+            adopted.single().medicines.single().photoPath,
+        )
+    }
+
+    @Test
+    fun `远端赢的时候本地的参考照片不能丢`() {
+        // 远端不知道参考照片，直接覆盖 = 参考照片消失 = 这味药再也核不了。
+        val result = Reconciler.reconcile(
+            listOf(
+                localPlan(
+                    remoteId = 7,
+                    syncState = PlanSyncState.SYNCED,
+                    title = "本地写的",
+                    medicines = listOf(
+                        LocalMedicineEntity("阿司匹林", 1, null, null, "medicine_photos/a.jpg"),
+                    ),
+                )
+            ),
+            listOf(
+                remotePlan(
+                    title = "远端写的",
+                    medicines = listOf(LocalMedicineEntity("阿司匹林", 1, null, null, null)),
+                )
+            ),
+            policy = ConflictPolicy.REMOTE_WINS,
+        )
+
+        assertEquals("远端写的", result.plans.single().title)
+        assertEquals(
+            "参考照片丢了，这味药就再也核不了",
+            "medicine_photos/a.jpg",
+            result.plans.single().medicines.single().photoPath,
+        )
+    }
+
     // ---------- 记录 ----------
 
     @Test

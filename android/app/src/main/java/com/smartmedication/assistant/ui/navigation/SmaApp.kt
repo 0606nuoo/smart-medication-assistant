@@ -222,6 +222,8 @@ fun SmaApp(
                         viewModel = viewModel,
                         planLocalId = planLocalId,
                         onBack = { navController.popBackStack() },
+                        // 这一顿已经记上了 → 退回提醒页（它会重新读本地库，显示「已完成」）。
+                        onCompleted = { navController.popBackStack() },
                     )
                 }
             }

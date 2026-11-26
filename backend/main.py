@@ -22,6 +22,10 @@ init_db()
 MAX_REQUEST_BYTES = 2_000_000
 # 照片本身的上限：超过这个大小直接回业务失败「图片太大，请重新拍照」。
 MAX_IMAGE_BYTES = 1_572_864
+# 一次核对最多带几张参考照片（当前照片之外）。
+MAX_REFERENCE_IMAGES = 10
+# 核对请求的总大小上限：多张照片一起来，比单图请求大得多。
+MAX_VERIFY_REQUEST_BYTES = 32_000_000
 
 
 class MedicineCreate(BaseModel):
@@ -40,6 +44,9 @@ class PlanCreate(BaseModel):
 
 class ConfirmRecord(BaseModel):
     plan_id: int
+    # 本次服药是否经过拍照核对。**默认 False**——
+    # 老客户端不传就是没核对过，诚实记录，不猜。
+    verified: bool = False
 
 
 class SnoozeRecord(BaseModel):
@@ -447,12 +454,13 @@ def confirm_record(record: ConfirmRecord):
         conn.execute(
             """
             INSERT INTO records (
-                plan_id, scheduled_date, scheduled_time, confirm_time, status, plan_title
+                plan_id, scheduled_date, scheduled_time, confirm_time, status,
+                plan_title, verified
             )
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             (record.plan_id, scheduled_date, plan["time"], confirm_time,
-             "completed", plan["title"]),
+             "completed", plan["title"], 1 if record.verified else 0),
         )
         # 已经服药后取消当天保存的稍后提醒，不改动原有历史状态。
         conn.execute(
@@ -563,7 +571,7 @@ def get_records():
     try:
         rows = conn.execute(
             """
-            SELECT scheduled_date, scheduled_time, plan_title, status
+            SELECT scheduled_date, scheduled_time, plan_title, status, verified
             FROM records
             ORDER BY scheduled_date DESC, scheduled_time, record_id
             """
@@ -580,6 +588,7 @@ def get_records():
             "time": row["scheduled_time"],
             "title": row["plan_title"],
             "status": row["status"],
+            "verified": bool(row["verified"]),
         })
 
     return {
@@ -589,23 +598,20 @@ def get_records():
     }
 
 
-@app.post("/verify-image")
-async def verify_image(request: Request):
-    """上传药片照片并与服药计划核对。
+@app.post("/ai/identify")
+async def ai_identify(request: Request):
+    """识别一张药片照片（建计划时用）。
 
-    三个必须做对的点：
-    1. **不用 FastAPI 的 File()/Form() 参数**。Starlette 的 request.form() 默认
-       max_part_size 只有 1MB，而 File() 走的就是这个默认值、改不动，稍大的照片会拿到
-       HTTP 400「Part exceeded maximum size of 1024KB」——那不是业务失败，前端拿不到
-       中文提示。所以自己在 handler 里把上限调大，再自己判断图片大小。
-    2. **handler 必须是 async def**（multipart 需要 await），而 async def 里的阻塞
-       调用会卡死整个事件循环——模型调用要十几秒，同进程其它请求会全排队。所以模型
-       调用（urllib）与 sqlite 读取都用 run_in_threadpool 包住，handler 只做 await 与
-       结果组装。
-    3. **日志里不许出现计划内容、识别结果、图片字节**——那些是健康数据。整个路由不
-       打印 plan_json / detected / base64，异常也只记类型不记消息。
+    识别只是**替用户省打字**：认出来的药名可能错，客户端必须允许用户改。
+    必填的是**照片**，不是"AI 识别成功"——AI 挂了，用户手打药名照样能建计划。
+
+    三个必须做对的点（和 /verify-image 一样）：
+    1. 不用 FastAPI 的 File()/Form() 参数——Starlette 默认上限 1MB，
+       手机照片必超，会拿到 HTTP 400 而不是中文提示；
+    2. handler 必须是 async def，而阻塞的模型调用要用 run_in_threadpool 包住，
+       否则同进程其它请求全排队；
+    3. 日志里不许出现计划内容、识别结果、图片字节——那些是健康数据。
     """
-    # 请求体比解析上限还大时直接回业务失败，省得解析到一半再报错。
     raw_length = request.headers.get("content-length")
     if raw_length is not None:
         try:
@@ -617,7 +623,85 @@ async def verify_image(request: Request):
 
     try:
         form = await request.form(
-            max_files=4, max_fields=10, max_part_size=MAX_REQUEST_BYTES
+            max_files=2, max_fields=4, max_part_size=MAX_REQUEST_BYTES
+        )
+    except (AssertionError, RuntimeError, ValueError, MultiPartException,
+            HTTPException):
+        return business_failure("图片解析失败，请重新拍照")
+
+    image = form.get("image")
+    if not isinstance(image, UploadFile):
+        return business_failure("请重新拍照")
+    try:
+        image_bytes = await image.read()
+    finally:
+        # 不关就是资源泄漏（starlette 会抛 ResourceWarning: Unclosed file）。
+        await image.close()
+    if not image_bytes:
+        return business_failure("请重新拍照")
+    if len(image_bytes) > MAX_IMAGE_BYTES:
+        return business_failure("图片太大，请重新拍照")
+
+    try:
+        # get_recognizer() 每次请求都调用一次，才能随时跟着环境变量切换实现。
+        recognizer = get_recognizer()
+        identified = await run_in_threadpool(recognizer.identify, image_bytes)
+    except AiUnavailableError:
+        return business_failure("AI 识别服务未配置")
+    except AiRequestError:
+        return business_failure("识别服务暂时不可用，请稍后重试")
+    except AiResponseError:
+        return business_failure("识别结果无法解析，请重新拍照")
+
+    return {
+        "success": True,
+        "message": "识别完成",
+        "data": {
+            "name": identified.name,
+            "appearance": identified.appearance,
+            "description": identified.description,
+            "count": identified.count,
+            "confidence": identified.confidence,
+        },
+    }
+
+
+@app.post("/verify-image")
+async def verify_image(request: Request):
+    """上传本次照片与各味药的参考照片，核对是不是同一种药。
+
+    multipart 的字段：
+    - image：本次要吃的药（必填）；
+    - reference_<i>：第 i 味药的参考照片（**part 名带下标**，与 plan_json.medicines[i]
+      一一对应——靠 multipart 的先后顺序对应，客户端与后端一旦错位就比对错药）；
+    - plan_json：计划快照（必填）。
+
+    三个必须做对的点：
+    1. **不用 FastAPI 的 File()/Form() 参数**。Starlette 的 request.form() 默认
+       max_part_size 只有 1MB，而 File() 走的就是这个默认值、改不动，稍大的照片会拿到
+       HTTP 400「Part exceeded maximum size of 1024KB」——那不是业务失败，前端拿不到
+       中文提示。所以自己在 handler 里把上限调大，再自己判断图片大小。
+    2. **handler 必须是 async def**（multipart 需要 await），而 async def 里的阻塞
+       调用会卡死整个事件循环——模型调用要十几秒，同进程其它请求会全排队。所以模型
+       调用（urllib）与 sqlite 读取都用 run_in_threadpool 包住，handler 只做 await 与
+       结果组装。**一次模型调用**处理全部图片，不要每味药调一次。
+    3. **日志里不许出现计划内容、识别结果、图片字节**——那些是健康数据。整个路由不
+       打印 plan_json / detected / base64，异常也只记类型不记消息。
+    """
+    raw_length = request.headers.get("content-length")
+    if raw_length is not None:
+        try:
+            content_length = int(raw_length)
+        except ValueError:
+            content_length = 0
+        if content_length > MAX_VERIFY_REQUEST_BYTES:
+            return business_failure("图片太大，请重新拍照")
+
+    try:
+        form = await request.form(
+            max_files=1 + MAX_REFERENCE_IMAGES,
+            max_fields=10,
+            max_part_size=MAX_REQUEST_BYTES,
         )
     except (AssertionError, RuntimeError, ValueError, MultiPartException,
             HTTPException):
@@ -634,13 +718,32 @@ async def verify_image(request: Request):
     try:
         image_bytes = await image.read()
     finally:
-        # 上传的文件落在临时文件里，不关就是资源泄漏
-        # （starlette 会抛 ResourceWarning: Unclosed file）。
         await image.close()
     if not image_bytes:
         return business_failure("请重新拍照")
     if len(image_bytes) > MAX_IMAGE_BYTES:
         return business_failure("图片太大，请重新拍照")
+
+    # 参考照片：part 名带下标 reference_<i>。
+    references = {}
+    for key, value in form.multi_items():
+        if not key.startswith("reference_"):
+            continue
+        try:
+            index = int(key[len("reference_"):])
+        except ValueError:
+            continue
+        if not isinstance(value, UploadFile):
+            continue
+        try:
+            data = await value.read()
+        finally:
+            await value.close()
+        if not data:
+            continue
+        if len(data) > MAX_IMAGE_BYTES:
+            return business_failure("图片太大，请重新拍照")
+        references[index] = data
 
     plan = None
     plan_source = None
@@ -682,11 +785,17 @@ async def verify_image(request: Request):
     if plan is None or not plan.medicines:
         return business_failure("没有可比对的服药计划")
 
+    # 计划外的参考图（多传了）直接忽略；少传的那味药由 compare() 判为"无法核对"。
+    ordered_references = [
+        (index, references[index])
+        for index in sorted(references)
+        if 0 <= index < len(plan.medicines)
+    ]
+
     try:
-        # get_recognizer() 每次请求都调用一次，才能随时跟着环境变量切换实现。
         recognizer = get_recognizer()
-        recognized = await run_in_threadpool(
-            recognizer.recognize, image_bytes, plan
+        judgement = await run_in_threadpool(
+            recognizer.judge, image_bytes, ordered_references, plan
         )
     except AiUnavailableError:
         return business_failure("AI 识别服务未配置")
@@ -695,7 +804,7 @@ async def verify_image(request: Request):
     except AiResponseError:
         return business_failure("识别结果无法解析，请重新拍照")
 
-    outcome = compare(plan, recognized)
+    outcome = compare(plan, judgement)
 
     return {
         "success": True,

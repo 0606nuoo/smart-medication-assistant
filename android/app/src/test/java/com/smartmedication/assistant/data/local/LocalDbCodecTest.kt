@@ -4,6 +4,7 @@ import com.smartmedication.assistant.domain.DoseStatus
 import com.smartmedication.assistant.domain.PlanSyncState
 import com.smartmedication.assistant.domain.RecordSyncState
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -161,5 +162,62 @@ class LocalDbCodecTest {
     @Test
     fun `本地库结构版本没有变`() {
         assertEquals(1, LocalDb.SCHEMA_VERSION)
+    }
+
+    @Test
+    fun `参考照片路径与已核对能编码再解码回来`() {
+        val db = LocalDb(
+            plans = listOf(
+                LocalPlanEntity(
+                    localId = 1L,
+                    title = "早间服药",
+                    time = "08:00",
+                    medicines = listOf(
+                        LocalMedicineEntity(
+                            name = "阿司匹林",
+                            count = 1,
+                            note = null,
+                            appearance = "白色圆形片",
+                            photoPath = "medicine_photos/med_1.jpg",
+                        )
+                    ),
+                )
+            ),
+            records = listOf(
+                LocalRecordEntity(
+                    localId = 10L,
+                    planLocalId = 1L,
+                    date = "2026-11-15",
+                    time = "08:00",
+                    status = DoseStatus.COMPLETED,
+                    verified = true,
+                )
+            ),
+        )
+
+        val decoded = LocalStore.decode(LocalStore.encode(db))
+
+        assertEquals(
+            "medicine_photos/med_1.jpg",
+            decoded.plans.single().medicines.single().photoPath,
+        )
+        assertTrue(decoded.records.single().verified)
+    }
+
+    @Test
+    fun `旧库里没有参考照片与已核对 解码成默认值而不是报错`() {
+        // 两个都是纯增量字段：老库的 JSON 没有这些 key，
+        // 解码成 null / false 就行，不需要迁移，也不需要升 schemaVersion。
+        val raw = """
+            {"schemaVersion":1,"nextLocalId":1,"records":[
+             {"localId":1,"planLocalId":1,"date":"2026-11-15","time":"08:00","status":"completed"}],
+             "plans":[{"localId":1,"title":"x","time":"08:00","syncState":"SYNCED",
+                       "medicines":[{"name":"阿司匹林","count":1}]}]}
+        """.trimIndent()
+
+        val decoded = LocalStore.decode(raw)
+
+        assertNull(decoded.plans.single().medicines.single().photoPath)
+        assertFalse(decoded.records.single().verified)
     }
 }

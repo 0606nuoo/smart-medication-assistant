@@ -221,7 +221,7 @@ class ScreensTest {
     // ---------- 按钮与尺寸 ----------
 
     @Test
-    fun 提醒页三个按钮都不小于64dp() {
+    fun 提醒页两个按钮都不小于64dp() {
         composeRule.setContent {
             SmaTheme {
                 ReminderContent(
@@ -231,21 +231,51 @@ class ScreensTest {
                         time = "20:00",
                         medicines = listOf(LocalMedicine("A类药物", 1, null)),
                     ),
+                    status = DoseStatus.PENDING,
                     snoozeMinutes = 10,
                     busy = false,
-                    onConfirm = {},
                     onSnooze = {},
                     onOpenVerify = {},
                 )
             }
         }
 
-        composeRule.onNode(hasText("已服用") and hasClickAction())
+        composeRule.onNode(hasText("拍照核对并确认服用") and hasClickAction())
             .assertHeightIsAtLeast(64.dp)
         composeRule.onNode(hasText("10分钟后提醒") and hasClickAction())
             .assertHeightIsAtLeast(64.dp)
-        composeRule.onNode(hasText("拍照核对") and hasClickAction())
-            .assertHeightIsAtLeast(64.dp)
+    }
+
+    /**
+     * 提醒页**只有两个**操作：「拍照核对并确认服用」+「N分钟后提醒」。
+     *
+     * 「已服用」和单独的「拍照核对」**不再存在**——
+     * 「拍照核对并确认服用」是唯一能记录已服用的入口。
+     */
+    @Test
+    fun 提醒页只有两个按钮_不再有已服用与拍照核对() {
+        composeRule.setContent {
+            SmaTheme {
+                ReminderContent(
+                    plan = LocalPlan(
+                        localId = 1L,
+                        title = "晚间服药",
+                        time = "20:00",
+                        medicines = listOf(LocalMedicine("A类药物", 1, null)),
+                    ),
+                    status = DoseStatus.PENDING,
+                    snoozeMinutes = 10,
+                    busy = false,
+                    onSnooze = {},
+                    onOpenVerify = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("拍照核对并确认服用").assertIsDisplayed()
+        composeRule.onNodeWithText("10分钟后提醒").assertIsDisplayed()
+        composeRule.onNodeWithText("已服用").assertDoesNotExist()
+        composeRule.onNodeWithText("拍照核对").assertDoesNotExist()
     }
 
     /**
@@ -340,9 +370,9 @@ class ScreensTest {
                                 LocalMedicine("B类药物", 2, null),
                             ),
                         ),
+                        status = DoseStatus.PENDING,
                         snoozeMinutes = 10,
                         busy = false,
-                        onConfirm = {},
                         onSnooze = {},
                         onOpenVerify = {},
                     )
@@ -350,10 +380,9 @@ class ScreensTest {
             }
         }
 
-        // 三个按钮都能滚到可见——「拍照核对」是本页唯一的核药入口。
-        composeRule.onNodeWithText("已服用").performScrollTo().assertIsDisplayed()
+        // 两个按钮都能滚到可见——「拍照核对并确认服用」是本页唯一的核药入口。
+        composeRule.onNodeWithText("拍照核对并确认服用").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("10分钟后提醒").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("拍照核对").performScrollTo().assertIsDisplayed()
     }
 
     // ---------- 拍照核对页 ----------
@@ -394,6 +423,8 @@ class ScreensTest {
                     onRetake = onRetake,
                     onRetry = onRetry,
                     onBack = {},
+                    onConfirmTaken = {},
+                    onConfirmWithoutVerify = {},
                 )
             }
         }
@@ -586,6 +617,8 @@ class ScreensTest {
                         onRetake = {},
                         onRetry = {},
                         onBack = {},
+                        onConfirmTaken = {},
+                        onConfirmWithoutVerify = {},
                     )
                 }
             }
@@ -601,5 +634,148 @@ class ScreensTest {
         differences = emptyList(),
         resultMessage = "检测结果与当前服药计划一致",
         needsManualConfirmation = false,
+    )
+
+    // ---------- 核对页：核对 + 完成服用 ----------
+
+    /**
+     * 核对**通过**时才有「确认已服用」——没核对清楚就不能写「已服用」这条记录。
+     */
+    @Test
+    fun 核对通过时出现确认已服用() {
+        content(phase = VerifyPhase.Done(matchedResult()))
+
+        composeRule.onNodeWithText("确认已服用").assertIsDisplayed()
+    }
+
+    @Test
+    fun 核对不通过时没有确认已服用() {
+        content(phase = VerifyPhase.Done(mismatchedResult()))
+
+        composeRule.onNodeWithText("确认已服用").assertDoesNotExist()
+    }
+
+    @Test
+    fun 说不准时没有确认已服用() {
+        content(phase = VerifyPhase.Done(unsureResult()))
+
+        composeRule.onNodeWithText("确认已服用").assertDoesNotExist()
+    }
+
+    /**
+     * 例外入口**任何时候都在**——摄像头坏了也得能吃药。
+     *
+     * 而且它要**二次确认**：点一下不等于立刻记录。
+     */
+    @Test
+    fun 例外入口任何时候都在且有二次确认() {
+        content(phase = VerifyPhase.Idle)
+
+        composeRule.onNodeWithText("无法核对，直接标记已服用").assertIsDisplayed()
+        composeRule.onNodeWithText("直接标记已服用？").assertDoesNotExist()
+
+        composeRule.onNodeWithText("无法核对，直接标记已服用").performClick()
+        composeRule.waitForIdle()
+
+        // 二次确认对话框出来了。
+        composeRule.onNodeWithText("直接标记已服用？").assertIsDisplayed()
+        composeRule.onNodeWithText("确定").assertIsDisplayed()
+        composeRule.onNodeWithText("取消").assertIsDisplayed()
+    }
+
+    @Test
+    fun 例外入口在核对失败时也在() {
+        content(phase = VerifyPhase.Failed("AI 识别服务未配置"))
+
+        composeRule.onNodeWithText("无法核对，直接标记已服用").assertIsDisplayed()
+        composeRule.onNodeWithText("确认已服用").assertDoesNotExist()
+    }
+
+    /**
+     * **断网**时例外入口**仍然**在。
+     *
+     * 老人最需要的就是这个：没网络、摄像头坏了、AI 没配……
+     * 这些时候也得能吃药——只是记录里会留一条「未核对」。
+     */
+    @Test
+    fun 断网时例外入口仍然在() {
+        content(phase = VerifyPhase.Failed("网络连接失败，请检查网络后重试"))
+
+        composeRule.onNodeWithText("无法核对，直接标记已服用").assertIsDisplayed()
+        // 失败文案照后端原文显示。
+        composeRule.onNodeWithText("网络连接失败，请检查网络后重试").assertIsDisplayed()
+        // 断网时**不能**有「确认已服用」——那是核对通过才有的。
+        composeRule.onNodeWithText("确认已服用").assertDoesNotExist()
+    }
+
+    /** 断网时点例外入口，也要**二次确认**——点一下不等于立刻记一条记录。 */
+    @Test
+    fun 断网时点例外入口会弹二次确认() {
+        content(phase = VerifyPhase.Failed("网络连接失败，请检查网络后重试"))
+
+        composeRule.onNodeWithText("无法核对，直接标记已服用").performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithText("直接标记已服用？").assertIsDisplayed()
+        composeRule.onNodeWithText("确定").assertIsDisplayed()
+        composeRule.onNodeWithText("取消").assertIsDisplayed()
+    }
+
+    private fun matchedResult() = VerifyResult(
+        matched = true,
+        detected = listOf(
+            DetectedMedicine(
+                name = "阿司匹林肠溶片",
+                count = 1,
+                confidence = 0.96,
+                source = "reference",
+                appearance = null,
+                matchedName = "阿司匹林肠溶片",
+            ),
+        ),
+        differences = emptyList(),
+        resultMessage = "检测结果与当前服药计划一致",
+        needsManualConfirmation = false,
+    )
+
+    private fun mismatchedResult() = VerifyResult(
+        matched = false,
+        detected = listOf(
+            DetectedMedicine(
+                name = "阿司匹林肠溶片",
+                count = 2,
+                confidence = 0.9,
+                source = "reference",
+                appearance = null,
+                matchedName = null,
+            ),
+        ),
+        differences = listOf(
+            MedicineDifference(
+                name = "阿司匹林肠溶片",
+                expected = 1,
+                detected = 2,
+                reason = "count_mismatch",
+            ),
+        ),
+        resultMessage = "「阿司匹林肠溶片」数量与计划不一致，请重新核对。",
+        needsManualConfirmation = false,
+    )
+
+    private fun unsureResult() = VerifyResult(
+        matched = false,
+        detected = listOf(
+            DetectedMedicine(
+                name = "阿司匹林肠溶片",
+                count = 1,
+                confidence = 0.4,
+                source = "reference",
+                appearance = null,
+                matchedName = null,
+            ),
+        ),
+        differences = emptyList(),
+        resultMessage = "存在无法可靠识别的药片，请人工确认。",
+        needsManualConfirmation = true,
     )
 }

@@ -23,19 +23,41 @@ import java.time.format.DateTimeFormatter
  * 写操作**先落本地、立刻生效**，再由 [onPlansChanged] 触发重排闹钟与同步。
  * 顺序不能反：先推后端的话，断网时用户的修改就丢了。
  */
+/**
+ * 计划表单需要的**窄接口**。
+ *
+ * 表单只用「新建 / 修改计划」这两件事。抽成接口是为了能在 JVM 单测里换掉真仓库——
+ * 真仓库底下是 LocalStore，要一个真的 Android Context 才起得来。
+ */
+interface PlanFormRepository {
+    /** 按本地 id 找一条计划；不在返回 null。 */
+    suspend fun plan(localId: Long): LocalPlan?
+
+    /** 新建计划，返回本地 id。 */
+    suspend fun createPlan(title: String, time: String, medicines: List<LocalMedicine>): Long
+
+    /** 改计划。 */
+    suspend fun updatePlan(
+        localId: Long,
+        title: String,
+        time: String,
+        medicines: List<LocalMedicine>,
+    )
+}
+
 class PlanRepository(
     private val local: LocalStore,
     /** 计划变了要重排闹钟 + 请求同步（由 `AppContainer` 提供）。 */
     private val onPlansChanged: suspend () -> Unit,
-) {
+) : PlanFormRepository {
 
     /** 计划列表（不含墓碑）。 */
     fun plans(): Flow<List<LocalPlan>> = local.plans
 
-    suspend fun plan(localId: Long): LocalPlan? = local.plan(localId)
+    override suspend fun plan(localId: Long): LocalPlan? = local.plan(localId)
 
     /** 新建计划，返回本地 id。 */
-    suspend fun createPlan(
+    override suspend fun createPlan(
         title: String,
         time: String,
         medicines: List<LocalMedicine>,
@@ -57,7 +79,7 @@ class PlanRepository(
     }
 
     /** 改计划。 */
-    suspend fun updatePlan(
+    override suspend fun updatePlan(
         localId: Long,
         title: String,
         time: String,
@@ -102,12 +124,18 @@ class RecordRepository(
 ) {
 
     /** 已服用。返回这条记录的本地 id。 */
-    suspend fun confirm(plan: LocalPlan, now: LocalDateTime = LocalDateTime.now()): Long {
+    suspend fun confirm(
+        plan: LocalPlan,
+        /** 本次服药是否经过拍照核对。老客户端不传就是没核对过——诚实记录，不猜。 */
+        verified: Boolean = false,
+        now: LocalDateTime = LocalDateTime.now(),
+    ): Long {
         val localId = upsert(
             plan = plan,
             status = DoseStatus.COMPLETED,
             op = RecordOp.CONFIRM,
             delayMinutes = null,
+            verified = verified,
             now = now,
         )
         onRecordsChanged()
@@ -130,6 +158,8 @@ class RecordRepository(
             status = DoseStatus.PENDING,
             op = RecordOp.SNOOZE,
             delayMinutes = delayMinutes,
+            // 还没确认服用，谈不上核对过。
+            verified = false,
             now = now,
         )
         onRecordsChanged()
@@ -141,6 +171,7 @@ class RecordRepository(
         status: DoseStatus,
         op: RecordOp,
         delayMinutes: Int?,
+        verified: Boolean,
         now: LocalDateTime,
     ): Long {
         var recordId = 0L
@@ -156,6 +187,7 @@ class RecordRepository(
                 syncState = RecordSyncState.PENDING_UPLOAD,
                 op = op,
                 delayMinutes = delayMinutes,
+                verified = verified,
                 confirmTime = if (op == RecordOp.CONFIRM) {
                     now.format(CONFIRM_TIME_FORMAT)
                 } else {
@@ -183,4 +215,6 @@ private fun LocalMedicine.toEntity(): LocalMedicineEntity =
         count = count,
         note = note,
         appearance = appearance,
+        // 参考照片的相对路径必须带上去：漏了的话参考照片永远丢。
+        photoPath = photoPath,
     )

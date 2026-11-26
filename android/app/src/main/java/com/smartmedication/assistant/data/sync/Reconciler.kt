@@ -4,6 +4,7 @@ import com.smartmedication.assistant.data.local.LocalDbOps
 import com.smartmedication.assistant.data.local.LocalMedicineEntity
 import com.smartmedication.assistant.data.local.LocalPlanEntity
 import com.smartmedication.assistant.data.local.LocalRecordEntity
+import com.smartmedication.assistant.data.repo.syncComparable
 import com.smartmedication.assistant.domain.model.RecordsGroup
 import com.smartmedication.assistant.domain.PlanSyncState
 import com.smartmedication.assistant.domain.RecordOp
@@ -66,6 +67,8 @@ data class RecordUploadOp(
     val time: String,
     val titleSnapshot: String?,
     val confirm: Boolean,
+    /** 本次服药是否经过拍照核对（跟着记录一起推给后端）。 */
+    val verified: Boolean,
     val delayMinutes: Int?,
 )
 
@@ -199,7 +202,19 @@ object Reconciler {
                                 ConflictPolicy.REMOTE_WINS -> plan.copy(
                                     title = remotePlan.title,
                                     time = LocalDbOps.normalizeTime(remotePlan.time),
-                                    medicines = remotePlan.medicines,
+                                    // 参考照片只在本机，远端不知道它：直接覆盖等于
+                                    // **把参考照片弄丢**——这味药就再也核不了了。
+                                    // 按**药名**把本地的 photoPath 找回来。
+                                    medicines = remotePlan.medicines.map { remote ->
+                                        val photo = plan.medicines
+                                            .firstOrNull { it.name == remote.name }
+                                            ?.photoPath
+                                        if (photo != null) {
+                                            remote.copy(photoPath = photo)
+                                        } else {
+                                            remote
+                                        }
+                                    },
                                 )
                             }
                         }
@@ -247,7 +262,11 @@ object Reconciler {
         local.title == remote.title &&
             LocalDbOps.normalizeTime(local.time) ==
             LocalDbOps.normalizeTime(remote.time) &&
-            local.medicines == remote.medicines
+            // 参考照片只在本机，远端恒为 null：比对时必须忽略它，
+            // 否则每一轮都判成「远端漂移」→ 每 60 秒推一次 PUT，永远推不完。
+            // **两边都过投影**（对称），只过一边照样不相等。
+            local.medicines.map { it.syncComparable() } ==
+            remote.medicines.map { it.syncComparable() }
 
     /**
      * 认领：本地标着 `PENDING_CREATE`（remoteId 为 null），但远端已经有
@@ -274,7 +293,9 @@ object Reconciler {
                     candidate.title == plan.title &&
                     LocalDbOps.normalizeTime(candidate.time) ==
                     LocalDbOps.normalizeTime(plan.time) &&
-                    candidate.medicines == plan.medicines
+                    // 参考照片只在本机，比对时忽略（两边都过投影）。
+                    candidate.medicines.map { it.syncComparable() } ==
+                    plan.medicines.map { it.syncComparable() }
             }
             if (match == null) {
                 plan
@@ -311,6 +332,7 @@ object Reconciler {
                 time = record.time,
                 titleSnapshot = record.titleSnapshot,
                 confirm = record.op == RecordOp.CONFIRM,
+                verified = record.verified,
                 delayMinutes = record.delayMinutes,
             )
         }
@@ -360,6 +382,7 @@ object Reconciler {
                         date = group.date,
                         time = remoteTime,
                         status = remoteRecord.status,
+                        verified = remoteRecord.verified,
                         syncState = RecordSyncState.SYNCED,
                         op = RecordOp.CONFIRM,
                     )
