@@ -1508,16 +1508,25 @@ git diff --stat
 
 - [ ] **Step 7: 确认 `AGENTS.md` 的关键陷阱没被删**
 
+**基准是 `e6cfa8e`**（WIP 提交之前，`AGENTS.md` 已含完整的关键陷阱章节）。
+⚠️ **不能用 `main`**——`main` 分支上还没有 `AGENTS.md`（它在 `dev` 上开发），
+拿 `main` 比会显示 487 行"新增"，证明不了任何事。
+
 ```bash
-git diff main -- AGENTS.md | grep "^-" | grep -v "^---" | grep -c "^-" || true
-git show main:AGENTS.md | grep -c "^-" 2>/dev/null || true
+git diff e6cfa8e -- AGENTS.md | grep "^-" | grep -v "^---"
 ```
 
-**Expected**: 第一条命令的输出**为 0**（`AGENTS.md` 相对 `main` 没有删除任何行，
-只有新增与修改）——这正是"关键陷阱一字不删"的证明。
+**Expected**: **无输出**——`AGENTS.md` 相对 `e6cfa8e` 没有删除任何一行，
+只有新增与修改。这就是"关键陷阱一字不删"的证明。
 
-> 若 `main` 分支不存在或不包含该文件，改用 Task 3 提交前的版本比较：
-> `git show HEAD~3:AGENTS.md | grep "^-" | wc -l` 与当前版本对比。
+若要进一步确认关键陷阱章节本身完整，可对比行数（当前应 ≥ 基准）：
+
+```bash
+git show e6cfa8e:AGENTS.md | wc -l
+wc -l AGENTS.md
+```
+
+**Expected**: 当前的行数**不少于**基准行数。
 
 - [ ] **Step 8: 最终提交状态**
 
