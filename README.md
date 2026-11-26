@@ -51,7 +51,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 | 文档 | 内容 |
 |---|---|
-| [`docs/requirements.md`](docs/requirements.md) | 第一版需求说明 |
+| [`docs/archive/requirements.md`](docs/archive/requirements.md) | 第一版需求说明（已归档） |
 | [`docs/page_design.md`](docs/page_design.md) | 页面设计说明 |
 | [`docs/api_design.md`](docs/api_design.md) | 后端接口契约 |
 | [`docs/android_client_design.md`](docs/android_client_design.md) | 原生客户端设计（本地优先、数据流、闹钟、权限、视觉） |

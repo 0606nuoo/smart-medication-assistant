@@ -1,8 +1,8 @@
 # 原生 Android 客户端设计
 
 > 记录**已经发生**的事。客户端已从 Flutter 换成原生 Kotlin + Jetpack Compose。
-> 旧版设计见 `docs/superpowers/specs/2026-10-11-flutter-base-scaffold-design.md` 与
-> `2026-10-14-flutter-backend-wiring-design.md`；Flutter 工程归档在 `legacy/flutter-app/`。
+> Flutter 时代的原始设计文档已随仓库整理移除；那套工程的代码本身仍归档在
+> `legacy/flutter-app/`，可作对照参考。
 >
 > 编写日期：2026-11
 >
