@@ -140,6 +140,7 @@ wc -l /tmp/sma_ignored_before.txt
 - Create: `docs/archive/README.md`
 - Move: `docs/requirements.md` → `docs/archive/requirements.md`
 - Modify: `docs/archive/requirements.md`（顶部加归档 banner）
+- Modify: `README.md:54`（链接指向归档后的路径——否则本任务自己的断链检查会失败）
 - Modify: `docs/android_client_design.md:3-5`
 - Modify: `legacy/flutter-app/README.md:5-6, 35, 47-48`
 
@@ -318,7 +319,27 @@ git rm docs/superpowers/specs/2026-10-11-flutter-base-scaffold-design.md \
 
 **Expected**: `grep -n "docs/superpowers\|run-app" legacy/flutter-app/README.md` 无输出。
 
-- [ ] **Step 8: 删除 Flutter 时代的 `run-app` skill**
+- [ ] **Step 8: 修根 `README.md` 指向被移动文件的链接**
+
+`README.md:54` 的表格里有：
+
+```markdown
+| [`docs/requirements.md`](docs/requirements.md) | 第一版需求说明 |
+```
+
+Step 2 把它移到了 `docs/archive/requirements.md`，这行链接就断了——
+**本任务自己的断链检查会因为它而失败**。把它改成：
+
+```markdown
+| [`docs/archive/requirements.md`](docs/archive/requirements.md) | 第一版需求说明（已归档） |
+```
+
+**Expected**: `grep -n "requirements.md" README.md` 显示的路径带 `archive/`。
+
+> Task 3 会重写整个「文档」表格节（那时 `docs/README.md` 等新文件才存在），
+> 本步只是先保证**每个任务结束时仓库都是自洽的**——不留断链给下一个任务。
+
+- [ ] **Step 9: 删除 Flutter 时代的 `run-app` skill**
 
 ```bash
 git rm .claude/skills/run-app/SKILL.md
@@ -331,7 +352,7 @@ fvm flutter run`，而 `app/` 目录早已不存在），它指向的环境信�
 
 **Expected**: 文件被标记删除；`ls .claude/` 报「没有那个文件或目录」。
 
-- [ ] **Step 9: 验证无断链、无残留引用**
+- [ ] **Step 10: 验证无断链、无残留引用**
 
 ```bash
 python3 /tmp/checklinks.py
@@ -341,10 +362,10 @@ grep -rn "2026-10-11-flutter-base-scaffold\|2026-10-14-flutter-backend-wiring\|s
 
 **Expected**: 第一条输出 `共 0 处断链`；第二条**无输出**。
 
-- [ ] **Step 10: 提交**
+- [ ] **Step 11: 提交**
 
 ```bash
-git add -A docs/ .claude/ legacy/flutter-app/README.md
+git add -A docs/ .claude/ legacy/flutter-app/README.md README.md
 git commit -m "$(cat <<'EOF'
 docs: 删掉 Flutter 时代的历史设计文档
 
