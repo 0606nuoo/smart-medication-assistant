@@ -1134,12 +1134,21 @@ grep -n "appearance" ai/prompt.py
 - [ ] **Step 13: 验证：仓库内无过时表述**
 
 ```bash
-grep -rn -i "flutter" --include='*.md' . | grep -v '^./legacy/' | grep -v '^./docs/archive/'
-grep -rn -i "opencv\|yolo" --include='*.md' . | grep -v '^./legacy/' | grep -v '^./docs/archive/'
+grep -rn "前端计划采用 Flutter\|前端采用 Flutter\|Flutter App 前端\|约定 Flutter\|使用 OpenCV\|、YOLO" \
+  --include='*.md' . \
+  | grep -v '^./legacy/' | grep -v '^./docs/archive/' | grep -v '^./docs/superpowers/'
 grep -n "一行未改\|唯一测试模块\|next_time\|today_status" AGENTS.md README.md docs/api_design.md
 ```
 
-**Expected**: 三条命令**均无输出**。
+**Expected**: 两条命令**均无输出**。
+
+> ⚠️ **不要用 `grep -i "flutter"` 这种宽泛模式**——它会把正当的历史沿革陈述
+> 也判成过时表述，比如 `AGENTS.md:8` 的「前端已从 Flutter 换成原生 Kotlin」、
+> `android_client_design.md:3` 的「客户端已从 Flutter 换成原生 Kotlin + Jetpack Compose」。
+> 那些是**正确**的（记录演进过程），改掉反而丢信息。
+>
+> 排除 `docs/superpowers/` 是因为那里是**设计过程记录**，本来就要提 Flutter 时代。
+>
 
 > `docs/archive/requirements.md` 里的 Flutter / OpenCV / YOLO 是**有意保留**的
 > 历史原文——那是归档文档存在的意义，由 Task 1 的 banner 说明它已过时。
@@ -1476,12 +1485,16 @@ git ls-files -z | xargs -0 -I{} sh -c '[ -f "{}" ] && [ ! -s "{}" ] && echo "空
 - [ ] **Step 5: 无过时表述**
 
 ```bash
-grep -rn -i "flutter\|opencv\|yolo" --include='*.md' . \
-  | grep -v '^./legacy/' | grep -v '^./docs/archive/'
+grep -rn "前端计划采用 Flutter\|前端采用 Flutter\|Flutter App 前端\|约定 Flutter\|使用 OpenCV\|、YOLO" \
+  --include='*.md' . \
+  | grep -v '^./legacy/' | grep -v '^./docs/archive/' | grep -v '^./docs/superpowers/'
 grep -rn "一行未改\|唯一测试模块\|next_time\|today_status" --include='*.md' .
 ```
 
 **Expected**: 两条都**无输出**。
+
+> 同 Task 3 的说明：**不要**用宽泛的 `grep -i "flutter"`——正当的历史沿革陈述
+> （"客户端已从 Flutter 换成原生 Kotlin"）不是过时表述。
 
 - [ ] **Step 6: 行尾未被破坏**
 
