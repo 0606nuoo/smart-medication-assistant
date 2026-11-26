@@ -1,0 +1,71 @@
+# `ai/` — AI 识别与核对模块
+
+一个独立的 Python 包，负责**看照片**，不负责任何决策。
+
+## 两个能力
+
+| 能力 | 在哪 | 干什么 |
+|---|---|---|
+| `identify(image_bytes)` | `ai/recognizer.py` | 建计划时识别照片里的药：读出药盒上的中文药名，或描述散装药片的外观 |
+| `judge(image_bytes, references, plan)` | `ai/recognizer.py` | 服用前判定：参考照片与本次照片**是不是同一种药** |
+| `compare(plan, judgement)` | `ai/compare.py` | **纯函数**：把判定结果与服药计划比对，得出核对结论 |
+
+`identify()` 只是替用户省打字——**认错了要能改**，照片才是核对时的证据。
+
+## 身份认定只看「图对图」
+
+`judge()` 的唯一依据是模型对"参考照片与本次照片是不是同一种药"的回答
+（`is_same_drug`）加上足够的置信度。
+
+**不比对药名文字**。散装药片没有药盒文字可比，靠颜色、形状、刻字、大小是否一致
+来判断。计划里的「外观描述」字段**不参与**核对判定（它只用于识别与展示）。
+
+## 三态：`is_same_drug`
+
+| 值 | 含义 | 后果 |
+|---|---|---|
+| `true` | 确实是同一种药 | 继续比对片数 |
+| `false` | 确定**不是**同一种药 | 记一条差异，提示重新核对 |
+| `null` | **说不准** | 转人工确认，**不下「不一致」的结论** |
+
+把 `null` 当成 `false` 就是硬判——老人会以为药不对，而其实只是模型没把握。
+`has_extra_medicine` 同样是三态。
+
+低置信度（`confidence < 0.60`）一律转人工确认，文案固定为
+「存在无法可靠识别的药片，请人工确认。」
+
+## 两种实现
+
+| 实现 | 文件 | 什么时候用 |
+|---|---|---|
+| mock | `ai/mock_recognizer.py` | 测试专用，由 `SMA_AI_MOCK` 强制启用 |
+| 云端 | `ai/vlm_recognizer.py` | 真实调用模型，走环境变量配置 |
+
+## 配置（只读环境变量，仓库里没有 `.env`）
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `SMA_AI_BASE_URL` | `https://api.minimax.cn/v1` | 模型服务地址 |
+| `SMA_AI_API_KEY` | 空 | **空 = 未配置**，此时返回业务失败「AI 识别服务未配置」。**绝不退化成 mock** |
+| `SMA_AI_MODEL` | `MiniMax-M3.1-Flash` | 模型名 |
+| `SMA_AI_TIMEOUT_SECONDS` | 45 | 单次调用超时 |
+| `SMA_AI_MOCK` | 空 | **测试专用**。非空时强制走假实现 |
+
+`SMA_AI_MOCK` 的取值：`echo` / `different` / `mismatch` / `extra` / `short` / `unknown`
+——分别模拟：正常、认成不同的药、片数多一片、有计划外的药、缺一味、认不出。
+
+**API key 绝不进仓库**，异常消息里也不许带 key。
+
+## 测试
+
+```bash
+.venv/bin/python -m unittest backend.tests.test_ai -v
+```
+
+纯函数用例，不碰网络、不碰数据库。
+
+## 硬要求
+
+- 只用标准库 `urllib.request` 调模型——仓库的依赖清单里没有 httpx/requests
+- 输出**只吐 JSON**，不诊断、不给用药建议、不说该吃什么药
+- 拿不准就给 `null` / 低分，绝不硬猜
