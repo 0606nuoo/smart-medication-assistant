@@ -40,6 +40,7 @@ app.*.symbols
 app.*.map.json
 
 # Android Studio will place build artifacts here
+/android/app/build
 /android/app/debug
 /android/app/profile
 /android/app/release
@@ -54,10 +55,6 @@ app.*.map.json
 # symlink。提交它会让其他人的 clone 得到一个悬空链接,而且 fvm 的默认推荐里包含它
 # 只在"每台机器都装在同一路径"时才成立。可移植的产物是 `.fvmrc`,`fvm use` 会在
 # 本机重新生成这个 symlink。
-
-# Root repo .gitignore has a generic `lib/` rule for Python site-packages;
-# re-include the Flutter app's lib/ directory using a pattern relative to this file.
-!lib/
 
 # FVM (Flutter Version Manager)
 .fvm/flutter_sdk
