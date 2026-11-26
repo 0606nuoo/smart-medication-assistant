@@ -2,8 +2,8 @@ Flutter App 移动端目录，计划使用 Dart 开发。
 
 ## 第一版基础脚手架（2026-10-11）
 
-设计与实施计划见 `../docs/superpowers/specs/2026-10-11-flutter-base-scaffold-design.md` 与
-`../docs/superpowers/plans/2026-10-11-flutter-base-scaffold.md`。
+原始的设计与实施记录已随主仓库的结构整理移除（2026-11-26）；代码本身保留在此，
+作为对照参考。Git 历史里仍可查到那些文档。
 
 - Flutter 版本：3.47.6（fvm 锁定，提交在 `.fvmrc`）
 - 目标平台：仅 Android（minSdk 24，包名 `com.smartmedication.assistant`）
@@ -31,8 +31,8 @@ fvm flutter test
 `test/live_backend_test.dart` 是唯一对着**真后端**跑的测试，默认 `skip`
 （依赖外部进程的套件不是套件）。开启方式见该文件头部。
 
-想在本机把 App 跑起来看看（模拟器 + 临时库后端 + `fvm flutter run`），流程见
-仓库根的 `.claude/skills/run-app/SKILL.md`。
+想在本机把 App 跑起来看看（模拟器 + 临时库后端 + `fvm flutter run`），流程见仓库根
+[`AGENTS.md`](../../AGENTS.md) 的「本机环境注意事项」。
 
 ### 目录约定
 
@@ -44,8 +44,7 @@ fvm flutter test
 
 ## 接入真实后端（只读路径，2026-10-14）
 
-设计与实施记录见 `../docs/superpowers/specs/2026-10-14-flutter-backend-wiring-design.md` 与
-`../docs/superpowers/plans/2026-10-14-flutter-backend-wiring.md`。
+原始的设计与实施记录已随主仓库的结构整理移除（2026-11-26）。
 
 ### 当前状态
 

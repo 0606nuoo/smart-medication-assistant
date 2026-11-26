@@ -1,3 +1,13 @@
+> **归档文档**：这是 2026-09/10 的**第一版需求基线**，保留原貌以记录"当初为什么
+> 这么设计"。**它描述的技术选型已经全部改变**——原文写的"前端采用 Flutter + Dart"
+> 现已换成原生 Kotlin + Jetpack Compose，原文写的"AI 视觉模块使用 OpenCV、YOLO"
+> 现已换成 `ai/` 包里的 VLM 实现。
+>
+> 当前实际设计见 [`docs/android_client_design.md`](../android_client_design.md)
+> （原生客户端）、[`docs/page_design.md`](../page_design.md)（页面）、
+> [`docs/api_design.md`](../api_design.md)（接口契约）。
+> 归档区放什么的标准见 [`docs/archive/README.md`](README.md)。
+
 # 智能服药助手 - 第一版需求说明
 
 ## 1. 项目简介
