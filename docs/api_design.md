@@ -2,7 +2,7 @@
 
 ## 1. 说明
 
-本文件用于约定 Flutter App 前端与后端之间的数据交互格式。
+本文件用于约定客户端与后端之间的数据交互格式。
 
 第一版项目重点实现：
 
@@ -1066,26 +1066,37 @@ AI 模块定位为辅助核对，不用于：
 统一的原则是：**宁可要人工确认，也不能给一个错误的「一致」结论。**
 
 ---
-## 11. 前端第一阶段可以使用的模拟数据
+## 11. 模拟数据（JSON 样例）
 
-在后端尚未完成时，Flutter App 前端可以暂时使用以下模拟数据：
+一份 `GET /plans/today` 的完整返回，用于本地调试与联调：
 
-```dart
-final Map<String, dynamic> todayPlan = {
-  "next_time": "20:00",
-  "medicines": [
-    {"name": "A类药物", "count": 1},
-    {"name": "B类药物", "count": 2}
-  ],
-  "today_status": [
-    {"time": "08:00", "status": "completed"},
-    {"time": "13:00", "status": "completed"},
-    {"time": "20:00", "status": "pending"}
-  ]
-};
+```json
+{
+  "success": true,
+  "message": "获取成功",
+  "data": {
+    "date": "2026-09-28",
+    "next_plan": {
+      "plan_id": 3,
+      "title": "晚间服药",
+      "time": "20:00",
+      "medicines": [
+        {"medicine_id": 1, "name": "A类药物", "count": 1},
+        {"medicine_id": 2, "name": "B类药物", "count": 2}
+      ],
+      "status": "pending"
+    },
+    "plans": [
+      {"plan_id": 1, "time": "08:00", "status": "completed"},
+      {"plan_id": 2, "time": "13:00", "status": "completed"},
+      {"plan_id": 3, "time": "20:00", "status": "pending"}
+    ]
+  }
+}
 ```
 
-这样前端不需要等待后端完成，就可以先开发首页和提醒页面。
+⚠️ `time` 必须是**补零**的 `HH:MM`——后端用字符串比较挑"下一顿"，
+`"9:00"` 会排在 `"10:00"` 后面而挑错。
 
 ---
 
@@ -1131,7 +1142,7 @@ final Map<String, dynamic> todayPlan = {
 9. 接入真实 AI 模型
 ```
 
-### Flutter App 前端
+### 客户端
 
 前端可以根据本文件约定的 JSON 数据格式先使用模拟数据进行开发。
 

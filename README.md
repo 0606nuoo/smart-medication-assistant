@@ -12,8 +12,9 @@
   - 把本次要吃的药拍下来，识别种类与数量，跟当前服药计划比一遍
   - **只做辅助核对**：不改计划、不写记录、不决定该吃什么药；
     认不出来就交给人工确认，绝不硬判
-  - 认的是**药盒上的中文药名**或**散装药片的外观描述**
-    （后者靠计划里人工填的「外观描述」来对）
+  - **识别**（建计划时）读药盒上的中文药名，或描述散装药片的外观
+  - **核对**（服用前）判定身份**只看「图对图」**：参考照片 vs 本次照片。
+    散装药片靠颜色、形状、刻字、大小是否一致来判断，不读药名文字
 
 ## 架构
 
@@ -33,7 +34,7 @@ Compose 界面 ─ ViewModel ─ Repository ─┬─ LocalStore（DataStore） 
 ```bash
 # 1) 后端
 python3 -m venv .venv
-.venv/bin/python -m pip install fastapi uvicorn pydantic
+.venv/bin/python -m pip install -r backend/requirements.txt
 .venv/bin/python -m uvicorn backend.main:app --reload     # http://127.0.0.1:8000
 
 # 2) 客户端
@@ -41,6 +42,9 @@ cd android
 ./gradlew :app:assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
+
+> `backend/requirements.txt` 里的 **`python-multipart` 是硬依赖**——
+> `starlette.request.form()` 本身也要它。漏装它，AI 的两个端点会直接 500。
 
 模拟器访问宿主后端用 `http://10.0.2.2:8000`（默认值）。真机用
 `adb reverse tcp:8000 tcp:8000` 并以 `-Psma.apiBaseUrl=http://127.0.0.1:8000` 构建。
@@ -51,8 +55,12 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 | 文档 | 内容 |
 |---|---|
-| [`docs/archive/requirements.md`](docs/archive/requirements.md) | 第一版需求说明（已归档） |
-| [`docs/page_design.md`](docs/page_design.md) | 页面设计说明 |
+| [`docs/README.md`](docs/README.md) | **文档索引**——先看它，知道该读哪份 |
 | [`docs/api_design.md`](docs/api_design.md) | 后端接口契约 |
+| [`docs/page_design.md`](docs/page_design.md) | 页面设计说明 |
 | [`docs/android_client_design.md`](docs/android_client_design.md) | 原生客户端设计（本地优先、数据流、闹钟、权限、视觉） |
+| [`docs/archive/`](docs/archive/) | 归档的历史文档（第一版需求基线等） |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | 上手指引：环境、测试、提交与分支规范 |
+| [`CHANGELOG.md`](CHANGELOG.md) | 更新日志 |
+| [`AGENTS.md`](AGENTS.md) | **仓库的"给 agent 的说明书"**：开发命令、**关键陷阱**、本机环境注意事项 |
 | [`legacy/flutter-app/`](legacy/flutter-app/) | 归档的 Flutter 客户端（历史版本，非主线） |

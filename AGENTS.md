@@ -19,21 +19,25 @@
   - `app/src/main/java/com/smartmedication/assistant/`
     - `data/remote/` — `ApiClient`（手写 HTTP 客户端）、DTO
     - `data/local/` — **本地库**（DataStore + JSON）：计划、记录、同步状态
-    - `data/sync/` — **对账**（纯函数）+ **同步引擎**（推/拉）
+    - `data/prefs/` — `SettingsStore`（闹钟状态、设置项）
+    - `data/media/` — 照片压缩、参考照片仓库
     - `data/repo/` — 仓库层与 DTO→领域模型映射
-    - `domain/` — 领域模型、状态枚举、`TimeFormat`、`TodayPlanner`（挑"下一顿"）
+    - `data/sync/` — **对账**（纯函数）+ **同步引擎**（推/拉）
+    - `domain/` — 领域模型（`domain/model/`）、状态枚举、`TimeFormat`、`TodayPlanner`（挑"下一顿"）
     - `alarm/` — 闹钟调度、通知、开机重建（**只读本地库，不碰网络**）
     - `ui/` — Compose 界面（每屏 = Screen + ViewModel）、Pixel 主题、共享组件、导航
+    - `config/` — `ApiConfig`（后端地址与明文豁免名单）
     - `di/` — 手工依赖容器 `AppContainer` + ViewModel 工厂
   - `app/src/test/` — JVM 单测（MockWebServer 覆盖契约全部失败路径；护栏测试读 manifest）
   - `app/src/androidTest/` — 仪器测试（需模拟器）
-- `backend/` — FastAPI 服务与测试（**一行未改**）
+- `backend/` — FastAPI 服务与测试
   - `main.py` — API 路由、Pydantic 模型
   - `database.py` — SQLite 连接、DDL、内联迁移
-  - `tests/test_api.py` — 唯一测试模块
-- `docs/` — `api_design.md`（接口契约）、`page_design.md`（页面设计）、
-  `requirements.md`（需求）、`android_client_design.md`（原生端设计）、
-  `superpowers/`（历史设计与实施计划，归档的 Flutter 时代用）
+  - `tests/test_api.py` — 接口契约测试
+  - `tests/test_ai.py` — AI 模块的纯函数测试
+- `docs/` — `README.md`（**文档索引，先看它**）、`api_design.md`（接口契约）、
+  `page_design.md`（页面设计）、`android_client_design.md`（原生端设计）、
+  `archive/`（归档的历史文档）、`superpowers/`（superpowers 工具的 spec / plan 工作区）
 - `legacy/flutter-app/` — 归档的 Flutter 客户端（对照参考，非主线）
 - `ai/` — AI 识别模块（Python 包：mock 与云端两种识别实现）
 
@@ -336,7 +340,8 @@ AI 识别药物与药片核对（`POST /ai/identify` + `POST /verify-image`）�
   `SMA_AI_BASE_URL`（默认 `https://api.minimax.cn/v1`）、`SMA_AI_API_KEY`（**空 = 未配置**，
   此时返回业务失败「AI 识别服务未配置」，**绝不能退化成 mock**）、`SMA_AI_MODEL`
   （默认 `MiniMax-M3.1-Flash`）、`SMA_AI_TIMEOUT_SECONDS`（默认 45）、
-  `SMA_AI_MOCK`（`echo`/`different`/`mismatch`/`short`/`unknown`，**测试专用**，
+  `SMA_AI_MOCK`（`echo`/`different`/`mismatch`/`extra`/`short`/`unknown`，
+  **测试专用**，
   非空时强制走假实现）。
   **API key 绝不进仓库**，异常消息里也不许带 key。
 - **调模型用标准库 `urllib.request`**，不引入 httpx/requests——仓库的依赖清单里本来就没有它们。
@@ -368,8 +373,9 @@ AI 识别药物与药片核对（`POST /ai/identify` + `POST /verify-image`）�
 
 - **`ai/` 是 AI 识别模块的 Python 包**，内含 mock 与云端两种识别实现：
   mock 供测试用（`SMA_AI_MOCK`），云端实现走环境变量里的配置。
-  它有**两个**能力：`identify()`（建计划时识别药名与外观）与
-  `judge()`（核对时判定参考照片与本次照片是不是同一种药）。
+它有**三个**能力：`identify()`（建计划时识别药名与外观）、
+`judge()`（核对时判定参考照片与本次照片是不是同一种药）与
+`compare()`（**纯函数**：把判定结果与服药计划比对，得出核对结论）。
 - **没有 CI 配置、没有 pre-commit、没有 lint/format 工具配置**——不要假设存在这些。
 - **没有远程子模块、`.env` 示例、Dockerfile**——本地开发就是直接 `pip install` + `uvicorn`。
 
