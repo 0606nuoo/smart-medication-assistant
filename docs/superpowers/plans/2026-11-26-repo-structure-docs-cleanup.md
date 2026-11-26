@@ -1488,13 +1488,17 @@ git ls-files -z | xargs -0 -I{} sh -c '[ -f "{}" ] && [ ! -s "{}" ] && echo "空
 grep -rn "前端计划采用 Flutter\|前端采用 Flutter\|Flutter App 前端\|约定 Flutter\|使用 OpenCV\|、YOLO" \
   --include='*.md' . \
   | grep -v '^./legacy/' | grep -v '^./docs/archive/' | grep -v '^./docs/superpowers/'
-grep -rn "一行未改\|唯一测试模块\|next_time\|today_status" --include='*.md' .
+grep -rn "一行未改\|唯一测试模块\|next_time\|today_status" --include='*.md' . \
+  | grep -v '^./docs/superpowers/'
 ```
 
 **Expected**: 两条都**无输出**。
 
 > 同 Task 3 的说明：**不要**用宽泛的 `grep -i "flutter"`——正当的历史沿革陈述
 > （"客户端已从 Flutter 换成原生 Kotlin"）不是过时表述。
+>
+> 排除 `docs/superpowers/` 的理由同上：那里是**设计与实施记录**，
+> **引用**过时说法正是它们的用途（记录"要改什么"）。
 
 - [ ] **Step 6: 行尾未被破坏**
 
@@ -1508,21 +1512,28 @@ git diff --stat
 
 - [ ] **Step 7: 确认 `AGENTS.md` 的关键陷阱没被删**
 
-**基准是 `e6cfa8e`**（WIP 提交之前，`AGENTS.md` 已含完整的关键陷阱章节）。
+**基准是 `044d76b`**（本次仓库整理的起点，即在途工作提交）。
 ⚠️ **不能用 `main`**——`main` 分支上还没有 `AGENTS.md`（它在 `dev` 上开发），
 拿 `main` 比会显示 487 行"新增"，证明不了任何事。
+⚠️ **也不能用 `e6cfa8e`**——那是在途工作**之前**，而 WIP 本身合法地改了
+`AGENTS.md`（补 `/ai/identify` 相关内容），会误报 20 处删除。
+
+相对 `044d76b` 的删除**只应出现在「仓库结构」与「仓库」两个小节**——
+那正是计划要订正的（"一行未改"、"唯一测试模块"、目录结构、
+`SMA_AI_MOCK` 取值、ai 能力数量）。「关键陷阱」章节必须一字未动：
 
 ```bash
-git diff e6cfa8e -- AGENTS.md | grep "^-" | grep -v "^---"
+# 关键陷阱章节未删：删除行只应落在允许订正的两个小节里
+git diff 044d76b -- AGENTS.md | grep "^-" | grep -v "^---" \
+  | grep -vE "data/sync/|domain/|backend/|tests/test_api|docs/|requirements.md|android_client_design.md|superpowers/|SMA_AI_MOCK|identify\(\)|judge\(\)|一行未改|唯一测试模块"
 ```
 
-**Expected**: **无输出**——`AGENTS.md` 相对 `e6cfa8e` 没有删除任何一行，
-只有新增与修改。这就是"关键陷阱一字不删"的证明。
+**Expected**: **无输出**。
 
-若要进一步确认关键陷阱章节本身完整，可对比行数（当前应 ≥ 基准）：
+若要确认关键陷阱章节本身完整，可对比行数（当前应 ≥ 基准）：
 
 ```bash
-git show e6cfa8e:AGENTS.md | wc -l
+git show 044d76b:AGENTS.md | wc -l
 wc -l AGENTS.md
 ```
 
