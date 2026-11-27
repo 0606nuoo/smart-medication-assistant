@@ -421,7 +421,11 @@ AI 识别药物与药片核对（`POST /ai/identify` + `POST /verify-image`）�
 它有**三个**能力：`identify()`（建计划时识别药名与外观）、
 `judge()`（核对时判定参考照片与本次照片是不是同一种药）与
 `compare()`（**纯函数**：把判定结果与服药计划比对，得出核对结论）。
-- **没有 CI 配置、没有 pre-commit、没有 lint/format 工具配置**——不要假设存在这些。
+- **有 GitHub Actions CI**（`.github/workflows/ci.yml`）：推到 `main`/`dev` 或开 PR 时
+  跑后端单测 + 客户端 JVM 单测与构建（后端那个 job **在仓库根目录跑**，
+  靠 cwd 进 `sys.path`）。仪器测试单独一个说明性 workflow
+  （`.github/workflows/instrumented.yml`），**不进主 CI**。
+  **没有 pre-commit、没有 lint/format 工具配置**——别假设存在这些。
 - **没有远程子模块、`.env` 示例、Dockerfile**——本地开发就是直接 `pip install` + `uvicorn`。
 
 ## 本机环境注意事项

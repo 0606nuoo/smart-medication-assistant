@@ -1,0 +1,59 @@
+name: CI
+
+# 推上去就跑：后端契约测试 + 客户端 JVM 单测与构建。
+# 仪器测试（app/src/androidTest/）不在这里——要模拟器，慢且容易抖，
+# 它单独放在 .github/workflows/instrumented.yml。
+on:
+  push:
+    branches:
+      - main
+      - dev
+  pull_request:
+
+jobs:
+  backend:
+    name: 后端单测
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      # requirements.txt 不钉版本 → CI 装到的就是当下最新的 fastapi / pydantic，
+      # 跟开发者新装一份虚拟环境拿到的一样。
+      # python-multipart 在里面（硬依赖），所以 multipart 那批用例会真跑，不会静默跳过。
+      - run: python -m pip install -r backend/requirements.txt
+      # 必须在仓库根目录跑：测试 import 的是 ai.* 与 backend.*，
+      # 仓库没有 pyproject.toml，靠 cwd 进 sys.path。PYTHONPATH: . 是保险。
+      - run: python -m unittest backend.tests.test_api backend.tests.test_ai -v
+        env:
+          PYTHONPATH: .
+
+  android:
+    name: 客户端 JVM 单测 + 构建
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # JDK 17：kotlin.jvmToolchain(17) 与 compileOptions 都是 VERSION_17。
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - uses: android-actions/setup-android@v3
+      # ⚠️ platforms;android-37.0 是唯一没验证过的一环：
+      # 本机装的是 platforms/android-37.0（ApiLevel 37.0），但 sdkmanager 的包名
+      # 没在本机验证过（本机没装 cmdline-tools，无法用 sdkmanager --list 核对）。
+      # 第一次跑 CI 时请先看这一步的日志：报 "package not found" 就把包名
+      # 改成仓库里实际有的那个。
+      - run: sdkmanager "platforms;android-37.0" "build-tools;36.0.0" "platform-tools"
+      # Kotlin 编译器的执行策略是机器级配置（不进仓库），CI 里写进 ~/.gradle。
+      - name: 让 Kotlin 编译器在 Gradle 进程内运行
+        run: echo "kotlin.compiler.execution.strategy=in-process" >> ~/.gradle/gradle.properties
+      # 不写 local.properties：sdk.dir 是 gitignore 的，CI 靠 ANDROID_HOME
+      #（android-actions/setup-android 会设）。
+      # android.suppressUnsupportedCompileSdk=37.0 已在 android/gradle.properties 里，CI 不用管。
+      - run: ./gradlew :app:testDebugUnitTest :app:assembleDebug
+        working-directory: android
