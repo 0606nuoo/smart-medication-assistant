@@ -33,7 +33,11 @@ name: 仪器测试（说明性）
 #         - uses: actions/setup-java@v4
 #           with: { distribution: temurin, java-version: '17' }
 #         - uses: gradle/actions/setup-gradle@v4
-#         - uses: android-actions/setup-android@v3
+#         # **不要**用 android-actions/setup-android@v3：它默认装 `tools` 包，
+#         # 那个包已下架 → "Failed to find package 'tools'"，job 直接挂。
+#         # runner 自带 sdkmanager（见 ci.yml 里那段说明）。
+#         - name: 接受 SDK 许可
+#           run: yes | sdkmanager --licenses > /dev/null || true
 #         - run: sdkmanager "platforms;android-37.0" "build-tools;36.0.0" "platform-tools"
 #         - name: 让 Kotlin 编译器在 Gradle 进程内运行
 #           run: echo "kotlin.compiler.execution.strategy=in-process" >> ~/.gradle/gradle.properties

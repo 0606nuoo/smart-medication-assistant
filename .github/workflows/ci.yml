@@ -42,18 +42,24 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
-      - uses: android-actions/setup-android@v3
-      # ⚠️ platforms;android-37.0 是唯一没验证过的一环：
-      # 本机装的是 platforms/android-37.0（ApiLevel 37.0），但 sdkmanager 的包名
-      # 没在本机验证过（本机没装 cmdline-tools，无法用 sdkmanager --list 核对）。
-      # 第一次跑 CI 时请先看这一步的日志：报 "package not found" 就把包名
-      # 改成仓库里实际有的那个。
+      # ubuntu-latest runner **自带** Android SDK 与 sdkmanager（ANDROID_HOME 已设，
+      # cmdline-tools 也在 PATH 上）。
+      #
+      # ⚠️ **故意不用** `android-actions/setup-android@v3`：它默认会装 `tools` 包，
+      # 而那个包已经从 Google 的 SDK 仓库下架了 →
+      # "Warning: Failed to find package 'tools'" → 整个 job 直接挂掉
+      # （2026-11-27 首次跑 CI 就是这么挂的）。runner 自带的 sdkmanager 够用。
+      - name: 接受 SDK 许可
+        run: yes | sdkmanager --licenses > /dev/null || true
+      # ⚠️ platforms;android-37.0 的包名以本机 source.properties 为准
+      # （AndroidVersion.ApiLevel=37.0）。若报 "package not found"，
+      # 就改成仓库里实际有的那个（先 `sdkmanager --list | grep platforms` 核对）。
       - run: sdkmanager "platforms;android-37.0" "build-tools;36.0.0" "platform-tools"
       # Kotlin 编译器的执行策略是机器级配置（不进仓库），CI 里写进 ~/.gradle。
       - name: 让 Kotlin 编译器在 Gradle 进程内运行
         run: echo "kotlin.compiler.execution.strategy=in-process" >> ~/.gradle/gradle.properties
       # 不写 local.properties：sdk.dir 是 gitignore 的，CI 靠 ANDROID_HOME
-      #（android-actions/setup-android 会设）。
+      #（runner 自带，已设好）。
       # android.suppressUnsupportedCompileSdk=37.0 已在 android/gradle.properties 里，CI 不用管。
       - run: ./gradlew :app:testDebugUnitTest :app:assembleDebug
         working-directory: android
