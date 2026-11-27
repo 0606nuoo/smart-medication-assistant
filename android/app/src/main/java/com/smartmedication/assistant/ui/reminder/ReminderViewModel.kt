@@ -132,7 +132,10 @@ class ReminderViewModel(
         if (plan == null) {
             DoseStatus.PENDING
         } else {
-            TodayPlanner.statusOf(plan, records, TodayPlanner.today(LocalDateTime.now()))
+            // 传 `now`（而不是"今天的日期"）：漏服判定要的是**时刻**——
+            // 过了计划时刻 + 宽限期还没确认，这一顿显示「待确认」。
+            // 用户隔了两小时才点通知进来，就是要看到"还没确认"。
+            TodayPlanner.statusOf(plan, records, LocalDateTime.now())
         }
     }.stateIn(
         scope = viewModelScope,

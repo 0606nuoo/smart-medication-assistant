@@ -214,8 +214,9 @@ class ScreensTest {
 
         composeRule.onNodeWithText("已完成").assertIsDisplayed()
         composeRule.onNodeWithText("延迟完成").assertIsDisplayed()
-        // pending 与 unconfirmed 在界面上都显示「待完成」。
-        composeRule.onAllNodesWithText("待完成").assertCountEquals(2)
+        // pending 是「待完成」，unconfirmed（漏服）是「待确认」——两个不同的状态。
+        composeRule.onAllNodesWithText("待完成").assertCountEquals(1)
+        composeRule.onNodeWithText("待确认").assertIsDisplayed()
     }
 
     // ---------- 按钮与尺寸 ----------
