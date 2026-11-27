@@ -119,6 +119,10 @@ cd android
 - **「没取到」≠「确实没有」**：界面状态机是 `加载中 > 加载失败 > 内容`。
   还没加载时显示「今日无服药计划」，那是在替老人断言"今天不用吃药"——假终态比慢一拍
   严重得多。`UiState`（`ui/components/UiState.kt`）就是这个语义的载体。
+  **错误态那颗「重试」必须真的重试**——空回调 `onRetry = {}` 是颗点了没反应的按钮，
+  比没有还糟。记录弹层与计划列表用 `reload` 触发器重新读本地库
+  （`catch` 要放在 `flatMapLatest` **里面**：放外面的话上游一失败整个流就结束了，
+  `reload` 再怎么加也传不下去）。
 - **时间必须补零**：后端挑"下一顿"用的是**字符串比较**（`row["time"] >= current_time`），
   `"9:00"` 会排在 `"10:00"` 后面挑错。所有时间出入客户端一律过 `domain/TimeFormat.kt`。
 - **本地优先（local-first）**：计划与记录存在本机库（`data/local/`，DataStore + JSON），
@@ -134,6 +138,12 @@ cd android
     `adoptMatchingRemote` 兜住——远端已有内容完全相同的计划就**认领**它，别再建一个。
   - **本地库 JSON 坏了不许崩**：解析失败返回空库 + 一行日志；清库后第一次联网同步
     会把后端的计划导回来，这是镜像的天然自愈能力。
+  - **`schemaVersion` 对不上也当空库**：`LocalStore.decode` 会检查版本，
+    读到的不是 `LocalDb.SCHEMA_VERSION` 就按空库处理（只记日志，不记内容）。
+    本地库是**权威来源**，读不懂结构时不能猜——猜错了就是给老人显示一份
+    "今天不用吃药"的假数据。
+    **以后 `SCHEMA_VERSION` 涨上去时，老数据要在这里迁移**（迁移点就在那一行），
+    别把老数据当坏数据丢掉，也别把 `checkSchemaVersion` 改成"放行一切"。
   - **日志里不许出现本地库的内容**：库里是**服药计划与服药记录**（健康数据）。
     解码异常的 message 会带出错那段的 JSON 片段——写进 logcat 等于把病情泄给
     任何能读日志的人。只记异常类型，不记消息，也不记请求体。
@@ -149,6 +159,11 @@ cd android
   - **一项失败不能拖死整轮同步**：后端对业务失败也是抛异常（HTTP 200 + `success:false`），
     一项失败就中止整轮的话，这条记录会永远卡住，后面的记录再也传不上去。
     逐项兜住，失败项保留 pending；远端说「不存在」就地收敛（本地是权威 → 重建）。
+  - **同步引擎靠 `LocalDbGateway` 接口才可测**：`SyncEngine` 只用本地库的两个方法
+    （`snapshot` / `mutate`），所以依赖的是 `data/local/LocalDbGateway.kt` 这个窄接口，
+    不是具体的 `LocalStore`（它依赖 DataStore 与 Context，JVM 里起不来）。
+    改这个接口前先想清楚：**谁需要被替换**才值得抽出去，别顺手加方法。
+    `data/sync/SyncEngineTest.kt` 钉着三条顺序与容错语义——纯函数对了、顺序错了，一样是坏的。
 - **本地 id 是 `Long`，PendingIntent 请求码是 `Int`**：请求码 = 本地 id（有上限护栏）；
   **每日提醒与稍后提醒同码，靠 intent 的 action 区分**——不要再用 `planId + 100000`
   的偏移（那会造成跨计划的号码撞车，只是靠 action 侥幸没出事）。身份靠 extras
@@ -221,9 +236,14 @@ cd android
   页面里再挂一个，同一条提示会因为所在路由不同而出现在不同地方。
 - **启动图标不是可有可无的**：原来用的是 Flutter 模板默认的 logo，现在是自适应图标
   （矢量前景 + `mipmap-anydpi-v26`）。`minSdk 26` → 不需要 legacy PNG 兜底。
-- **计划时间不合法时不要留白**：后端不校验 `time`，直接调 API 能建出 `time=""` 的计划。
-  首页「下一次服药」卡片遇到非法时间要显示「时间未设置」（error 色），
+- **计划时间不合法时不要留白**：客户端遇到非法时间要显示「时间未设置」（error 色），
   空白看着像"没加载出来"。闹钟调度那边已经会跳过这类计划（排不了）。
+  **后端现在会拒掉新建时的非法 `time`**（`PlanCreate.time` 有 `HH:MM` 正则，不合法回 422），
+  但**旧数据**里可能还有不带零的（那是在加校验之前建的）——所以客户端这道防线**不能撤**。
+- **`time` 的格式在客户端要补零、在后端要校验**：后端挑"下一顿"用的是**字符串比较**
+  （`row["time"] >= current_time`），`"9:00"` 会排在 `"10:00"` 后面挑错。
+  客户端写路径一律过 `domain/TimeFormat.kt`；后端用 pydantic 的 `pattern` 兜一道。
+  改这个正则要同步改 `docs/api_design.md` 的 2.3 节。
 - **AGP 9 的内置 Kotlin 迁移**：当前用的是经典 DSL + 显式 `org.jetbrains.kotlin.android`
   插件（`gradle.properties` 里 `android.newDsl=false`、`android.builtInKotlin=false`），
   与 `legacy/flutter-app/android` 相同的已验证组合。AGP 会提示可以迁移到内置 Kotlin，
@@ -368,6 +388,22 @@ AI 识别药物与药片核对（`POST /ai/identify` + `POST /verify-image`）�
   重复 confirm 走的是幂等分支（直接返回已有记录），**不覆盖**它原来的 `verified`；
   snooze 新建的待完成记录 `verified = 0`（还没确认服用，谈不上核对过）。
 - **日志里不许出现计划内容、识别结果、图片字节**——那些是健康数据。
+- **后端日志只记「发生了什么」，不记「里面有什么」**：
+  请求记**方法 + 路由模板 + 状态码 + 耗时**（记模板 `/plans/{plan_id}` 而不是实际路径，
+  模板里没有计划编号）；AI 调用记**成败 + 耗时 + 异常类型**。
+  **异常只记 `type(e).__name__`，不记 `str(e)`**——模型返回的内容可能就在消息里。
+  日志级别用 `SMA_LOG_LEVEL` 调（默认 INFO）。
+  `backend/main.py` 里的 `log_request` 中间件是唯一的请求日志出口，别在路由里另写一遍。
+- **Starlette 抛的 `HTTPException` 不是 FastAPI 那个**：
+  `fastapi.HTTPException` 是 `starlette.exceptions.HTTPException` 的**子类**，
+  捕获子类**接不住**父类。`request.form()` 解析失败时 Starlette 抛的是**父类**，
+  只 catch `fastapi.HTTPException` 会漏——漏了就变成 HTTP 400 + `{"detail":...}`，
+  客户端拿到的不是中文提示，而是一句老人看不懂的英文。
+  `backend/main.py` 的两个 multipart 端点里两个都捕获了，别把 `StarletteHTTPException` 删掉。
+- **数据库失败也走信封**：所有路由的 `sqlite3.Error` 都兜成
+  HTTP 200 + `{"success": false, ...}`，不是 500。客户端因此只需要处理一种失败形状。
+  新加路由时记得 `try/finally` 关连接——`GET /plans` 与 `POST /plans` 曾经漏过，
+  异常时连接不关。
 
 ### 仓库
 
@@ -449,6 +485,19 @@ AI 识别药物与药片核对（`POST /ai/identify` + `POST /verify-image`）�
   - `TodayPlannerTest` — 客户端挑"下一顿"的规则（逐条对齐后端 `get_today_plans`）。
   - `IconContrastTest` — 图标片前景/圆底对比度 ≥ 4.5:1。
   - `AlarmRequestCodeTest` — 请求码映射与"每日/稍后同码但 action 不同"。
+- 收口这一轮（2026-11-27）新增的测试：
+  - 后端 `backend/tests/test_api.py` — 补上此前的盲区：`AiRequestError` 路径、
+    **multipart 解析失败**（这条真找出了一个 bug：Starlette 抛的 `HTTPException`
+    是 FastAPI 那个的**父类**，只 catch 子类接不住）、content-length 前置守卫
+    （identify 2MB / verify 32MB）、参考照片超限、`plan_json` 为空与 `plan_id` 非法、
+    `time` 格式校验的 422。
+  - 后端 `backend/tests/test_ai.py` — 补上**真实传输层**的错误路径
+    （`urllib_transport` 的 HTTPError / URLError）、断言 `SMA_AI_TIMEOUT_SECONDS`
+    真的传到了 urlopen、断言异常消息里没有 key。
+  - 客户端 `SyncEngineTest` — **同步引擎整轮跑起来**：先推计划再推记录、
+    计划没同步上去时记录不许发、一项失败不拖死整轮、远端已删就地收敛、
+    导入远端计划后会重排闹钟。
+  - 客户端 `LocalDbCodecTest` — 补上 `schemaVersion` 对不上时按空库处理。
 - 拍照核对之后新增的测试：
   - 后端 `backend/tests/test_ai.py` — AI 模块的**纯函数**用例（比对算法、提示词、
     配置读取、识别器切换、VLM 线格式与容错解析）。不碰网络不碰数据库。
@@ -474,10 +523,13 @@ AI 识别药物与药片核对（`POST /ai/identify` + `POST /verify-image`）�
 ## 修改前先看
 
 - 接口契约以 `docs/api_design.md` 为准；如果改动与之冲突，**先更新文档**，再改代码与测试。
-- **契约以实现为准**：`docs/api_design.md` 与 `backend/main.py` 有两处不一致，客户端按实现建模：
+- **契约以实现为准**：`docs/api_design.md` 与 `backend/main.py` 现在是**对齐的**
+  （2026-11-27 订正过一轮：422 的形状、`/records` 的分组结构、图片上限、
+  `delayed`/`unconfirmed` 的产生路径、鉴权与部署边界，都写进文档了）。
+  客户端一律按实现建模。改动后端契约时，**客户端 DTO、契约文档与契约测试要一起改**。
+  两处结构性差异仍然存在，是**有意为之**，不是待修的错：
   - `/plans/today` 的 `next_plan.medicines` **不带 `note`**（只有 `GET /plans/{id}` 带）；
-  - `/records` 的 `time` 是 `HH:mm`，不是文档里写的完整时间戳。
-  改动后端契约时，**客户端 DTO 与契约测试要一起改**。
+  - `/records` **不带 `plan_id`**（客户端按名称快照反查本地计划）。
 - 简单新增字段：先检测 `PRAGMA table_info`，字段缺失时再 `ALTER TABLE ... ADD COLUMN`，
   不要为此复制替换整张表。修改外键等不能直接 ALTER 的结构时，才参考
   `migrate_records_for_plan_deletion`，在同一事务内复制数据、替换表、保留自增序号，

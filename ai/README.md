@@ -4,11 +4,14 @@
 
 ## 两个能力
 
-| 能力 | 在哪 | 干什么 |
-|---|---|---|
-| `identify(image_bytes)` | `ai/recognizer.py` | 建计划时识别照片里的药：读出药盒上的中文药名，或描述散装药片的外观 |
-| `judge(image_bytes, references, plan)` | `ai/recognizer.py` | 服用前判定：参考照片与本次照片**是不是同一种药** |
-| `compare(plan, judgement)` | `ai/compare.py` | **纯函数**：把判定结果与服药计划比对，得出核对结论 |
+`ai/recognizer.py` 里是**接口**（Protocol）与工厂；**实现**分两份——
+云端在 `ai/vlm_recognizer.py`，测试用的假实现 `ai/mock_recognizer.py`。
+
+| 能力 | 接口在哪 | 实现在哪 | 干什么 |
+|---|---|---|---|
+| `identify(image_bytes)` | `ai/recognizer.py` | `ai/vlm_recognizer.py` / `ai/mock_recognizer.py` | 建计划时识别照片里的药：读出药盒上的中文药名，或描述散装药片的外观 |
+| `judge(image_bytes, references, plan)` | `ai/recognizer.py` | `ai/vlm_recognizer.py` / `ai/mock_recognizer.py` | 服用前判定：参考照片与本次照片**是不是同一种药** |
+| `compare(plan, judgement)` | `ai/compare.py` | 就是它自己 | **纯函数**：把判定结果与服药计划比对，得出核对结论 |
 
 `identify()` 只是替用户省打字——**认错了要能改**，照片才是核对时的证据。
 
