@@ -8,6 +8,7 @@ import json
 import os
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError, URLError
 
 from ai.compare import LOW_CONFIDENCE_THRESHOLD, compare
 from ai.config import AiConfig, load_config
@@ -22,7 +23,11 @@ from ai.schemas import (
     PlanSnapshot,
     VerifyJudgement,
 )
-from ai.vlm_recognizer import VlmRecognizer, _image_media_type
+from ai.vlm_recognizer import (
+    VlmRecognizer,
+    _image_media_type,
+    urllib_transport,
+)
 
 
 LOW_CONFIDENCE_SENTENCE = "存在无法可靠识别的药片，请人工确认。"
@@ -621,6 +626,70 @@ class VlmRecognizerTests(unittest.TestCase):
             recognizer.identify(b"")
         with self.assertRaises(AiRequestError):
             recognizer.judge(b"", [(0, b"ref0")], self.plan)
+
+    def test_超时真的传给了传输层(self):
+        """SMA_AI_TIMEOUT_SECONDS 必须真的到达 urlopen。
+
+        以前只是把 timeout 取出来，没断言它等于什么——
+        配置写错了也没人知道。
+        """
+        transport = self.transport({"output_text": "{}"})
+        recognizer = VlmRecognizer(
+            AiConfig(api_key="test-key", timeout_seconds=12.5), transport
+        )
+
+        recognizer.identify(b"photo")
+
+        self.assertEqual(self.requests[0][3], 12.5)
+
+    def test_环境变量里的超时会传到传输层(self):
+        with patch.dict(os.environ, {
+            "SMA_AI_API_KEY": "test-key",
+            "SMA_AI_MOCK": "",
+            "SMA_AI_TIMEOUT_SECONDS": "9",
+        }):
+            config = load_config()
+        transport = self.transport({"output_text": "{}"})
+        recognizer = VlmRecognizer(config, transport)
+
+        recognizer.identify(b"photo")
+
+        self.assertEqual(self.requests[0][3], 9)
+
+    def test_传输层遇到HTTP错误时抛AiRequestError(self):
+        """真实传输层的错误路径此前**一次都没跑过**——全都注入了假 transport。
+
+        只报状态码，**不报响应体**：响应体里可能有识别结果（健康数据）。
+        """
+        error = HTTPError(
+            "https://api.minimax.cn/v1/responses", 503, "Service Unavailable",
+            {}, None,
+        )
+        with patch("ai.vlm_recognizer.urlopen", side_effect=error):
+            with self.assertRaises(AiRequestError) as caught:
+                urllib_transport("https://example.invalid/v1", {}, b"body", 5.0)
+        self.assertIn("503", str(caught.exception))
+        self.assertNotIn("Service Unavailable", str(caught.exception))
+
+    def test_传输层连不上时抛AiRequestError(self):
+        with patch("ai.vlm_recognizer.urlopen", side_effect=URLError("no route")):
+            with self.assertRaises(AiRequestError):
+                urllib_transport("https://example.invalid/v1", {}, b"body", 5.0)
+
+    def test_传输层的错误消息里没有key(self):
+        """异常消息会一路带到日志与接口回显里——不许带 key。"""
+        error = HTTPError(
+            "https://api.minimax.cn/v1/responses", 401, "Unauthorized",
+            {}, None,
+        )
+        with patch("ai.vlm_recognizer.urlopen", side_effect=error):
+            with self.assertRaises(AiRequestError) as caught:
+                urllib_transport(
+                    "https://example.invalid/v1",
+                    {"Authorization": "Bearer secret-key"},
+                    b"body", 5.0,
+                )
+        self.assertNotIn("secret-key", str(caught.exception))
 
 
 if __name__ == "__main__":

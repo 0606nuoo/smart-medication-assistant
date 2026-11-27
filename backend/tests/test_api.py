@@ -1,5 +1,7 @@
+import asyncio
 import importlib.util
 import json
+import logging
 import os
 import socket
 import sqlite3
@@ -15,9 +17,10 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import uvicorn
+from starlette.requests import Request as StarletteRequest
 
 from ai.config import AiConfig
-from ai.errors import AiResponseError
+from ai.errors import AiRequestError, AiResponseError
 from ai.vlm_recognizer import VlmRecognizer
 from backend import database
 
@@ -76,6 +79,8 @@ class ApiTests(unittest.TestCase):
         from backend import main
 
         cls.main = main
+        # 测试输出只留警告：请求日志一行行刷出来会把断言结果淹掉。
+        logging.getLogger("sma.api").setLevel(logging.WARNING)
         database.init_db()
         clock_patch = patch.object(main, "datetime", FixedDatetime)
         clock_patch.start()
@@ -944,6 +949,42 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(set(result), {"success", "message", "data"})
         return result
 
+    def post_raw_multipart(self, path, body, boundary="B"):
+        """发一个**故意坏掉**的 multipart 请求体。"""
+        request = Request(
+            self.base_url + path,
+            data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
+        try:
+            response = urlopen(request, timeout=30)
+        except HTTPError as error:
+            response = error
+        with response:
+            self.assertEqual(response.status, 200)
+            result = json.load(response)
+        self.assertEqual(set(result), {"success", "message", "data"})
+        return result
+
+    def call_handler_with_content_length(self, handler, path, content_length):
+        """直接调 handler，并伪造一个 content-length 头。
+
+        content-length 守卫要读的是**请求头**，不是请求体。
+        真发一个超大的请求体会让服务端在读完之前就回响应，
+        客户端写 body 写一半就被断开——测的是服务器，坏的却是客户端。
+        """
+        scope = {
+            "type": "http",
+            "http_version": "1.1",
+            "method": "POST",
+            "path": path,
+            "query_string": b"",
+            "headers": [(b"content-length", str(content_length).encode())],
+        }
+        request = StarletteRequest(scope)
+        return asyncio.run(handler(request))
+
     def ai_env(self, mock="", api_key=""):
         """局部翻转 AI 相关环境变量。
 
@@ -1345,6 +1386,147 @@ class ApiTests(unittest.TestCase):
         self.assertFalse(result["success"])
         self.assertEqual(result["message"], "识别结果无法解析，请重新拍照")
         self.assertIsNone(result["data"])
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_identify_reports_request_failure(self):
+        """AI 服务连不上（超时、网络不通）时的文案。
+
+        这条路径此前**一个用例都没有**——只测过「结果解析不了」。
+        """
+        class UnreachableRecognizer:
+            def identify(self, image_bytes):
+                raise AiRequestError("识别服务连接失败")
+
+            def judge(self, image_bytes, references, plan):
+                raise AiRequestError("识别服务连接失败")
+
+        with patch.object(self.main, "get_recognizer",
+                          return_value=UnreachableRecognizer()):
+            result = self.post_multipart("/ai/identify", {}, {
+                "image": (PNG_1X1, "photo.png"),
+            })
+        self.assertFalse(result["success"])
+        self.assertEqual(result["message"], "识别服务暂时不可用，请稍后重试")
+        self.assertIsNone(result["data"])
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_verify_image_reports_request_failure(self):
+        class UnreachableRecognizer:
+            def identify(self, image_bytes):
+                raise AiRequestError("识别服务连接失败")
+
+            def judge(self, image_bytes, references, plan):
+                raise AiRequestError("识别服务连接失败")
+
+        with patch.object(self.main, "get_recognizer",
+                          return_value=UnreachableRecognizer()):
+            result = self.post_multipart("/verify-image", {
+                "plan_json": self.sample_plan_json(),
+            }, self.reference_files(0, 1))
+        self.assertFalse(result["success"])
+        self.assertEqual(result["message"], "识别服务暂时不可用，请稍后重试")
+        self.assertIsNone(result["data"])
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_identify_rejects_malformed_multipart(self):
+        """multipart 本身坏掉时的文案。
+
+        不是业务失败，是**请求没被正确解析**——但前端只认得中文提示，
+        所以回业务失败信封，而不是让 FastAPI 抛 400。
+        """
+        result = self.post_raw_multipart(
+            "/ai/identify",
+            b"--B\r\nnot-a-header\r\n\r\ndata\r\n--B--\r\n",
+        )
+        self.assertFalse(result["success"])
+        self.assertEqual(result["message"], "图片解析失败，请重新拍照")
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_verify_image_rejects_malformed_multipart(self):
+        result = self.post_raw_multipart(
+            "/verify-image",
+            b"--B\r\nnot-a-header\r\n\r\ndata\r\n--B--\r\n",
+        )
+        self.assertFalse(result["success"])
+        self.assertEqual(result["message"], "图片解析失败，请重新拍照")
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_verify_image_rejects_oversized_reference_photo(self):
+        """参考照片超限也要拦——不能只拦本次照片。
+
+        某味药没有参考照片时不发那个 part，但**发了**的必须限大小，
+        否则一个 part 就能把整个请求撑爆。
+        """
+        oversized = b"\x00" * (1_572_864 + 1)
+        result = self.post_multipart("/verify-image", {
+            "plan_json": self.sample_plan_json(),
+        }, {
+            "image": (PNG_1X1, "current.png"),
+            "reference_0": (oversized, "reference_0.png"),
+        })
+        self.assertFalse(result["success"])
+        self.assertEqual(result["message"], "图片太大，请重新拍照")
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_verify_image_without_any_plan_is_a_business_failure(self):
+        """plan_json 存在但 medicines 是空的——没有可比对的基准。"""
+        result = self.post_multipart("/verify-image", {
+            "plan_json": json.dumps({"title": "晚间服药", "time": "20:00",
+                                     "medicines": []}, ensure_ascii=False),
+        }, self.reference_files(current=True))
+        self.assertFalse(result["success"])
+        self.assertEqual(result["message"], "没有可比对的服药计划")
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_verify_image_with_invalid_plan_id_is_a_business_failure(self):
+        """plan_id 不是数字，当成「没给基准」——不是 500，也不是别的错。"""
+        result = self.post_multipart("/verify-image", {
+            "plan_id": "不是数字",
+        }, self.reference_files(current=True))
+        self.assertFalse(result["success"])
+        self.assertEqual(result["message"], "没有可比对的服药计划")
+
+    def test_create_plan_rejects_unpadded_time(self):
+        """时间必须补零——后端挑「下一顿」用的是字符串比较。
+
+        `"9:00"` 会排在 `"10:00"` 后面，挑错药。客户端一律补零，
+        这里再兜一道：非法格式直接 422，不让它进库。
+        """
+        result = self.request("POST", "/plans", {
+            "title": "Plan 9:00",
+            "time": "9:00",
+            "medicines": [],
+        }, expected_status=422)
+        self.assertIn("detail", result)
+
+    def test_update_plan_rejects_unpadded_time(self):
+        plan = self.create_plan("20:00")
+        result = self.request("PUT", f"/plans/{plan}", {
+            "title": "Plan 9:00",
+            "time": "9:00",
+            "medicines": [],
+        }, expected_status=422)
+        self.assertIn("detail", result)
+
+    def test_identify_rejects_oversized_content_length(self):
+        """请求体超限时要在读 body 之前就挡住。
+
+        直接调 handler：真发一个 2MB 的请求体，服务器会在读完之前
+        就回响应，客户端那边写 body 写一半就被断开——测的是服务器的
+        行为，却会变成客户端的偶发失败。
+        """
+        result = self.call_handler_with_content_length(
+            self.main.ai_identify, "/ai/identify", 2_000_001
+        )
+        self.assertFalse(result["success"])
+        self.assertEqual(result["message"], "图片太大，请重新拍照")
+
+    def test_verify_image_rejects_oversized_content_length(self):
+        result = self.call_handler_with_content_length(
+            self.main.verify_image, "/verify-image", 32_000_001
+        )
+        self.assertFalse(result["success"])
+        self.assertEqual(result["message"], "图片太大，请重新拍照")
 
     def test_medicine_appearance_round_trip(self):
         plan = self.create_plan("20:00", [
