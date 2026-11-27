@@ -1,0 +1,545 @@
+# AGENTS.md
+
+智能服药助手：**原生 Android 客户端（Kotlin + Jetpack Compose）+ FastAPI + SQLite**。
+客户端**本地优先（local-first）**：服药计划与服药记录存在本机库里，断网可看可改，
+联网时把本地改动同步回后端；后端是**远端镜像**，契约一个字没改。
+`ai/`（AI 识别模块）是 Python 包，内含 mock 与云端两种识别实现。
+
+> 2026-11 起前端已从 Flutter 换成原生 Kotlin。旧的 Flutter 工程完整归档在
+> `legacy/flutter-app/`（`git mv` 过去的，历史保留，仍可运行），**不再是主线**。
+> 它的测试与设计文档仍是原生端的对照参考。
+>
+> 2026-11-15 起界面换成 **Pixel 风格**（浅灰底 + 白色圆角分组卡片 + 圆形彩色图标片），
+> 导航收敛为**首页 + 设置**两屏（**取消底部导航栏**），服药记录降级成首页右上角
+> 悬浮按钮打开的**底部弹层**。
+
+## 仓库结构
+
+- `android/` — 原生 Android 客户端（Gradle 工程，单 module）
+  - `app/src/main/java/com/smartmedication/assistant/`
+    - `data/remote/` — `ApiClient`（手写 HTTP 客户端）、DTO
+    - `data/local/` — **本地库**（DataStore + JSON）：计划、记录、同步状态
+    - `data/prefs/` — `SettingsStore`（闹钟状态、设置项）
+    - `data/media/` — 照片压缩、参考照片仓库
+    - `data/repo/` — 仓库层与 DTO→领域模型映射
+    - `data/sync/` — **对账**（纯函数）+ **同步引擎**（推/拉）
+    - `domain/` — 领域模型（`domain/model/`）、状态枚举、`TimeFormat`、`TodayPlanner`（挑"下一顿"）
+    - `alarm/` — 闹钟调度、通知、开机重建（**只读本地库，不碰网络**）
+    - `ui/` — Compose 界面（每屏 = Screen + ViewModel）、Pixel 主题、共享组件、导航
+    - `config/` — `ApiConfig`（后端地址与明文豁免名单）
+    - `di/` — 手工依赖容器 `AppContainer` + ViewModel 工厂
+  - `app/src/test/` — JVM 单测（MockWebServer 覆盖契约全部失败路径；护栏测试读 manifest）
+  - `app/src/androidTest/` — 仪器测试（需模拟器）
+- `backend/` — FastAPI 服务与测试
+  - `main.py` — API 路由、Pydantic 模型
+  - `database.py` — SQLite 连接、DDL、内联迁移
+  - `tests/test_api.py` — 接口契约测试
+  - `tests/test_ai.py` — AI 模块的纯函数测试
+- `docs/` — `README.md`（**文档索引，先看它**）、`api_design.md`（接口契约）、
+  `page_design.md`（页面设计）、`android_client_design.md`（原生端设计）、
+  `archive/`（归档的历史文档）
+- `legacy/flutter-app/` — 归档的 Flutter 客户端（对照参考，非主线）
+- `ai/` — AI 识别模块（Python 包：mock 与云端两种识别实现）
+
+## 开发命令
+
+### 后端
+
+所有命令从仓库根目录执行，安装、启动和测试使用同一个 Python 虚拟环境。
+依赖清单在 `backend/requirements.txt`（仓库没有 `pyproject.toml`）：
+
+```bash
+python3 -m venv .venv && .venv/bin/python -m pip install -r backend/requirements.txt
+```
+
+其中 `python-multipart` 是 `POST /ai/identify` 与 `POST /verify-image`
+（multipart 上传）的**硬依赖**——
+starlette 的 `request.form()` 本身也要它，不只是 `UploadFile`。
+
+启动后端开发服务器：
+
+```bash
+.venv/bin/python -m uvicorn backend.main:app --reload
+# 监听 http://127.0.0.1:8000，文档在 /docs
+```
+
+运行测试（现有测试使用标准库 `unittest`，继续使用该运行方式，不引入 pytest）：
+
+```bash
+.venv/bin/python -m unittest backend.tests.test_api -v
+```
+
+Windows PowerShell 下，如果使用已有 `.venv` 但尚未激活，可直接指定解释器，避免误用全局 Python：
+
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn backend.main:app --reload
+.\.venv\Scripts\python.exe -m unittest backend.tests.test_api -v
+```
+
+受限 Windows 沙箱中，如果默认临时目录报 `unable to open database file` 或清理时报权限错误，
+可以仅为本次测试把临时目录设为仓库根目录，仍使用自动清理的独立临时数据库：
+
+```powershell
+.\.venv\Scripts\python.exe -c "import os, tempfile, runpy; tempfile.tempdir = os.getcwd(); runpy.run_module('unittest', run_name='__main__')" backend.tests.test_api -v
+```
+
+如果 API 测试仍在启动阶段失败，检查本地套接字权限；沙箱可能阻塞 Windows asyncio 初始化所需的回环连接。
+在获准的执行环境重跑后再判断接口是否失败，不要为绕过环境限制改成连接现有数据库。
+
+### Android 客户端
+
+命令一律在 `android/` 下执行，**必须用仓库内的 `./gradlew`**（系统 `gradle` 只是用来
+生成 wrapper 的；wrapper 钉在 9.3.1，与本机已缓存的发行包一致）：
+
+```bash
+cd android
+./gradlew :app:assembleDebug          # 出 APK
+./gradlew :app:testDebugUnitTest      # JVM 单测（不需要模拟器）
+./gradlew :app:connectedDebugAndroidTest   # 仪器测试（需要模拟器）
+```
+
+`local.properties` 里要有 `sdk.dir=/home/j0shua/Android/Sdk`（本机路径，已 gitignore）。
+
+**后端地址**默认 `http://10.0.2.2:8000`（模拟器访问宿主回环的别名），构建期可覆盖：
+
+```bash
+./gradlew :app:assembleDebug -Psma.apiBaseUrl=http://127.0.0.1:8000
+```
+
+覆盖值仍受明文豁免名单约束（有护栏测试盯着），详见「本机环境注意事项」。
+
+## 关键陷阱
+
+### 客户端
+
+- **失败判定的顺序不能改**：先判 HTTP 状态码 → 自己按 UTF-8 严格解字节 → 再解业务信封
+  → 最后解析 payload。FastAPI 的 422/404 返回的是 `{"detail":...}` 而不是信封，
+  先解信封会把 422 误当成业务失败；响应头声明的 charset 不可信（声明错了会静默
+  解出乱码而不报错）。详见 `android/.../data/remote/ApiClient.kt` 的类注释。
+- **「没取到」≠「确实没有」**：界面状态机是 `加载中 > 加载失败 > 内容`。
+  还没加载时显示「今日无服药计划」，那是在替老人断言"今天不用吃药"——假终态比慢一拍
+  严重得多。`UiState`（`ui/components/UiState.kt`）就是这个语义的载体。
+  **错误态那颗「重试」必须真的重试**——空回调 `onRetry = {}` 是颗点了没反应的按钮，
+  比没有还糟。记录弹层与计划列表用 `reload` 触发器重新读本地库
+  （`catch` 要放在 `flatMapLatest` **里面**：放外面的话上游一失败整个流就结束了，
+  `reload` 再怎么加也传不下去）。
+- **时间必须补零**：后端挑"下一顿"用的是**字符串比较**（`row["time"] >= current_time`），
+  `"9:00"` 会排在 `"10:00"` 后面挑错。所有时间出入客户端一律过 `domain/TimeFormat.kt`。
+- **本地优先（local-first）**：计划与记录存在本机库（`data/local/`，DataStore + JSON），
+  界面**永远读本地**；联网时把本地改动同步回后端。后端是**远端镜像**，不是读取路径。
+  - **本地是权威，后端是镜像**：待同步项（`PENDING_CREATE` / `PENDING_UPDATE` /
+    `PENDING_DELETE` / `PENDING_UPLOAD`）持久化在本地，重启不丢；
+    `PENDING_*` 的本地行**永远不被远端覆盖**。冲突策略默认 `LOCAL_WINS`
+    （多端同时改时后同步的设备赢）。
+  - **记录上传必须等计划的 remoteId**：本地新建的计划没 `POST /plans` 成功前，
+    `POST /records/confirm|snooze` **不能发**（后端按 `plan_id` 认计划，会回
+    「服药计划不存在」）。同步引擎的顺序是「先推计划、再推记录」。
+  - **`POST /plans` 不幂等**：崩溃窗口（服务端成功、remoteId 没写回）由
+    `adoptMatchingRemote` 兜住——远端已有内容完全相同的计划就**认领**它，别再建一个。
+  - **本地库 JSON 坏了不许崩**：解析失败返回空库 + 一行日志；清库后第一次联网同步
+    会把后端的计划导回来，这是镜像的天然自愈能力。
+  - **`schemaVersion` 对不上也当空库**：`LocalStore.decode` 会检查版本，
+    读到的不是 `LocalDb.SCHEMA_VERSION` 就按空库处理（只记日志，不记内容）。
+    本地库是**权威来源**，读不懂结构时不能猜——猜错了就是给老人显示一份
+    "今天不用吃药"的假数据。
+    **以后 `SCHEMA_VERSION` 涨上去时，老数据要在这里迁移**（迁移点就在那一行），
+    别把老数据当坏数据丢掉，也别把 `checkSchemaVersion` 改成"放行一切"。
+  - **日志里不许出现本地库的内容**：库里是**服药计划与服药记录**（健康数据）。
+    解码异常的 message 会带出错那段的 JSON 片段——写进 logcat 等于把病情泄给
+    任何能读日志的人。只记异常类型，不记消息，也不记请求体。
+  - **一个存储一个主人**：`LocalStore` / `SettingsStore` 只在 `AppContainer` 里创建，
+    界面**不要**自己 `SettingsStore(context)`，广播接收器也从容器里拿
+    （`SmaApplication.container`）。DataStore 的单写者保证是**按文件**的
+    （`preferencesDataStore` 委托是进程内单例），多建对象不会写坏文件，
+    但"两处各自维护状态"是真 bug。
+  - **同步的写回必须是增量的**：一轮同步要拉 N 次网络请求，这期间用户可能又改了计划、
+    又点了「已服用」。写回时只动"这一轮算过、且用户没再改过"的那些行——
+    整表覆盖会把用户这几秒的操作**抹掉**（新建的计划凭空消失、
+    刚点的「已服用」跳回「待完成」）。
+  - **一项失败不能拖死整轮同步**：后端对业务失败也是抛异常（HTTP 200 + `success:false`），
+    一项失败就中止整轮的话，这条记录会永远卡住，后面的记录再也传不上去。
+    逐项兜住，失败项保留 pending；远端说「不存在」就地收敛（本地是权威 → 重建）。
+  - **同步引擎靠 `LocalDbGateway` 接口才可测**：`SyncEngine` 只用本地库的两个方法
+    （`snapshot` / `mutate`），所以依赖的是 `data/local/LocalDbGateway.kt` 这个窄接口，
+    不是具体的 `LocalStore`（它依赖 DataStore 与 Context，JVM 里起不来）。
+    改这个接口前先想清楚：**谁需要被替换**才值得抽出去，别顺手加方法。
+    `data/sync/SyncEngineTest.kt` 钉着三条顺序与容错语义——纯函数对了、顺序错了，一样是坏的。
+- **本地 id 是 `Long`，PendingIntent 请求码是 `Int`**：请求码 = 本地 id（有上限护栏）；
+  **每日提醒与稍后提醒同码，靠 intent 的 action 区分**——不要再用 `planId + 100000`
+  的偏移（那会造成跨计划的号码撞车，只是靠 action 侥幸没出事）。身份靠 extras
+  （带真正的本地 id），请求码只是去重键。
+- **闹钟是本地计划库的本地投影**：计划变了（新建/修改/删除/开机/进程启动）必须重排，
+  否则"改了时间还按老时间响""删了计划还在响"。
+- **排闹钟不能只看"现在几点"**，还要知道"这个计划今天响过没有、排到什么时候"——
+  这些记在 `SettingsStore` 的 `AlarmState` 里（`scheduledTime` / `nextTriggerAt` /
+  `handledDate`）。少了它会出两类要命的错：
+  - **当前分钟必须算"今天"**。后端挑"下一顿"用的是 `row["time"] >= current_time`，
+    客户端若用"正好到点就排明天"，08:00:30 打开 App 会把今天这一顿跳过去——
+    界面显示"下一次服药 08:00"，用户却永远等不到通知。
+  - **绝不把已有闹钟往后推**。同一个 PendingIntent 重新 `set` 会改写触发时刻，
+    等于主动取消今天还没触发的提醒。
+- **本地闹钟状态不是"系统里真有这个闹钟"的证据**——这条最容易踩。
+  系统的闹钟表会被独立清空：重启、用户强制停止应用、应用更新、用户在系统设置里
+  清掉闹钟；而 DataStore 里的 `AlarmState` 原封不动。所以**每次同步都必须重新
+  `set` 一次**，不能因为"状态说已经排好了"就跳过——跳过就等于"重启手机后再也不提醒"。
+  重新 `set` 同一时刻是幂等的、无害的。时刻本身由 `resolveTrigger` 决定：
+  取"已排时刻"与"新算时刻"里**较早**的那个（已排的还在未来就保持它），
+  这样既能把丢失的闹钟补回来，又不会把提醒往后推。
+- **系统重启后闹钟表是空的**：不重建就等于"重启手机后再也不提醒"。`BootReceiver` 负责
+  开机/改时间/应用更新后重建；**只读本地库**（本地库就是事实来源，不需要网络，
+  也就没有 `goAsync()` 10 秒预算与 `withTimeout(8_000)` 那些麻烦）。
+- **闹钟状态表的 id 语义变过**：键从「后端 plan id」变成「本地计划 id」。
+  旧数据留着会**排错闹钟**（拿远端 id 去 cancel 本地 id 的闹钟），
+  所以 `SettingsStore` 带 `alarm_state_version`：读到版本 < 2 就**清空**旧状态。
+  这是必须做的，不是可选的。
+- **首页的"下一顿"由客户端自己算**（`domain/TodayPlanner.kt`），必须逐条对齐后端
+  `get_today_plans`：`status not in ("completed","delayed")` 的计划按 `(time, plan_id)`
+  排序，取第一个 `row["time"] >= current_time`；一个都没有时**回选最早的未完成计划**。
+  两边都补零 → 字符串比较等价于时间比较。当前这一分钟仍算今天（08:00:30 时 08:00
+  仍是"下一顿"）。
+- **首页不再被网络卡住**：本地库读到即显示，网络失败只表现为「N 项待同步」的提示条，
+  **不是**错误页。「没取到」≠「确实没有」的三态仍然成立（首帧是 `Loading`）。
+- **稍后提醒的闹钟用本机时钟算**（`now + delayMinutes`），不要用后端返回的
+  `next_reminder_time`：那是服务端本地时间的裸字符串，按本机时区解释会差一个时区
+  （后端 UTC + 手机 CST → 差 8 小时）。
+- **通知权限没授予就发不出通知**：`NotificationHelper.showReminder` 会静默跳过，
+  所以首次进入会申请 `POST_NOTIFICATIONS`，设置页里也能再开。
+- **`USE_EXACT_ALARM` 在 API 33+ 自动授予且不可撤销**，所以
+  `canScheduleExactAlarms()` 恒为 true，设置页的"精确闹钟/去设置"入口实际走不到。
+  保留它是因为服药提醒要准时；代价是**上架 Google Play 时受政策限制**
+  （该权限仅限闹钟/日历类应用），自测分发不受影响。
+- **material3 1.4.0 稳定版没有公开的 Expressive API**：`MaterialExpressiveTheme`、
+  `MotionScheme.expressive()`、expressive 圆角全是 `internal`，编译会直接报
+  "it is internal in file"。要用真正的 Expressive 得切 1.5.0-beta02（beta 版）——
+  **视觉定稿时决定不切**：服药提醒的价值在"到点必响"，不在观感，而 beta 的 API 还会变。
+- **状态色是扩展出来的，不是色板自带的**：M3 基线色板没有 success / warning 角色
+  （`primary` 是紫、`tertiary` 是粉褐）。绿/琥珀在 `ui/theme/StatusPalette.kt`，
+  **原始值是纯 Kotlin 的 Int**（不引 Compose，好让单测直接算对比度），
+  对比度由 `StatusContrastTest` 钉住（浅/深底各 ≥ 4.5:1，WCAG AA）——**改色值前先跑那个测试**。
+  （底色已换成 Pixel 卡片底色 `#FFFFFF` / `#2D2F31`，测试跟着换，阈值不变。）
+- **Pixel 风格的色板与图标片配色也都是 raw Int**：`ui/theme/PixelPalette.kt`
+  （页面底色/卡片底色/主色/标题/副标题/分隔线）与 `ui/theme/IconPalette.kt`
+  （每行的圆形图标片底色+前景色）。前景/圆底对比度由 `IconContrastTest` 钉在 ≥ 4.5:1，
+  与 `StatusContrastTest` 同一套算法。**改色值前先跑那两个测试。**
+- **分组卡片与图标片用现成组件，别每处手搓**：`ui/components/GroupCard.kt`
+  （`SmaGroupCard` / `SmaGroupRow` / `SmaIconChip` / `SmaChevron` / `SmaValueText`）、
+  `SettingsRow.kt`（`SmaSettingsRow`）。
+  分组行最小高度 **72dp**（触控目标），图标 `contentDescription = null`
+  （行标题已承载语义），独立的悬浮按钮才给描述。
+- **按钮最小高度 64dp 是对老人的承诺**，不是随手定的数（归档的 Flutter 版钉过并有测试断言）。
+  用 `ui/components/BigButtons.kt` 的四个包装（`SmaButton` / `SmaOutlinedButton` /
+  `SmaTonalButton` / `SmaTextButton`），**别再每处写 `.height(64.dp)`**——写十遍就漏一遍。
+  对话框里的按钮不套（64dp 高的弹窗按钮会变成怪物）。
+- **字号缩放只作用于文字**：走 `LocalDensity` 的 fontScale，`sp` 会变、**`dp` 不会**。
+  所以按钮的 64dp 在任何档位下都是 64dp，缩放不会让触控目标变形。
+- **提示条只能有一个**：`SnackbarHost` 挂在最外层 `SmaApp` 的 Scaffold 上。
+  页面里再挂一个，同一条提示会因为所在路由不同而出现在不同地方。
+- **启动图标不是可有可无的**：原来用的是 Flutter 模板默认的 logo，现在是自适应图标
+  （矢量前景 + `mipmap-anydpi-v26`）。`minSdk 26` → 不需要 legacy PNG 兜底。
+- **计划时间不合法时不要留白**：客户端遇到非法时间要显示「时间未设置」（error 色），
+  空白看着像"没加载出来"。闹钟调度那边已经会跳过这类计划（排不了）。
+  **后端现在会拒掉新建时的非法 `time`**（`PlanCreate.time` 有 `HH:MM` 正则，不合法回 422），
+  但**旧数据**里可能还有不带零的（那是在加校验之前建的）——所以客户端这道防线**不能撤**。
+- **`time` 的格式在客户端要补零、在后端要校验**：后端挑"下一顿"用的是**字符串比较**
+  （`row["time"] >= current_time`），`"9:00"` 会排在 `"10:00"` 后面挑错。
+  客户端写路径一律过 `domain/TimeFormat.kt`；后端用 pydantic 的 `pattern` 兜一道。
+  改这个正则要同步改 `docs/api_design.md` 的 2.3 节。
+- **AGP 9 的内置 Kotlin 迁移**：当前用的是经典 DSL + 显式 `org.jetbrains.kotlin.android`
+  插件（`gradle.properties` 里 `android.newDsl=false`、`android.builtInKotlin=false`），
+  与 `legacy/flutter-app/android` 相同的已验证组合。AGP 会提示可以迁移到内置 Kotlin，
+  那次迁移会连带改 DSL 风格，别顺手改。
+
+拍照核对（`POST /ai/identify` + `POST /verify-image`）这一条链路，客户端这边还有这些坑：
+
+- **上传走 multipart，`ApiClient` 的 `envelopeData` 加了 `requestBody` 参数**——
+  JSON 分支的表达式保持 `requestBody ?: (body ?: JsonNull).toString().toRequestBody(...)`，
+  一个字都不能动：动了 `ApiClientWriteTest` 的逐字节断言就全红。
+  **失败判定的顺序也没动**（状态码 → 严格 UTF-8 → 信封 → payload）。
+- **上传要显式设 `readTimeout`**：默认的 `callTimeout(15s)` 之外，
+  **OkHttp 的 `readTimeout` 默认只有 10 秒**，模型还没回完就被判超时，
+  用户看到的是「网络连接失败」。`verifyImage` 走 `httpClient.newBuilder()` 派生的客户端
+  （共享 dispatcher 与连接池，**不要**对它调 `close()`）。
+- **照片必须压到长边 ≤1280px 且 <900KB**：后端的 multipart 上限是 2MB，
+  而 Starlette 的默认上限只有 1MB。压不好会拿到 HTTP 400 而不是中文业务失败。
+  压缩在 `data/media/ImageCompressor.kt`：先 `inSampleSize` 粗采样
+  （12MP 直解会 OOM），再精确缩放，JPEG 质量 85→75→65 逐级降，仍超才缩边，
+  **长边不得小于 640**（再小就认不出药片了）。
+- **EXIF 旋转必须处理**：相机竖拍的照片靠 EXIF Orientation 标记，
+  而 `BitmapFactory` **不认**这个标记——不处理的话传上去的照片是躺着的，
+  识别率直接崩，用户还完全看不出为什么。用 `android.media.ExifInterface` 转正。
+- **不要声明 `android.permission.CAMERA`**：走 `ACTION_IMAGE_CAPTURE`
+  （`ActivityResultContracts.TakePicture()`）**不需要运行时权限弹窗**；
+  一旦声明了，系统就要求运行时授权，反而多一个弹窗，而且 CAMERA 是敏感权限，
+  上架还要额外说明。拍照的文件放 `cacheDir/verify/`，
+  `res/xml/file_paths.xml` **只暴露这个子目录**——别用 `<files-path path=".">`
+  把整个应用目录暴露出去。
+- **拍照核对页有自己的一套状态机**（`ui/verify/VerifyImageViewModel.kt` 的
+  `VerifyPhase`：Idle / Working / Done / Failed），
+  **不复用 `UiState`**：「还没拍照」不是 Loading，
+  用通用三态会在没识别完的时候显示成「没有结果」——
+  那是替老人断言「你没吃药」，假终态比慢一拍严重得多。
+  「没有识别到药片」只在服务端**确实返回空结果**时才出现。
+- **失败时保留已拍的照片**：`retry()` 用同一张重传，
+  别让老人为了网络抖一下就重新摆药、重拍一遍。
+- **核对页只写服药记录，绝不改服药计划**：新流程正是要让核对页写记录——
+  核对通过才写（`verified=true`），例外入口走完写 `verified=false`（未核对）。
+  但 `planRepository.updatePlan` **仍然禁止出现**——核对结果不回写计划，
+  更不自动决定该吃什么药。
+- **计划药品的「外观描述」（`appearance`）是可选字段，但它的同步有个坑**：
+  `Reconciler.sameContent` 比的是 `local.medicines == remote.medicines`（data class 等值，
+  **两边都过了 `syncComparable()` 投影**——投影只抹掉设备本地的 `photoPath`，
+  `appearance` 是远端也有的字段，**照常参与比对**），
+  所以**远端快照的映射必须带上 `appearance`**
+  （`SyncEngine.fetchRemotePlans` 里那处 `LocalMedicineEntity(...)`）。
+  漏了的话远端恒为 null、本地有值 → 每轮同步都判成「远端漂移」→
+  转 `PENDING_UPDATE` → **每 60 秒推一次 PUT，永远推不完**，
+  「待同步」计数也永远挂着。`LocalMedicineEntity` 全仓库只有两处构造点，两处都要改。
+  ⚠️ **凡是「只有本机有、远端镜像里没有」的字段，都得进 `syncComparable()` 投影**——
+  这正是 `photoPath` 的处理方式（见上面「参考照片只在本机」那条）。
+- **`plan_json` 里的 `appearance` 没填时传空字符串，绝不传 null**：
+  后端把它声明成 `str`，传 null 会让 pydantic 校验失败，
+  整个请求被回成「计划信息格式不正确」。
+- **参考照片存 `filesDir`（不是 `cacheDir`）**：系统会清 cacheDir，
+  参考图丢了就再也核不了——它是核对的基准，不是临时文件。
+- **参考照片只在本机，不进远端镜像**：后端不知道参考照片长什么样，
+  同步时也**不要**把它推上去。所以客户端对账时必须用**投影**忽略它，
+  否则本地多出来的参考图会被当成「远端漂移」，转成 `PENDING_UPDATE`，
+  每轮同步都推一次 PUT，推不完。
+- **参考照片绝不 base64 进本地库 JSON**：本地库是单 key JSON，
+  每次 mutate 都全量重写——一张照片几百 KB 塞进去，
+  而且会把整张照片混进可能被记进日志的健康数据。存路径，读取时现读文件。
+- **识别与核对是两个端点、两件事**：识别读药名（`POST /ai/identify`，
+  建计划时用），核对比图（`POST /verify-image`，服用前用）。
+  别把两者混成一个——**必填的是照片，不是「AI 识别成功」**：
+  AI 挂了用户手打药名照样能建计划，而识别出的药名**允许改**。
+- **multipart 里靠顺序对应参考图与药品是错的**：part 名必须带下标
+  `reference_<i>`，与 `plan_json.medicines[i]` 一一对应。
+  靠先后顺序一旦错位，就会拿 A 药的参考图去比 B 药——**比对错药**。
+  某味药没有参考照片就**不要发那个 part**（后端据此判「无法核对」）。
+- **`is_same_drug` 是三态**（true / false / **null**）：null 是「说不准」，
+  只提示人工确认，**不下「不一致」的结论**。
+  把 null 当成 false 就是硬判——老人会以为药不对，而其实只是 AI 没把握。
+
+### 后端
+
+- **后端现在是客户端的"远端镜像"，不是客户端的读取路径。** 契约一个字没改，
+  但客户端不再用 `GET /plans/today` 渲染首页（下一顿由客户端本地算），
+  也不再把后端当唯一事实来源。改后端契约前先想清楚同步的对账规则
+  （`data/sync/Reconciler.kt`）。
+- **首次导入或重新加载应用会触发 DB 初始化。** `main.py` 在模块顶层调用 `init_db()`，
+  可创建数据库、执行迁移及回填旧记录。测试必须先用
+  `unittest.mock.patch.object(database, "DB_PATH", ...)` 指向临时文件，再导入 `backend.main`；
+  不要在未 patch 时直接导入应用。
+- **数据库文件 `backend/medication.db` 被 `.gitignore`（`*.db`）忽略**，只表示不纳入 Git，
+  并不表示可以随意删除或重建。测试只操作临时数据库；清空三张表和 `sqlite_sequence` 的
+  操作也只能用于临时测试库。
+- **开发服务器的 `--reload` 可能再次执行初始化。** 修改 Python 文件时，运行中的服务
+  可能重载并对现有数据库执行迁移。区分"测试连接指向临时库"和"开发服务仍在使用现有库"，
+  不要仅凭前者宣称现有数据库未变化。
+- **测试时间通过 `patch.object(main, "datetime", FixedDatetime)` 冻结**
+  （固定到 2026-10-07 12:00，不随实际日期变化）。`main.py` 内继续使用 `datetime.now()`：
+  这里引用的模块全局 `datetime` 正是被 patch 的对象。其他模块独立导入的 `datetime`
+  不受该 patch 影响，提取时钟逻辑时需要同步调整测试。
+- **测试启动真实 uvicorn 服务器**（端口 0，系统分配），通过 `urllib.request` 发 HTTP 请求。
+  **不是** `fastapi.testclient.TestClient`。
+
+AI 识别药物与药片核对（`POST /ai/identify` + `POST /verify-image`）还有这些坑：
+
+- **两个端点 `POST /ai/identify` 与 `POST /verify-image` 都用 multipart/form-data**：
+  `python-multipart` 是**硬依赖**——
+  starlette 的 `request.form()` 本身也要它，不只是 `UploadFile`；
+  `starlette` 与 `fastapi` 都要求 `python-multipart>=0.0.18`。
+- **Starlette 的 `max_part_size` 默认 1MB，手机照片必超。** FastAPI 的 `File()` / `Form()`
+  参数走的就是这个默认值，改不动 → **必须在 handler 里自己
+  `await request.form(max_part_size=...)`**，否则超大图片会得到 HTTP 400
+  `Part exceeded maximum size of 1024KB`——那不是业务失败，前端拿不到中文提示。
+- **multipart 的 handler 必须是 `async def`**（要 await），
+  **而 `async def` 里的阻塞调用会卡死整个事件循环**——模型调用（十几秒）会让同进程
+  其它请求全排队。所以模型调用与 sqlite 读取都要用 `run_in_threadpool` 包住。
+- **AI 服务的配置只从环境变量读**（仓库里没有任何 `.env` 约定，别新建）：
+  `SMA_AI_BASE_URL`（默认 `https://api.minimax.cn/v1`）、`SMA_AI_API_KEY`（**空 = 未配置**，
+  此时返回业务失败「AI 识别服务未配置」，**绝不能退化成 mock**）、`SMA_AI_MODEL`
+  （默认 `MiniMax-M3.1-Flash`）、`SMA_AI_TIMEOUT_SECONDS`（默认 45）、
+  `SMA_AI_MOCK`（`echo`/`different`/`mismatch`/`extra`/`short`/`unknown`，
+  **测试专用**，
+  非空时强制走假实现）。
+  **API key 绝不进仓库**，异常消息里也不许带 key。
+- **调模型用标准库 `urllib.request`**，不引入 httpx/requests——仓库的依赖清单里本来就没有它们。
+- **低置信度不许硬判**：置信度低于阈值（0.60）时，
+  `matched` 必须为 false、`needs_manual_confirmation` 必须为 true、
+  文案必须含「存在无法可靠识别的药片，请人工确认。」，且该项**不进 `differences`**。
+  宁可要人工确认，也不能给一个错误的「一致」结论。
+- **身份认定只看「图对图」的判定**：`ai/compare.py` 里唯一的身份依据是
+  模型对「参考照片与本次照片是不是同一种药」的回答（`is_same_drug`）加足够的置信度。
+  **不再比对药名文字**——上一版的「子串包含只用来配对」「散装药片永远不判一致」
+  那套规则已随旧路线整体作废：照片才是证据，文字只是描述。
+- **`is_same_drug` 是三态**（true / false / **null**）：null 是「说不准」，
+  只提示人工确认，**不下「不一致」的结论**，也**不进 `differences`**。
+  把 null 当成 false 就是硬判——老人会以为药不对，而其实只是 AI 没把握。
+  类型上必须真的区分开，不许用 `0`/`1`/`""` 之类的假值代替。
+- **参考照片与药品靠 part 名对应，不靠 multipart 顺序**：
+  part 名必须带下标 `reference_<i>`，与 `plan_json.medicines[i]` 一一对应。
+  靠先后顺序一旦错位，就会拿 A 药的参考图去比 B 药——**比对错药**。
+  某味药没有参考照片就**不要发那个 part**，后端据此判「无法核对」。
+- **核对只调一次模型**：当前照片 + 全部参考照片一起发，
+  不要每味药调一次——N+1 次调用会让核对页等上一分钟。
+- **`records.verified` 默认 0，重复 confirm 不覆盖已有的 `verified`**：
+  `verified` 记「本次服药是否经过拍照核对」，没核对过就是没核对过——不猜。
+  重复 confirm 走的是幂等分支（直接返回已有记录），**不覆盖**它原来的 `verified`；
+  snooze 新建的待完成记录 `verified = 0`（还没确认服用，谈不上核对过）。
+- **日志里不许出现计划内容、识别结果、图片字节**——那些是健康数据。
+- **后端日志只记「发生了什么」，不记「里面有什么」**：
+  请求记**方法 + 路由模板 + 状态码 + 耗时**（记模板 `/plans/{plan_id}` 而不是实际路径，
+  模板里没有计划编号）；AI 调用记**成败 + 耗时 + 异常类型**。
+  **异常只记 `type(e).__name__`，不记 `str(e)`**——模型返回的内容可能就在消息里。
+  日志级别用 `SMA_LOG_LEVEL` 调（默认 INFO）。
+  `backend/main.py` 里的 `log_request` 中间件是唯一的请求日志出口，别在路由里另写一遍。
+- **Starlette 抛的 `HTTPException` 不是 FastAPI 那个**：
+  `fastapi.HTTPException` 是 `starlette.exceptions.HTTPException` 的**子类**，
+  捕获子类**接不住**父类。`request.form()` 解析失败时 Starlette 抛的是**父类**，
+  只 catch `fastapi.HTTPException` 会漏——漏了就变成 HTTP 400 + `{"detail":...}`，
+  客户端拿到的不是中文提示，而是一句老人看不懂的英文。
+  `backend/main.py` 的两个 multipart 端点里两个都捕获了，别把 `StarletteHTTPException` 删掉。
+- **数据库失败也走信封**：所有路由的 `sqlite3.Error` 都兜成
+  HTTP 200 + `{"success": false, ...}`，不是 500。客户端因此只需要处理一种失败形状。
+  新加路由时记得 `try/finally` 关连接——`GET /plans` 与 `POST /plans` 曾经漏过，
+  异常时连接不关。
+
+### 仓库
+
+- **`ai/` 是 AI 识别模块的 Python 包**，内含 mock 与云端两种识别实现：
+  mock 供测试用（`SMA_AI_MOCK`），云端实现走环境变量里的配置。
+它有**三个**能力：`identify()`（建计划时识别药名与外观）、
+`judge()`（核对时判定参考照片与本次照片是不是同一种药）与
+`compare()`（**纯函数**：把判定结果与服药计划比对，得出核对结论）。
+- **没有 CI 配置、没有 pre-commit、没有 lint/format 工具配置**——不要假设存在这些。
+- **没有远程子模块、`.env` 示例、Dockerfile**——本地开发就是直接 `pip install` + `uvicorn`。
+
+## 本机环境注意事项
+
+这些是**机器级**的坑，不在仓库里，但会让第一次构建/启动的人白花几十分钟。按需查看，不必每次都读。
+
+- **模拟器到宿主机的 TCP 在本机是断的。** `10.0.2.2` 的 **ICMP 正常、TCP 被丢弃**
+  （表现为 `SocketTimeoutException: failed to connect to /10.0.2.2 (port 8000)`）。
+  解法是走 `adb reverse` 隧道，完全绕开模拟器的网络栈：
+
+  ```bash
+  ~/Android/Sdk/platform-tools/adb reverse tcp:8000 tcp:8000
+  cd android && ./gradlew :app:assembleDebug -Psma.apiBaseUrl=http://127.0.0.1:8000
+  ```
+
+  `127.0.0.1` 在明文豁免名单里，所以这条路径是被护栏测试允许的。
+- **Android SDK 环境变量是空的**，`sdkmanager`/`adb`/`emulator` 都不在 PATH 上；
+  必须用绝对路径（`~/Android/Sdk/platform-tools/adb`），或靠 `local.properties` 的 `sdk.dir`。
+  **没有 cmdline-tools**，所以装不了新 SDK 包。已装：platform `android-36`、`android-37.0`
+  （正式版，非预览）、build-tools `36.0.0`、system-image `android-37.0`。
+- **模拟器**：`~/Android/Sdk/emulator/emulator -avd Medium_Phone_API_37.0 -no-window`
+  （KVM 可用，`/dev/kvm` 存在）。真机联调用 `adb reverse` + `127.0.0.1`；
+  后端要 `--host 0.0.0.0` 才能被 LAN 直连。
+- **`pip install` 在 PEP 668 系统上会被拒**（系统 Python 标记为
+  `externally-managed-environment`），必须用虚拟环境（见「开发命令」）。
+- **`~/.gradle/caches` 可能是空的**，第一次构建要现下载全部 AGP/Kotlin/AndroidX 依赖，
+  预留 10–20 分钟，别误判成卡死。网络已验证可达（google / maven central / plugins portal）。
+- **构建卡死（机器 99% 空闲、零下载、永不结束）时，怀疑 Kotlin 编译守护进程的握手。**
+  症状：Gradle 的 worker 线程 park 在 `DefaultBuildControllers.awaitCompletion` 的 latch 上，
+  Kotlin 守护进程在 `ServerSocket.accept` 等连接，两边碰不上头。解法是让编译在 Gradle
+  自己的 JVM 里进行（**机器级配置，不进仓库**）：
+
+  ```bash
+  # ~/.gradle/gradle.properties
+  kotlin.compiler.execution.strategy=in-process
+  ```
+
+  > 与「下载慢」症状相似，区别在栈顶：下载慢时线程栈停在
+  > `DownloadAction.execute`，死锁时停在 `DefaultBuildControllers.awaitCompletion`。
+
+- **Gradle 发行包要绕开 GitHub**（如果需要重新下载 wrapper）：`services.gradle.org` 会 307
+  跳转到 GitHub，而 GitHub 在部分网络下不可达。解法是**预置**到 wrapper 缓存目录，
+  而不是改仓库里的 `gradle-wrapper.properties`——仓库里必须保持官方 URL。
+
+## 测试结构提示
+
+### 后端
+
+- `ApiTests.setUpClass`：临时 DB + 启动 uvicorn + 冻结时钟。
+- `ApiTests.setUp`：清空三张表 + `sqlite_sequence`，让 AUTOINCREMENT 从 1 重启。
+- 主要接口：`GET /plans/today`、`GET /plans`、`GET /plans/{plan_id}`、`POST /plans`、
+  `PUT /plans/{plan_id}`、`DELETE /plans/{plan_id}`、`POST /records/confirm`、
+  `POST /records/snooze`、`GET /records`。
+- 业务响应使用 `{success, message, data}`，包括计划不存在等失败，目前均返回 HTTP 200
+  （见 `docs/api_design.md`）。FastAPI/Pydantic 参数校验失败保留 HTTP 422 和 `detail` 格式。
+- `/plans/today` 的 GET 路由必须定义在 `/plans/{plan_id}` 之前，避免 `today` 被当作
+  整数计划编号校验。
+
+### 客户端
+
+- `ApiClientTest` / `ApiClientWriteTest`：MockWebServer 覆盖契约的**全部失败路径**
+  （422/404/500、charset 欺骗、超时、连不上、畸形 payload、重复 confirm 的幂等语义）。
+- `AndroidConfigTest`：护栏——明文豁免名单必须恰好是三个回环地址、`INTERNET` 必须在
+  main manifest、baseUrl 的主机必须在豁免名单里。
+- `TimeFormatTest`：补零规则（后端按字符串比较挑下一顿，这是最容易踩的坑）。
+- 本地优先之后新增的 JVM 单测：
+  - `LocalDbOpsTest` — 本地库 reducer（id 分配、墓碑、记录 upsert、时间规范化）。
+  - `LocalDbCodecTest` — JSON 往返；**坏 JSON → 空库不崩**。
+  - `ReconcilerTest` — 对账表驱动用例（create/update/delete/导入/冲突策略/记录等待 remoteId）。
+  - `TodayPlannerTest` — 客户端挑"下一顿"的规则（逐条对齐后端 `get_today_plans`）。
+  - `IconContrastTest` — 图标片前景/圆底对比度 ≥ 4.5:1。
+  - `AlarmRequestCodeTest` — 请求码映射与"每日/稍后同码但 action 不同"。
+- 收口这一轮（2026-11-27）新增的测试：
+  - 后端 `backend/tests/test_api.py` — 补上此前的盲区：`AiRequestError` 路径、
+    **multipart 解析失败**（这条真找出了一个 bug：Starlette 抛的 `HTTPException`
+    是 FastAPI 那个的**父类**，只 catch 子类接不住）、content-length 前置守卫
+    （identify 2MB / verify 32MB）、参考照片超限、`plan_json` 为空与 `plan_id` 非法、
+    `time` 格式校验的 422。
+  - 后端 `backend/tests/test_ai.py` — 补上**真实传输层**的错误路径
+    （`urllib_transport` 的 HTTPError / URLError）、断言 `SMA_AI_TIMEOUT_SECONDS`
+    真的传到了 urlopen、断言异常消息里没有 key。
+  - 客户端 `SyncEngineTest` — **同步引擎整轮跑起来**：先推计划再推记录、
+    计划没同步上去时记录不许发、一项失败不拖死整轮、远端已删就地收敛、
+    导入远端计划后会重排闹钟。
+  - 客户端 `LocalDbCodecTest` — 补上 `schemaVersion` 对不上时按空库处理。
+- 拍照核对之后新增的测试：
+  - 后端 `backend/tests/test_ai.py` — AI 模块的**纯函数**用例（比对算法、提示词、
+    配置读取、识别器切换、VLM 线格式与容错解析）。不碰网络不碰数据库。
+    `backend/tests/test_api.py` 里另有 `/ai/identify` 与 `/verify-image` 的接口用例，
+    其中依赖 multipart 解析的那些带 `skipUnless` 护栏——**没装 `python-multipart`
+    时会跳过而不是失败**（装上就全绿）。
+  - 客户端 `ApiClientVerifyTest` — multipart 请求形状与全部失败路径
+    （含 **`reference_<i>` 的 part 名与下标对应**）。
+  - 客户端 `VerifyRepositoryTest` — 计划快照 JSON（`appearance` 空值传 `""` 不传 null）。
+  - 客户端 `ImageCompressorTest` — 压缩策略的**纯函数**部分（质量降级、缩边下限）。
+  - 客户端 `MedicinePhotoStoreTest` — 参考照片仓库的**纯逻辑**部分
+    （相对路径拼接、**路径穿越防护**）。
+  - 客户端 `PlanFormViewModelTest` — 建计划表单的校验与识别流程
+    （**照片必填**、**AI 识别成功不是必填**、识别失败时**照片不丢**）。
+  - 客户端 `VerifyImageViewModelTest` — `confirmTaken()` 在**核对没通过时拒绝执行**。
+  - 客户端 `RecordsFoldTest` — 折叠同日同刻记录时**未核对优先**。
+  - `ReconcilerTest` 里有三条用例专门钉住「`appearance` 必须跟着远端快照一起回来」
+    ——漏了映射就是每轮同步推一次 PUT 的无限循环；
+    另有几条钉住「**本地有 `photoPath`、远端没有时不得判成内容不同**」
+    （`syncComparable()` 投影的钉子）。
+- 仪器测试（`androidTest/`）需要模拟器，默认不在单元测试里跑。
+
+## 修改前先看
+
+- 接口契约以 `docs/api_design.md` 为准；如果改动与之冲突，**先更新文档**，再改代码与测试。
+- **契约以实现为准**：`docs/api_design.md` 与 `backend/main.py` 现在是**对齐的**
+  （2026-11-27 订正过一轮：422 的形状、`/records` 的分组结构、图片上限、
+  `delayed`/`unconfirmed` 的产生路径、鉴权与部署边界，都写进文档了）。
+  客户端一律按实现建模。改动后端契约时，**客户端 DTO、契约文档与契约测试要一起改**。
+  两处结构性差异仍然存在，是**有意为之**，不是待修的错：
+  - `/plans/today` 的 `next_plan.medicines` **不带 `note`**（只有 `GET /plans/{id}` 带）；
+  - `/records` **不带 `plan_id`**（客户端按名称快照反查本地计划）。
+- 简单新增字段：先检测 `PRAGMA table_info`，字段缺失时再 `ALTER TABLE ... ADD COLUMN`，
+  不要为此复制替换整张表。修改外键等不能直接 ALTER 的结构时，才参考
+  `migrate_records_for_plan_deletion`，在同一事务内复制数据、替换表、保留自增序号，
+  失败时回滚；迁移应可重复执行。
+- 状态契约包括 `pending`、`completed`、`delayed`、`unconfirmed`。`pending/unconfirmed`
+  都未完成；`delayed` 表示延迟完成，不能用于表达 snooze。`completed/delayed` 的重复
+  confirm 返回已有确认结果，不新增完成记录；snooze 则返回已确认的业务错误
+  （见 `get_confirmed_record`）。数据库目前没有状态 CHECK 约束，不要擅自收紧既有状态。
+- 历史保留：`medicines.plan_id` 使用 `ON DELETE CASCADE`；`records.plan_id` 可空并使用
+  `ON DELETE SET NULL`。删除计划保留记录，历史查询不能依赖与 `plans` 的 INNER JOIN。
+- `records.plan_title` 是名称快照：confirm 和首次 snooze 新建记录时保存；重复操作、
+  修改或删除计划均不覆盖。旧数据仅回填仍关联计划且快照为空的记录；无法恢复的名称
+  保留 NULL，不猜测名称。

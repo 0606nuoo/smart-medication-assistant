@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  自适应图标的前景层：一颗药丸。
+
+  原来用的是 Flutter 模板默认的蓝色 logo——一个给老人用的服药 App，
+  桌面上摆着别家框架的图标，说不过去。
+
+  画法：胶囊 = 两个半圆 + 中间一段矩形，整体绕中心转 45°。
+  图形落在自适应图标中央 66/108dp 的安全区内，缩到任何形状的遮罩里都不会被切掉。
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <group
+        android:pivotX="54"
+        android:pivotY="54"
+        android:rotation="-45">
+
+        <!-- 左半：纯白 -->
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M43,43 A11,11 0 0 0 43,65 L54,65 L54,43 Z" />
+
+        <!-- 右半：淡紫（M3 基线的 primaryContainer） -->
+        <path
+            android:fillColor="#EADDFF"
+            android:pathData="M54,43 L65,43 A11,11 0 0 1 65,65 L54,65 Z" />
+    </group>
+</vector>

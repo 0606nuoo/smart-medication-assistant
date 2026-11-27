@@ -1,0 +1,18 @@
+# 默认：文本文件按 LF 归一
+* text=auto
+
+# Windows 批处理必须保持 CRLF，否则 gradlew.bat 在 Windows 上跑不起来
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 二进制：禁止行尾归一与 diff
+*.jar binary
+*.apk binary
+*.aab binary
+*.db binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.keystore binary
+*.jks binary

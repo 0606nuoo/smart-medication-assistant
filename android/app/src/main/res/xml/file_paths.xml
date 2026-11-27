@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- 只暴露 cache 下的 verify/ 子目录给拍照用的 FileProvider，
+         不要用 <files-path path="." /> 把整个应用目录暴露出去。 -->
+    <cache-path name="verify_capture" path="verify/" />
+</paths>

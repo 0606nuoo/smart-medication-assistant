@@ -1,0 +1,105 @@
+package com.smartmedication.assistant.data.local
+
+import com.smartmedication.assistant.domain.DoseStatus
+import com.smartmedication.assistant.domain.PlanSyncState
+import com.smartmedication.assistant.domain.RecordOp
+import com.smartmedication.assistant.domain.RecordSyncState
+import kotlinx.serialization.Serializable
+
+/**
+ * 本地库的持久化形态。
+ *
+ * **整份库用单个 key 存**（见 `LocalStore`）：一次 `edit{}` = 一次原子文件替换，
+ * 对账时"计划与记录一起变"能一次落库，不会出现半截状态。
+ */
+@Serializable
+data class LocalDb(
+    val schemaVersion: Int = SCHEMA_VERSION,
+    val plans: List<LocalPlanEntity> = emptyList(),
+    val records: List<LocalRecordEntity> = emptyList(),
+    /** 下一个可分配的本 id。 */
+    val nextLocalId: Long = 1L,
+) {
+    companion object {
+        /** 当前本地库结构版本。结构变了就 +1，读旧版本时按需迁移。 */
+        const val SCHEMA_VERSION = 1
+    }
+}
+
+/**
+ * 本地的一条服药计划。
+ *
+ * [localId] 是本机主键；[remoteId] 是后端的 `plan_id`，null = 还没推上去。
+ */
+@Serializable
+data class LocalPlanEntity(
+    val localId: Long,
+    val remoteId: Int? = null,
+    val title: String,
+    /** 已规范化的 `HH:mm`（补零过，`TimeFormat.normalize` 的结果）。 */
+    val time: String,
+    val medicines: List<LocalMedicineEntity> = emptyList(),
+    val syncState: PlanSyncState = PlanSyncState.PENDING_CREATE,
+    /** 本地最后修改时间（epoch millis）。 */
+    val updatedAt: Long = 0L,
+)
+
+@Serializable
+data class LocalMedicineEntity(
+    val name: String,
+    val count: Int,
+    val note: String? = null,
+    /**
+     * 外观描述（可选）：散装药片拍照读不出药名，只能靠这段人工标注对上。
+     *
+     * 纯增量字段：旧 JSON 缺这个 key 时解码成 null，**不需要迁移**，
+     * 所以本地的 `schemaVersion` 保持 1 不变。
+     */
+    val appearance: String? = null,
+    /**
+     * 参考照片：设备本地的相对路径（filesDir/medicine_photos/xxx.jpg）。
+     * null = 这味药没有参考照片。
+     *
+     * ⚠️ **设备本地字段，不进远端镜像**——后端不知道参考照片长什么样。
+     * 所以同步比对时必须忽略它（见 `syncComparable`），否则本地有值、远端恒为 null
+     * → 每轮都判成「远端漂移」→ 每 60 秒推一次 PUT，永远推不完。
+     */
+    val photoPath: String? = null,
+)
+
+/**
+ * 本地的一条服药记录。
+ *
+ * **一天一个计划一条**：snooze 之后再 confirm 会**改写同一条**（`op` 从 SNOOZE
+ * 变成 CONFIRM、状态变成 COMPLETED），而不是新加一条——否则界面上会出现
+ * "08:00 待完成"和"08:00 已完成"两行，老人会以为要吃两次。
+ */
+@Serializable
+data class LocalRecordEntity(
+    val localId: Long,
+    /** 引用本地计划。计划被删后这个 id 可能查无此plan，靠 [titleSnapshot] 显示。 */
+    val planLocalId: Long,
+    /** 上传时用的后端 `plan_id`；计划还没同步时为 null → 上传必须等。 */
+    val remotePlanId: Int? = null,
+    /** 计划名称快照（对应后端 `records.plan_title`）。 */
+    val titleSnapshot: String? = null,
+    /** `yyyy-MM-dd`。 */
+    val date: String,
+    /** `HH:mm`（计划的时刻）。 */
+    val time: String,
+    val status: DoseStatus = DoseStatus.PENDING,
+    val syncState: RecordSyncState = RecordSyncState.PENDING_UPLOAD,
+    /** 推给后端时执行的动作。 */
+    val op: RecordOp = RecordOp.CONFIRM,
+    /** snooze 的延迟分钟数（[op] 为 SNOOZE 时有效）。 */
+    val delayMinutes: Int? = null,
+    /** 确认时间 `yyyy-MM-dd HH:mm:ss`（用户点了「已服用」的时刻）。 */
+    val confirmTime: String? = null,
+    /**
+     * 本次服药是否经过拍照核对。false = 走了例外入口（或老数据）。
+     *
+     * 纯增量字段：老记录解出来是 false——**诚实的默认**
+     * （老版本根本没有核对这回事）。
+     */
+    val verified: Boolean = false,
+)

@@ -1,0 +1,220 @@
+package com.smartmedication.assistant.data.repo
+
+import com.smartmedication.assistant.data.local.LocalDbOps
+import com.smartmedication.assistant.data.local.LocalMedicineEntity
+import com.smartmedication.assistant.data.local.LocalRecordEntity
+import com.smartmedication.assistant.data.local.LocalStore
+import com.smartmedication.assistant.domain.DoseStatus
+import com.smartmedication.assistant.domain.RecordOp
+import com.smartmedication.assistant.domain.RecordSyncState
+import com.smartmedication.assistant.domain.model.LocalDoseRecord
+import com.smartmedication.assistant.domain.model.LocalMedicine
+import com.smartmedication.assistant.domain.model.LocalPlan
+import kotlinx.coroutines.flow.Flow
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
+
+/**
+ * 仓库层：**本地优先**——读本地库、写本地库，同步交给 `SyncEngine`。
+ *
+ * 以前这里是"后端是唯一事实来源，这里不缓存"；现在本地库才是事实来源，
+ * 后端降级成镜像（见 `data/sync/`）。
+ *
+ * 写操作**先落本地、立刻生效**，再由 [onPlansChanged] 触发重排闹钟与同步。
+ * 顺序不能反：先推后端的话，断网时用户的修改就丢了。
+ */
+/**
+ * 计划表单需要的**窄接口**。
+ *
+ * 表单只用「新建 / 修改计划」这两件事。抽成接口是为了能在 JVM 单测里换掉真仓库——
+ * 真仓库底下是 LocalStore，要一个真的 Android Context 才起得来。
+ */
+interface PlanFormRepository {
+    /** 按本地 id 找一条计划；不在返回 null。 */
+    suspend fun plan(localId: Long): LocalPlan?
+
+    /** 新建计划，返回本地 id。 */
+    suspend fun createPlan(title: String, time: String, medicines: List<LocalMedicine>): Long
+
+    /** 改计划。 */
+    suspend fun updatePlan(
+        localId: Long,
+        title: String,
+        time: String,
+        medicines: List<LocalMedicine>,
+    )
+}
+
+class PlanRepository(
+    private val local: LocalStore,
+    /** 计划变了要重排闹钟 + 请求同步（由 `AppContainer` 提供）。 */
+    private val onPlansChanged: suspend () -> Unit,
+) : PlanFormRepository {
+
+    /** 计划列表（不含墓碑）。 */
+    fun plans(): Flow<List<LocalPlan>> = local.plans
+
+    override suspend fun plan(localId: Long): LocalPlan? = local.plan(localId)
+
+    /** 新建计划，返回本地 id。 */
+    override suspend fun createPlan(
+        title: String,
+        time: String,
+        medicines: List<LocalMedicine>,
+    ): Long {
+        // id 由库分配。**用 mutate 的返回值取**，别用之前 snapshot 里的 nextLocalId：
+        // 那只是"预计"，并发时可能已经被人用掉了，返回的 id 会指向别的计划。
+        val updated = local.mutate { db ->
+            LocalDbOps.insertPlan(
+                db = db,
+                title = title,
+                time = time,
+                medicines = medicines.map { it.toEntity() },
+                now = System.currentTimeMillis(),
+            )
+        }
+        onPlansChanged()
+        // insertPlan 用的是当时的 nextLocalId，新计划的 id 就是它。
+        return updated.plans.maxOfOrNull { it.localId } ?: 0L
+    }
+
+    /** 改计划。 */
+    override suspend fun updatePlan(
+        localId: Long,
+        title: String,
+        time: String,
+        medicines: List<LocalMedicine>,
+    ) {
+        local.mutate { db ->
+            LocalDbOps.updatePlan(
+                db = db,
+                localId = localId,
+                title = title,
+                time = time,
+                medicines = medicines.map { it.toEntity() },
+                now = System.currentTimeMillis(),
+            )
+        }
+        onPlansChanged()
+    }
+
+    /** 删计划。后端见过的会留一个墓碑，等同步时删掉远端那条。 */
+    suspend fun deletePlan(localId: Long) {
+        local.mutate { db -> LocalDbOps.deletePlan(db, localId) }
+        onPlansChanged()
+    }
+}
+
+/** 服药记录：只读本地库（写走 [RecordRepository]）。 */
+class RecordsRepository(private val local: LocalStore) {
+
+    fun records(): Flow<List<LocalDoseRecord>> = local.records
+}
+
+/**
+ * 写服药记录。
+ *
+ * 记录**先落本地**：用户点了「已服用」，界面立刻变成"已完成"，
+ * 不用等网络。没网时这条记录会保持"待上传"，等下一轮同步补上去。
+ */
+class RecordRepository(
+    private val local: LocalStore,
+    /** 记录变了要请求一次同步（由 `AppContainer` 提供）。 */
+    private val onRecordsChanged: suspend () -> Unit,
+) {
+
+    /** 已服用。返回这条记录的本地 id。 */
+    suspend fun confirm(
+        plan: LocalPlan,
+        /** 本次服药是否经过拍照核对。老客户端不传就是没核对过——诚实记录，不猜。 */
+        verified: Boolean = false,
+        now: LocalDateTime = LocalDateTime.now(),
+    ): Long {
+        val localId = upsert(
+            plan = plan,
+            status = DoseStatus.COMPLETED,
+            op = RecordOp.CONFIRM,
+            delayMinutes = null,
+            verified = verified,
+            now = now,
+        )
+        onRecordsChanged()
+        return localId
+    }
+
+    /**
+     * 稍后提醒。
+     *
+     * 状态保持 `PENDING`（"稍后提醒"不是"延迟完成"），
+     * 但 [RecordOp.SNOOZE] 记着当初要点哪个接口——补传时才不会推错。
+     */
+    suspend fun snooze(
+        plan: LocalPlan,
+        delayMinutes: Int,
+        now: LocalDateTime = LocalDateTime.now(),
+    ): Long {
+        val localId = upsert(
+            plan = plan,
+            status = DoseStatus.PENDING,
+            op = RecordOp.SNOOZE,
+            delayMinutes = delayMinutes,
+            // 还没确认服用，谈不上核对过。
+            verified = false,
+            now = now,
+        )
+        onRecordsChanged()
+        return localId
+    }
+
+    private suspend fun upsert(
+        plan: LocalPlan,
+        status: DoseStatus,
+        op: RecordOp,
+        delayMinutes: Int?,
+        verified: Boolean,
+        now: LocalDateTime,
+    ): Long {
+        var recordId = 0L
+        local.mutate { db ->
+            val record = LocalRecordEntity(
+                localId = 0L, // upsert 里会分配
+                planLocalId = plan.localId,
+                remotePlanId = plan.remoteId,
+                titleSnapshot = plan.title,
+                date = now.toLocalDate().toString(),
+                time = plan.time,
+                status = status,
+                syncState = RecordSyncState.PENDING_UPLOAD,
+                op = op,
+                delayMinutes = delayMinutes,
+                verified = verified,
+                confirmTime = if (op == RecordOp.CONFIRM) {
+                    now.format(CONFIRM_TIME_FORMAT)
+                } else {
+                    null
+                },
+            )
+            val updated = LocalDbOps.upsertRecord(db, record)
+            recordId = updated.records.first { it.planLocalId == plan.localId && it.date == record.date }
+                .localId
+            updated
+        }
+        return recordId
+    }
+
+    companion object {
+        /** 后端 `confirm_time` 的格式：`yyyy-MM-dd HH:mm:ss`。 */
+        private val CONFIRM_TIME_FORMAT: DateTimeFormatter =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
+    }
+}
+
+private fun LocalMedicine.toEntity(): LocalMedicineEntity =
+    LocalMedicineEntity(
+        name = name,
+        count = count,
+        note = note,
+        appearance = appearance,
+        // 参考照片的相对路径必须带上去：漏了的话参考照片永远丢。
+        photoPath = photoPath,
+    )
