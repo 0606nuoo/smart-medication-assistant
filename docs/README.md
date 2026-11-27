@@ -9,9 +9,8 @@
 |---|---|---|
 | [`api_design.md`](api_design.md) | 后端接口契约：端点、字段、状态语义、AI 判定规则 | 写客户端 DTO、改后端接口、或想知道某个字段为什么长这样 |
 
-> **契约以实现为准**。`api_design.md` 与 `backend/main.py` 有两处已知不一致
-> （`/plans/today` 的 `next_plan.medicines` 不带 `note`；`/records` 的 `time`
-> 是 `HH:mm` 而非完整时间戳），客户端按**实现**建模。见根目录
+> **契约以实现为准**。`api_design.md` 与 `backend/main.py` 现在是对齐的
+> （2026-11-27 订正过一轮）。客户端一律按实现建模。见根目录
 > [`AGENTS.md`](../AGENTS.md) 的「修改前先看」。
 
 ## 设计
@@ -20,6 +19,14 @@
 |---|---|---|
 | [`android_client_design.md`](android_client_design.md) | 原生客户端设计：本地优先、数据流、闹钟状态机、权限、视觉规范 | 动客户端架构、闹钟、同步逻辑 |
 | [`page_design.md`](page_design.md) | 页面设计：面向老人的设计原则、每个页面的结构与状态 | 改界面、改文案、改交互 |
+
+## 代码库自己的说明
+
+| 文档 | 内容 | 什么时候看它 |
+|---|---|---|
+| [`../android/README.md`](../android/README.md) | Android 客户端：构建、测试、后端地址、目录结构 | 第一次动客户端 |
+| [`../backend/README.md`](../backend/README.md) | 后端服务：跑起来、跑测试、数据库与迁移 | 第一次动后端 |
+| [`../ai/README.md`](../ai/README.md) | AI 识别模块：三个能力、两种实现、环境变量 | 动 AI 识别与核对 |
 
 ## 历史
 

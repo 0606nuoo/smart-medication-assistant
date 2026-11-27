@@ -8,6 +8,9 @@
     联网时把本地改动同步回后端
   - **两个顶层页面**：首页 + 设置。服药记录是首页右上角悬浮按钮打开的底部弹层
 - **后端** — FastAPI + SQLite（客户端的**远端镜像** / 多端共享的副本）
+  - **不做鉴权**：按局域网 / 单机部署设计，所有计划在一个全局池子里。
+    多台设备共用一个后端会互相覆盖（冲突策略是 `LOCAL_WINS`）。
+    **不要把它暴露到公网。**
 - **AI 视觉模块** — 拍照核对药片（`ai/` 是 Python 包）
   - 把本次要吃的药拍下来，识别种类与数量，跟当前服药计划比一遍
   - **只做辅助核对**：不改计划、不写记录、不决定该吃什么药；
@@ -59,6 +62,9 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 | [`docs/api_design.md`](docs/api_design.md) | 后端接口契约 |
 | [`docs/page_design.md`](docs/page_design.md) | 页面设计说明 |
 | [`docs/android_client_design.md`](docs/android_client_design.md) | 原生客户端设计（本地优先、数据流、闹钟、权限、视觉） |
+| [`android/README.md`](android/README.md) | Android 客户端：构建、测试、后端地址、目录结构 |
+| [`backend/README.md`](backend/README.md) | 后端服务：跑起来、跑测试、数据库与迁移 |
+| [`ai/README.md`](ai/README.md) | AI 识别模块：三个能力、两种实现、环境变量 |
 | [`docs/archive/`](docs/archive/) | 归档的历史文档（第一版需求基线等） |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | 上手指引：环境、测试、提交与分支规范 |
 | [`CHANGELOG.md`](CHANGELOG.md) | 更新日志 |

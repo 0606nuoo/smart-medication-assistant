@@ -21,9 +21,18 @@ python3 -m venv .venv
 ## 跑测试
 
 ```bash
-.venv/bin/python -m unittest backend.tests.test_api -v    # 接口契约，88 个用例
-.venv/bin/python -m unittest backend.tests.test_ai -v      # AI 模块纯函数，42 个用例
+.venv/bin/python -m unittest backend.tests.test_api -v    # 接口契约，99 个用例
+.venv/bin/python -m unittest backend.tests.test_ai -v      # AI 模块纯函数，47 个用例
 ```
+
+> ⚠️ **接口测试里有 23 个用例依赖 `python-multipart`**（`/ai/identify` 与
+> `/verify-image` 的 multipart 用例），占全部用例的四分之一。
+> **没装 `python-multipart` 时它们会静默跳过，而不是失败**——
+> 看到 `OK` 别以为 multipart 那条链路测过了。先装上：
+>
+> ```bash
+> .venv/bin/python -m pip install -r backend/requirements.txt
+> ```
 
 测试用标准库 `unittest`，**不引入 pytest**。测试启动真实 uvicorn 服务器（端口 0，
 系统分配），通过 `urllib.request` 发 HTTP 请求——**不是** `fastapi.testclient.TestClient`。
@@ -55,8 +64,28 @@ FastAPI / Pydantic 的参数校验失败保留 HTTP 422 与 `detail` 格式—�
 `backend/medication.db` 被 `.gitignore` 忽略（`*.db`）。它**只是开发时随手产生的
 本地文件**，不是项目资产，删了会被重新创建。
 
+库文件位置可以用环境变量 `SMA_DB_PATH` 改（NAS、容器挂载点、外部盘）。
+**测试不要用它**——测试用 `unittest.mock.patch.object(database, "DB_PATH", ...)`
+指向临时文件。
+
 迁移走 `PRAGMA table_info` 检测 + `ALTER TABLE ... ADD COLUMN`，
 只有改外键这类不能直接 ALTER 的结构才重建表，且必须在同一事务内完成、失败回滚。
+
+## 日志
+
+日志级别用 `SMA_LOG_LEVEL` 调（默认 `INFO`，设成 `WARNING` 只留告警）。
+
+日志**只记「发生了什么」，不记「里面有什么」**：请求记方法 + 路由模板 + 状态码 +
+耗时，AI 调用记成败 + 耗时 + 异常类型。**异常只记类型不记消息**——
+模型返回的内容可能就在消息里。
+
+## 部署与鉴权
+
+**后端不做鉴权。** 按**局域网 / 单机部署**设计：所有计划与记录在一个全局池子里，
+没有用户、没有隔离。客户端的冲突策略是 `LOCAL_WINS`，多台设备共用一个后端会互相覆盖。
+
+**不要把后端暴露到公网**——任何能访问到它的人都能读写全部服药数据。
+需要多用户或家属端时，先加鉴权（那是一次破坏性的契约变更）。
 
 ## 绝不做的事
 
