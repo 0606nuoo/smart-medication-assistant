@@ -196,8 +196,141 @@ class TodayPlannerTest {
         assertEquals(DoseStatus.COMPLETED, entries.single().status)
     }
 
+    // ---------- 漏服判定（过了计划时刻 + 宽限期还没确认 → 待确认） ----------
+
+    @Test
+    fun `过了计划时刻加宽限期且没有记录就是待确认`() {
+        // 08:00 的那一顿，09:30 还没确认 → 漏服。
+        val entries = TodayPlanner.todayEntries(
+            listOf(plan(1, "早", "08:00")),
+            emptyList(),
+            at(9, 30),
+        )
+
+        assertEquals(DoseStatus.UNCONFIRMED, entries.single().status)
+    }
+
+    @Test
+    fun `还没到宽限期就是待完成`() {
+        // 08:00 的那一顿，08:59 还没到一小时 → 还不能说漏吃。
+        val entries = TodayPlanner.todayEntries(
+            listOf(plan(1, "早", "08:00")),
+            emptyList(),
+            at(8, 59),
+        )
+
+        assertEquals(DoseStatus.PENDING, entries.single().status)
+    }
+
+    @Test
+    fun `snooze留下的待完成记录过了宽限期也算漏服`() {
+        // "没吃"有两种：一条记录都没有，或者只有 snooze 留下的待完成记录。
+        val entries = TodayPlanner.todayEntries(
+            listOf(plan(1, "早", "08:00")),
+            listOf(record(1, TODAY, "08:00", DoseStatus.PENDING)),
+            at(9, 30),
+        )
+
+        assertEquals(DoseStatus.UNCONFIRMED, entries.single().status)
+    }
+
+    @Test
+    fun `已有已完成记录不管过了多久都是已完成`() {
+        val entries = TodayPlanner.todayEntries(
+            listOf(plan(1, "早", "08:00")),
+            listOf(record(1, TODAY, "08:00", DoseStatus.COMPLETED)),
+            at(21, 0),
+        )
+
+        assertEquals(DoseStatus.COMPLETED, entries.single().status)
+    }
+
+    @Test
+    fun `已有延迟完成记录就是延迟完成`() {
+        val entries = TodayPlanner.todayEntries(
+            listOf(plan(1, "早", "08:00")),
+            listOf(record(1, TODAY, "08:00", DoseStatus.DELAYED)),
+            at(21, 0),
+        )
+
+        assertEquals(DoseStatus.DELAYED, entries.single().status)
+    }
+
+    @Test
+    fun `正好卡在宽限期的那一分钟就是待确认`() {
+        // 08:00 + 60 分钟 = 09:00：这一整分钟都算漏服（边界含端点）。
+        val entries = TodayPlanner.todayEntries(
+            listOf(plan(1, "早", "08:00")),
+            emptyList(),
+            at(9, 0),
+        )
+
+        assertEquals(DoseStatus.UNCONFIRMED, entries.single().status)
+    }
+
+    @Test
+    fun `跨零点不误判 计划在次日还没到点`() {
+        // 计划 23:50、现在是**次日** 00:50：拿裸 HH:mm 去比会误判成漏服，
+        // 而这一顿在次日根本没到点。
+        val entries = TodayPlanner.todayEntries(
+            listOf(plan(1, "晚", "23:50")),
+            emptyList(),
+            nextDayAt(0, 50),
+        )
+
+        assertEquals(DoseStatus.PENDING, entries.single().status)
+    }
+
+    @Test
+    fun `非法时间不判漏服`() {
+        // 时间不合法 → 压根排不了闹钟，也就无从漏服。
+        val entries = TodayPlanner.todayEntries(
+            listOf(plan(1, "早", "")),
+            emptyList(),
+            at(21, 0),
+        )
+
+        assertEquals(DoseStatus.PENDING, entries.single().status)
+    }
+
+    @Test
+    fun `老数据里没补零的时间按补零后的时刻算`() {
+        // "9:00" 会被 TimeFormat 规范成 "09:00"——它不是非法时间，
+        // 闹钟也照排（见 ReminderScheduler），所以照 "09:00" 判漏服。
+        val before = TodayPlanner.todayEntries(
+            listOf(plan(1, "早", "9:00")),
+            emptyList(),
+            at(8, 30),
+        )
+        val after = TodayPlanner.todayEntries(
+            listOf(plan(1, "早", "9:00")),
+            emptyList(),
+            at(10, 0),
+        )
+
+        assertEquals(DoseStatus.PENDING, before.single().status)
+        assertEquals(DoseStatus.UNCONFIRMED, after.single().status)
+    }
+
+    @Test
+    fun `漏服的那一顿仍能被回选为下一顿`() {
+        val plans = listOf(plan(1, "早", "08:00"), plan(2, "晚", "20:00"))
+
+        // 早的那顿漏服了，晚的那顿还没到点 → 挑晚的。
+        val next = TodayPlanner.nextDose(plans, emptyList(), at(19, 0))
+        assertEquals(2L, next?.localId)
+
+        // 晚的那顿也过了点 → 回选最早的那顿（漏服的那顿）。
+        // 漏吃药的时候界面要显示"该吃的那顿"，不是"今天没有"。
+        val after = TodayPlanner.nextDose(plans, emptyList(), at(21, 30))
+        assertEquals(1L, after?.localId)
+    }
+
     private fun at(hour: Int, minute: Int, second: Int = 0) =
         LocalDateTime.of(2026, 11, 15, hour, minute, second)
+
+    private fun nextDayAt(hour: Int, minute: Int, second: Int = 0) =
+        LocalDateTime.of(2026, 11, 16, hour, minute, second)
 
     companion object {
         private const val TODAY = "2026-11-15"

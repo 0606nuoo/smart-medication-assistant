@@ -65,7 +65,6 @@ sealed interface IdentifyPhase {
 data class IdentifyDraft(
     val name: String = "",
     val appearance: String = "",
-    val description: String = "",
     /** 数量用字符串存：输入过程中允许空串，提交时才校验。 */
     val count: String = "1",
     /** 识别置信度 0~1；只是给用户看的参考值。 */
@@ -318,7 +317,6 @@ class PlanFormViewModel(
             _identifyDraft.value = _identifyDraft.value.copy(
                 name = result.name,
                 appearance = result.appearance,
-                description = result.description,
                 count = result.count.toString(),
                 confidence = result.confidence,
             )
@@ -326,7 +324,6 @@ class PlanFormViewModel(
                 IdentifyResult(
                     name = result.name,
                     appearance = result.appearance,
-                    description = result.description,
                     count = result.count,
                     confidence = result.confidence,
                     photoPath = _identifyDraft.value.photoPath.orEmpty(),

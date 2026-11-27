@@ -109,7 +109,7 @@ fun HomeScreen(
         HomeContent(
             state = state,
             syncStatus = syncStatus,
-            onRetry = { viewModel.refresh() },
+            onRetry = { viewModel.retry() },
             onOpenReminder = onOpenReminder,
             onOpenPlans = onOpenPlans,
             onOpenSettings = onOpenSettings,

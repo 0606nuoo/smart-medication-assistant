@@ -41,6 +41,31 @@ cd android
 cd android && ./gradlew :app:connectedDebugAndroidTest
 ```
 
+## CI
+
+推上去就跑——`.github/workflows/ci.yml` 里两个 job：
+
+| job | 跑什么 | 本地等价命令 |
+|---|---|---|
+| `backend` | 后端契约测试 + AI 纯函数测试 | `.venv/bin/python -m unittest backend.tests.test_api backend.tests.test_ai -v`（**在仓库根目录跑**） |
+| `android` | 客户端 JVM 单测 + 出 debug APK | `cd android && ./gradlew :app:testDebugUnitTest :app:assembleDebug` |
+
+**触发条件**：推到 `main` / `dev`，以及任何 `pull_request`。
+
+后端那个 job **必须在仓库根目录跑**——测试 import 的是 `ai.*` 与 `backend.*`，
+仓库没有 `pyproject.toml`，靠 cwd 进 `sys.path`（workflow 里额外设了 `PYTHONPATH=.` 兜底）。
+`backend/requirements.txt` 不钉版本，CI 装到的就是当下最新的 fastapi / pydantic，
+跟开发者新装一份虚拟环境拿到的一样。
+
+客户端那个 job 用 JDK 17、`platforms;android-37.0`，
+并把 `kotlin.compiler.execution.strategy=in-process` 写进 `~/.gradle/gradle.properties`
+（机器级配置，不进仓库）。
+
+**仪器测试不在主 CI 里**：`app/src/androidTest/` 的 40 来个用例覆盖每屏三态与交互，
+是最贴近用户的一批，但要模拟器——慢且容易抖。`.github/workflows/instrumented.yml`
+是单独一个 workflow，它只说明本地怎么跑：托管 runner 上能不能装上 API 37 的
+系统镜像没法在本地验证，硬配只会得到一条天天红的流水线。
+
 ## 提交信息
 
 Conventional Commits，**中文正文**：

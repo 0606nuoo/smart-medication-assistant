@@ -23,16 +23,46 @@ class LocalDbOpsTest {
     @Test
     fun `新建计划分配递增的本地 id`() {
         var db = LocalDb()
-        db = LocalDbOps.insertPlan(db, "早间服药", "08:00", listOf(medicine), NOW)
-        db = LocalDbOps.insertPlan(db, "午间服药", "13:00", listOf(medicine), NOW)
+        db = LocalDbOps.insertPlan(db, "早间服药", "08:00", listOf(medicine), NOW).db
+        db = LocalDbOps.insertPlan(db, "午间服药", "13:00", listOf(medicine), NOW).db
 
         assertEquals(listOf(1L, 2L), db.plans.map { it.localId })
         assertEquals(3L, db.nextLocalId)
     }
 
     @Test
+    fun `新建计划还回来的 id 就是这一条的 id`() {
+        val first = LocalDbOps.insertPlan(LocalDb(), "早间服药", "08:00", listOf(medicine), NOW)
+        val second = LocalDbOps.insertPlan(first.db, "午间服药", "13:00", listOf(medicine), NOW)
+
+        assertEquals(1L, first.localId)
+        assertEquals(2L, second.localId)
+        // 还回来的 id 必须真的指向库里**刚插入的那条**计划。
+        val inserted = second.db.plans.single { it.localId == second.localId }
+        assertEquals("午间服药", inserted.title)
+    }
+
+    @Test
+    fun `还回来的 id 不是库里最大的那个`() {
+        // 「取库里最大的 id」只是**恰好**相等：`Reconciler` 也在用同一个
+        // `nextLocalId` 计数器发号。以后一旦回收 id 或按位置插入，
+        // 猜出来的 id 就会静默指向别的计划——新建的计划点开是别的计划。
+        val db = LocalDb().copy(
+            plans = listOf(
+                LocalPlanEntity(localId = 5L, title = "早间服药", time = "08:00"),
+            ),
+            nextLocalId = 1L,
+        )
+
+        val inserted = LocalDbOps.insertPlan(db, "午间服药", "13:00", listOf(medicine), NOW)
+
+        assertEquals("必须是这次分配的 id，不是库里最大的 5", 1L, inserted.localId)
+        assertEquals("午间服药", inserted.db.plans.single { it.localId == inserted.localId }.title)
+    }
+
+    @Test
     fun `新建的计划是待上传状态`() {
-        val db = LocalDbOps.insertPlan(LocalDb(), "早间服药", "08:00", listOf(medicine), NOW)
+        val db = LocalDbOps.insertPlan(LocalDb(), "早间服药", "08:00", listOf(medicine), NOW).db
 
         val plan = db.plans.single()
         assertEquals(PlanSyncState.PENDING_CREATE, plan.syncState)
@@ -41,21 +71,21 @@ class LocalDbOpsTest {
 
     @Test
     fun `新建计划时时间补零`() {
-        val db = LocalDbOps.insertPlan(LocalDb(), "早间服药", "9:00", listOf(medicine), NOW)
+        val db = LocalDbOps.insertPlan(LocalDb(), "早间服药", "9:00", listOf(medicine), NOW).db
 
         assertEquals("09:00", db.plans.single().time)
     }
 
     @Test
     fun `非法时间原样保留，不编一个时间出来`() {
-        val db = LocalDbOps.insertPlan(LocalDb(), "早间服药", "", listOf(medicine), NOW)
+        val db = LocalDbOps.insertPlan(LocalDb(), "早间服药", "", listOf(medicine), NOW).db
 
         assertEquals("", db.plans.single().time)
     }
 
     @Test
     fun `改还没同步的计划仍然是待创建`() {
-        var db = LocalDbOps.insertPlan(LocalDb(), "早间服药", "08:00", listOf(medicine), NOW)
+        var db = LocalDbOps.insertPlan(LocalDb(), "早间服药", "08:00", listOf(medicine), NOW).db
         db = LocalDbOps.updatePlan(db, 1L, "早晨服药", "09:00", listOf(medicine), NOW)
 
         val plan = db.plans.single()
@@ -87,7 +117,7 @@ class LocalDbOpsTest {
 
     @Test
     fun `删还没同步过的计划直接消失 不留墓碑`() {
-        val db = LocalDbOps.insertPlan(LocalDb(), "早间服药", "08:00", listOf(medicine), NOW)
+        val db = LocalDbOps.insertPlan(LocalDb(), "早间服药", "08:00", listOf(medicine), NOW).db
 
         val after = LocalDbOps.deletePlan(db, 1L)
 
@@ -225,7 +255,7 @@ class LocalDbOpsTest {
 
     @Test
     fun `删不存在的计划不会动库`() {
-        val db = LocalDbOps.insertPlan(LocalDb(), "早间服药", "08:00", listOf(medicine), NOW)
+        val db = LocalDbOps.insertPlan(LocalDb(), "早间服药", "08:00", listOf(medicine), NOW).db
 
         val after = LocalDbOps.deletePlan(db, 999L)
 
@@ -311,7 +341,7 @@ class LocalDbOpsTest {
 
         val db = LocalDbOps.insertPlan(
             LocalDb(), "早间服药", "08:00", listOf(withAppearance), NOW,
-        )
+        ).db
 
         assertEquals("白色圆形片", db.plans.single().medicines.single().appearance)
     }

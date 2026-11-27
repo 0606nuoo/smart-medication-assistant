@@ -62,9 +62,9 @@ class DoseStatusTest {
     }
 
     @Test
-    fun `界面上 unconfirmed 与 pending 都显示待完成`() {
+    fun `界面上 unconfirmed 显示待确认 pending 显示待完成`() {
         assertEquals("待完成", DoseStatus.PENDING.label)
-        assertEquals("待完成", DoseStatus.UNCONFIRMED.label)
+        assertEquals("待确认", DoseStatus.UNCONFIRMED.label)
         assertEquals("已完成", DoseStatus.COMPLETED.label)
         assertEquals("延迟完成", DoseStatus.DELAYED.label)
     }

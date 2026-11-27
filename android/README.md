@@ -1,5 +1,7 @@
 # `android/` — 原生 Android 客户端
 
+[![CI](https://github.com/0606nuoo/smart-medication-assistant/actions/workflows/ci.yml/badge.svg)](https://github.com/0606nuoo/smart-medication-assistant/actions/workflows/ci.yml)
+
 智能服药助手的客户端。**Kotlin + Jetpack Compose**，单 module。
 
 - **本地优先（local-first）**：服药计划与服药记录存在**手机本地**，断网可看可改；
@@ -106,6 +108,22 @@ JVM 单测覆盖：契约的全部失败路径（MockWebServer）、本地库 re
 **同步引擎整轮跑起来**、对比度护栏。
 
 仪器测试覆盖：每屏的三态与交互（`ui/ScreensTest.kt`）、计划表单（`ui/plans/PlanFormScreenTest.kt`）。
+
+## CI
+
+推上去就跑：[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 里的
+`android` job（JDK 17 + `platforms;android-37.0`）。
+
+**跑什么**：
+
+- `./gradlew :app:testDebugUnitTest` —— JVM 单测
+- `./gradlew :app:assembleDebug` —— 出 debug APK（顺带证明这份代码真能编过）
+
+**不跑什么**：
+
+- **仪器测试**（`:app:connectedDebugAndroidTest`）——要模拟器，慢且容易抖。
+  它在单独的 [`.github/workflows/instrumented.yml`](../.github/workflows/instrumented.yml)
+  里，那个 workflow 只说明本地怎么跑。
 
 ## 几个容易踩的地方
 

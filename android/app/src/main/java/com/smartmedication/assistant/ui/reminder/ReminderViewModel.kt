@@ -12,11 +12,13 @@ import com.smartmedication.assistant.domain.TodayPlanner
 import com.smartmedication.assistant.domain.model.LocalDoseRecord
 import com.smartmedication.assistant.domain.model.LocalPlan
 import com.smartmedication.assistant.ui.components.UiState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -40,6 +42,19 @@ sealed interface ActionState {
  *
  * 计划内容来自**本地库**（断网也能看）。
  *
+ * **两个不变量**（改这块之前先读完，改回去就是在制造假终态）：
+ *
+ * 1. **失败态优先**。本地库读不出来时（读计划失败、读记录失败），
+ *    界面必须停在「加载失败」，**直到用户点「重试」**。
+ *    失败写在 [_localError] 里，**不写**在 [_plan] 里：
+ *    写在 [_plan] 里的话，后来的 `load()` 会把它盖回内容态——
+ *    而内容是拿（可能是空的）记录算出来的，于是又显示成「待完成」，
+ *    那是**假终态**（老人会以为还没吃，可能因此再吃一次）。
+ * 2. **重试要重新订阅记录流**。记录流失败之后那条 collect **已经结束了**，
+ *    不会自己复活；不重新订阅，`_records` 就停在失败前的旧值（多半是空列表），
+ *    状态算出来还是「待完成」——同样是假终态。
+ *    所以 `retry()` 除了清错误，还得 bump 一下 [reload] 让它重新订阅。
+ *
  * ⚠️ **这一页没有「直接标记已服用」**：
  * 「拍照核对并确认服用」是**唯一**能记录已服用的入口——
  * 核对在核对页做，写记录也在那里做（见 [com.smartmedication.assistant.ui.verify.VerifyImageViewModel]）。
@@ -60,8 +75,39 @@ class ReminderViewModel(
     /** 当前计划，snooze 排闹钟时用来带药名。 */
     private var currentPlan: LocalPlan? = null
 
+    /**
+     * 计划内容（**不含错误**）。
+     *
+     * 错误不写在这里，见 [_localError]。
+     */
     private val _plan = MutableStateFlow<UiState<LocalPlan>>(UiState.Loading)
-    val plan: StateFlow<UiState<LocalPlan>> = _plan.asStateFlow()
+
+    /**
+     * 本地库读不出来时的错误文案；null = 没出错。
+     *
+     * **为什么要单开一个位**（不变量的由来）：失败态必须**优先于**后来读到的内容。
+     * 记录流失败之后，计划的读往往还是成功的（或者晚到一步）——
+     * 失败如果只是写进 `_plan`，那个后来的 `load()` 会把它盖回内容态，
+     * 而状态是拿（可能是空的）记录算的 → 又变成「待完成」= 假终态。
+     *
+     * 所以失败单独记在这里：**只有用户点「重试」才清**。
+     */
+    private val _localError = MutableStateFlow<String?>(null)
+
+    /**
+     * 对外的计划状态：**本地库读不出来时，失败态优先**。
+     *
+     * [_plan] 里是什么内容不归它管——只要 [_localError] 有值，
+     * 这一页就显示失败，不显示任何内容（更不显示「待完成」）。
+     */
+    val plan: StateFlow<UiState<LocalPlan>> =
+        combine(_plan, _localError) { planState, error ->
+            if (error != null) UiState.Error(error) else planState
+        }.stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),
+            initialValue = UiState.Loading,
+        )
 
     private val _action = MutableStateFlow<ActionState>(ActionState.Idle)
     val action: StateFlow<ActionState> = _action.asStateFlow()
@@ -86,7 +132,10 @@ class ReminderViewModel(
         if (plan == null) {
             DoseStatus.PENDING
         } else {
-            TodayPlanner.statusOf(plan, records, TodayPlanner.today(LocalDateTime.now()))
+            // 传 `now`（而不是"今天的日期"）：漏服判定要的是**时刻**——
+            // 过了计划时刻 + 宽限期还没确认，这一顿显示「待确认」。
+            // 用户隔了两小时才点通知进来，就是要看到"还没确认"。
+            TodayPlanner.statusOf(plan, records, LocalDateTime.now())
         }
     }.stateIn(
         scope = viewModelScope,
@@ -94,12 +143,37 @@ class ReminderViewModel(
         initialValue = DoseStatus.PENDING,
     )
 
+    /**
+     * 重新订阅记录流的触发器。
+     *
+     * 记录流失败之后那条 collect **已经结束了**，光重读计划救不回来——
+     * `_records` 还停在失败前的旧值（多半是空列表），
+     * 状态就会拿空记录算出「待完成」。所以 `retry()` 要 bump 它。
+     */
+    private val reload = MutableStateFlow(0)
+
     init {
         viewModelScope.launch {
             _snoozeMinutes.value = store.snoozeMinutes()
         }
         viewModelScope.launch {
-            records.collect { _records.value = it }
+            // **collectLatest 而不是 collect**：reload 一变就取消上一次订阅、
+            // 重新订阅一次。用 collect 的话是顺序执行——上一次订阅还活着的时候
+            // 根本轮不到新的（失败的订阅结束了才轮得到）。
+            reload.collectLatest {
+                try {
+                    records.collect { _records.value = it }
+                } catch (e: CancellationException) {
+                    // 取消不是失败：reload 变了、或者 ViewModel 被清掉时走这里，
+                    // 原样抛出去。
+                    throw e
+                } catch (e: Exception) {
+                    // 本地库读盘失败（DataStore 抛 IOException）。
+                    // 不能崩，也不能装作"没有记录"——那会让这一顿显示成"待完成"，
+                    // 老人可能因此再吃一次药。失败态优先，一直挂到用户点「重试」。
+                    _localError.value = "读取服药记录失败"
+                }
+            }
         }
     }
 
@@ -107,9 +181,19 @@ class ReminderViewModel(
         currentPlanLocalId = planLocalId
         _plan.value = UiState.Loading
         viewModelScope.launch {
-            val plan = planRepository.plan(planLocalId)
+            val plan = try {
+                planRepository.plan(planLocalId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 本地库读盘失败（DataStore 抛 IOException）。
+                // 不能让它变成未捕获异常——崩了就没法重试了。
+                // 失败写进 _localError（失败态优先），不写 _plan。
+                _localError.value = "读取服药计划失败"
+                return@launch
+            }
             if (plan == null) {
-                _plan.value = UiState.Error("找不到这条服药计划")
+                _localError.value = "找不到这条服药计划"
                 return@launch
             }
             currentPlan = plan
@@ -128,15 +212,36 @@ class ReminderViewModel(
      */
     fun refresh() {
         viewModelScope.launch {
-            val plan = planRepository.plan(currentPlanLocalId) ?: return@launch
+            val plan = try {
+                planRepository.plan(currentPlanLocalId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 刷新失败不改界面：内容是之前真读出来的，还是对的；
+                // 换成错误页反而把老人正在看的内容抢走。
+                null
+            }
+            if (plan == null) return@launch
             currentPlan = plan
             _current.value = plan
             _plan.value = UiState.Ready(plan)
         }
     }
 
-    /** 重试：重新读当前计划。 */
-    fun retry() = load(currentPlanLocalId)
+    /**
+     * 重试：清失败态 + 重新订阅记录流 + 重读计划。
+     *
+     * 三件事一起做，缺一不可：
+     * 1. **清掉失败态**——不清就永远停在错误页；
+     * 2. **让记录流重新订阅**（bump [reload]）——失败后那条 collect 已经结束了，
+     *    不重新订阅就还是拿旧记录算状态 → 「待完成」= 假终态；
+     * 3. **重读计划**。
+     */
+    fun retry() {
+        _localError.value = null
+        reload.value = reload.value + 1
+        load(currentPlanLocalId)
+    }
 
     /**
      * 稍后提醒。
@@ -145,7 +250,9 @@ class ReminderViewModel(
      * 闹钟按**本机时钟**排：`now + 延迟`。
      */
     fun snooze() = runAction {
-        val plan = currentPlan ?: error("还没有加载到计划")
+        // 文案是**给老人看的**：这句会原样显示出来，
+        // 别写"还没有加载到计划"那种给开发者看的话。
+        val plan = currentPlan ?: error("还没加载好，请稍后再试")
         val minutes = _snoozeMinutes.value
         recordRepository.snooze(plan, minutes)
         // 排闹钟用**本机时钟**：后端返回的 next_reminder_time 是服务端本地时间的

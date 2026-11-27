@@ -199,6 +199,15 @@ cd android
   仍是"下一顿"）。
 - **首页不再被网络卡住**：本地库读到即显示，网络失败只表现为「N 项待同步」的提示条，
   **不是**错误页。「没取到」≠「确实没有」的三态仍然成立（首帧是 `Loading`）。
+- **「待确认」（`DoseStatus.UNCONFIRMED`）是客户端本地派生的显示态**：
+  过了计划时刻 + `TodayPlanner.MISSED_DOSE_GRACE_MINUTES`（60 分钟）仍没有
+  「已完成」的记录 → 这一顿显示「待确认」（`unconfirmed` 在后端**仍然没有产生路径**）。
+  **不落库、不上传**。判定必须**锚定到今天的日期**再比——拿裸 `HH:mm` 去比，
+  计划 23:50 / 次日 00:50 会误报漏服（跟后端用字符串比较挑「下一顿」同一类坑）；
+  时间用 `TimeFormat.normalize` 解析，非法时间不判漏服。
+  漏服态的 `isCompleted` 仍是 false → 「下一顿」的挑选规则不变。
+  已知限制：**只判「今天」**（跨零点的漏服看不见）、**只在首页今日列表可见**
+  （记录弹层只列已存在的记录）。
 - **稍后提醒的闹钟用本机时钟算**（`now + delayMinutes`），不要用后端返回的
   `next_reminder_time`：那是服务端本地时间的裸字符串，按本机时区解释会差一个时区
   （后端 UTC + 手机 CST → 差 8 小时）。
@@ -412,7 +421,11 @@ AI 识别药物与药片核对（`POST /ai/identify` + `POST /verify-image`）�
 它有**三个**能力：`identify()`（建计划时识别药名与外观）、
 `judge()`（核对时判定参考照片与本次照片是不是同一种药）与
 `compare()`（**纯函数**：把判定结果与服药计划比对，得出核对结论）。
-- **没有 CI 配置、没有 pre-commit、没有 lint/format 工具配置**——不要假设存在这些。
+- **有 GitHub Actions CI**（`.github/workflows/ci.yml`）：推到 `main`/`dev` 或开 PR 时
+  跑后端单测 + 客户端 JVM 单测与构建（后端那个 job **在仓库根目录跑**，
+  靠 cwd 进 `sys.path`）。仪器测试单独一个说明性 workflow
+  （`.github/workflows/instrumented.yml`），**不进主 CI**。
+  **没有 pre-commit、没有 lint/format 工具配置**——别假设存在这些。
 - **没有远程子模块、`.env` 示例、Dockerfile**——本地开发就是直接 `pip install` + `uvicorn`。
 
 ## 本机环境注意事项

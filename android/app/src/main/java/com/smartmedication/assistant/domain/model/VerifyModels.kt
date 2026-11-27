@@ -62,8 +62,6 @@ data class IdentifyResult(
     val name: String,
     /** 外观描述（颜色、形状、刻字），回填到计划的 `appearance` 字段。 */
     val appearance: String,
-    /** 一句话的整体描述（包装形态等），仅供显示。 */
-    val description: String,
     /** 照片里数出的片数。 */
     val count: Int,
     /** 识别置信度 0~1。 */
