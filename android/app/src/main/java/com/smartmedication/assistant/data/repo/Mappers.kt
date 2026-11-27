@@ -2,7 +2,6 @@ package com.smartmedication.assistant.data.repo
 
 import com.smartmedication.assistant.alarm.PlanSnapshot
 import com.smartmedication.assistant.data.local.LocalMedicineEntity
-import com.smartmedication.assistant.data.remote.ConfirmResultDto
 import com.smartmedication.assistant.data.remote.IdentifyResultDto
 import com.smartmedication.assistant.data.remote.MedicationRecordDto
 import com.smartmedication.assistant.data.remote.MedicineDto
@@ -12,7 +11,6 @@ import com.smartmedication.assistant.data.remote.VerifyDetectedDto
 import com.smartmedication.assistant.data.remote.VerifyDifferenceDto
 import com.smartmedication.assistant.data.remote.VerifyImageResultDto
 import com.smartmedication.assistant.domain.DoseStatus
-import com.smartmedication.assistant.domain.model.ConfirmResult
 import com.smartmedication.assistant.domain.model.DetectedMedicine
 import com.smartmedication.assistant.domain.model.DoseRecord
 import com.smartmedication.assistant.domain.model.IdentifyResult
@@ -58,12 +56,6 @@ internal fun PlanDetailDto.toDomain(): PlanDetail = PlanDetail(
     medicines = medicines.map { it.toDomain() },
 )
 
-internal fun ConfirmResultDto.toDomain(): ConfirmResult = ConfirmResult(
-    planId = planId,
-    status = DoseStatus.fromWire(status),
-    confirmTime = confirmTime,
-)
-
 // ---------- 拍照核对 ----------
 
 /**
@@ -107,7 +99,6 @@ internal fun VerifyDifferenceDto.toDomain(): MedicineDifference = MedicineDiffer
 internal fun IdentifyResultDto.toDomain(): IdentifyResult = IdentifyResult(
     name = name,
     appearance = appearance,
-    description = description,
     count = count,
     confidence = confidence,
 )

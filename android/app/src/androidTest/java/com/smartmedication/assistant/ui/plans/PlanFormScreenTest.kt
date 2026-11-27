@@ -148,7 +148,6 @@ class PlanFormScreenTest {
         override suspend fun identify(image: CompressedImage): IdentifyResult = IdentifyResult(
             name = "阿司匹林肠溶片",
             appearance = "白色圆形片",
-            description = "铝塑板包装",
             count = 1,
             confidence = 0.96,
         )

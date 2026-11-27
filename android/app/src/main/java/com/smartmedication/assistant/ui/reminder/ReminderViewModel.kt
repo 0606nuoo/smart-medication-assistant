@@ -250,7 +250,9 @@ class ReminderViewModel(
      * 闹钟按**本机时钟**排：`now + 延迟`。
      */
     fun snooze() = runAction {
-        val plan = currentPlan ?: error("还没有加载到计划")
+        // 文案是**给老人看的**：这句会原样显示出来，
+        // 别写"还没有加载到计划"那种给开发者看的话。
+        val plan = currentPlan ?: error("还没加载好，请稍后再试")
         val minutes = _snoozeMinutes.value
         recordRepository.snooze(plan, minutes)
         // 排闹钟用**本机时钟**：后端返回的 next_reminder_time 是服务端本地时间的

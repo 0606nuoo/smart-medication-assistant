@@ -97,14 +97,6 @@ data class MedicineCreateDto(
 )
 
 @Serializable
-data class PlanCreateDto(
-    val title: String,
-    /** `HH:mm`，必须补零 */
-    val time: String,
-    val medicines: List<MedicineCreateDto>,
-)
-
-@Serializable
 data class ConfirmRecordDto(
     @SerialName("plan_id") val planId: Int,
     /**
@@ -116,13 +108,6 @@ data class ConfirmRecordDto(
      * 压根不进请求体——既有请求体逐字节不变（`ApiClientWriteTest` 钉着）。
      */
     val verified: Boolean = false,
-)
-
-@Serializable
-data class SnoozeRecordDto(
-    @SerialName("plan_id") val planId: Int,
-    /** 必须 > 0；不传时后端默认 10 分钟。 */
-    @SerialName("delay_minutes") val delayMinutes: Int = 10,
 )
 
 // ---------- 写路径的响应体 ----------

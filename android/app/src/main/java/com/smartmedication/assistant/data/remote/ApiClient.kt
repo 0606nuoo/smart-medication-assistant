@@ -77,7 +77,14 @@ class ApiClient(
 
     // ---------- 读 ----------
 
-    /** `GET /plans/today` */
+    /**
+     * `GET /plans/today`
+     *
+     * **契约完整性保留，生产不用**：本地优先之后首页读的是**本机库**
+     * （「下一顿」由客户端自己算），这个端点只剩契约覆盖的意义——
+     * 它是失败路径（charset 欺骗、超时、畸形 payload、业务失败没 message
+     * 的兜底文案、body 是 JSON 但不是对象）唯一的覆盖点，删了就丢覆盖。
+     */
     suspend fun fetchTodayPlan(): TodayPlanDto =
         envelopeData("GET", "/plans/today", FORMAT_ERROR_TODAY) { element ->
             json.decodeFromJsonElement<TodayPlanDto>(element)
@@ -380,6 +387,9 @@ class ApiClient(
      * 释放底层连接。
      *
      * 只由**持有**本客户端的一方在生命周期末尾调用（把 client 借出去的调用方不该关它）。
+     *
+     * **生产用不到**（进程结束自然回收），**测试要靠它**：
+     * 单测里要释放 dispatcher 与连接池，否则线程池挂着不退。
      */
     fun close() {
         httpClient.dispatcher.executorService.shutdown()

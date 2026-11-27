@@ -91,7 +91,16 @@ class HomeViewModel(
             .map { (planResult, recordResult) ->
                 val failure = planResult.exceptionOrNull() ?: recordResult.exceptionOrNull()
                 if (failure != null) {
-                    UiState.Error(failure.message ?: "读取本地服药计划失败")
+                    // **固定的中文文案**：异常原文可能是文件路径或系统消息，
+                    // 老人看不懂。异常原文对排查有用，但不该直接怼到界面上
+                    // （与提醒页的「读取服药记录失败」保持一致）。
+                    UiState.Error(
+                        if (planResult.exceptionOrNull() != null) {
+                            "读取本地服药计划失败"
+                        } else {
+                            "读取服药记录失败"
+                        },
+                    )
                 } else {
                     val planList = planResult.getOrThrow()
                     val recordList = recordResult.getOrThrow()

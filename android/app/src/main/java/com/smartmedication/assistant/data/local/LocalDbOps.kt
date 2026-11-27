@@ -6,6 +6,21 @@ import com.smartmedication.assistant.domain.RecordSyncState
 import com.smartmedication.assistant.domain.TimeFormat
 
 /**
+ * 新建一条计划的**结果**：改完的库 + **这一条**新计划的本地 id。
+ *
+ * 为什么要把 id 一起还手：调用方要的是"刚插入的那条"的 id
+ * （新建完要跳到它、把它挂到界面上）。
+ * 而"库里最大的 id"只是**恰好**等于它——`Reconciler` 导入远端行时
+ * 也在用同一个 `nextLocalId` 计数器发号；以后一旦支持墓碑回收 id
+ * 或插入到指定位置，"取最大的那个"就会**静默返回别的计划的 id**
+ * → 新建的计划点开是别的计划。
+ */
+data class InsertPlanResult(
+    val db: LocalDb,
+    val localId: Long,
+)
+
+/**
  * 本地库的**纯函数** reducer。
  *
  * 全部是 `(旧库, 参数) -> 新库`，不碰文件、不碰时钟（`now` 一律从参数进来），
@@ -31,6 +46,8 @@ object LocalDbOps {
      *
      * 时间在这里**补零**：`"9:00"` 不补零会在挑"下一顿"时排到 `"10:00"` 后面
      * （客户端和后端都是按字符串比较挑的）。
+     *
+     * @return 改完的库 + **本次新插入的那条**的本地 id（见 [InsertPlanResult]）。
      */
     fun insertPlan(
         db: LocalDb,
@@ -38,7 +55,7 @@ object LocalDbOps {
         time: String,
         medicines: List<LocalMedicineEntity>,
         now: Long,
-    ): LocalDb {
+    ): InsertPlanResult {
         val localId = allocateLocalId(db)
         val plan = LocalPlanEntity(
             localId = localId,
@@ -49,9 +66,12 @@ object LocalDbOps {
             syncState = PlanSyncState.PENDING_CREATE,
             updatedAt = now,
         )
-        return db.copy(
-            plans = db.plans + plan,
-            nextLocalId = db.nextLocalId + 1,
+        return InsertPlanResult(
+            db = db.copy(
+                plans = db.plans + plan,
+                nextLocalId = db.nextLocalId + 1,
+            ),
+            localId = localId,
         )
     }
 

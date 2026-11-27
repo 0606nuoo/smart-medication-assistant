@@ -62,20 +62,23 @@ class PlanRepository(
         time: String,
         medicines: List<LocalMedicine>,
     ): Long {
-        // id 由库分配。**用 mutate 的返回值取**，别用之前 snapshot 里的 nextLocalId：
-        // 那只是"预计"，并发时可能已经被人用掉了，返回的 id 会指向别的计划。
-        val updated = local.mutate { db ->
-            LocalDbOps.insertPlan(
+        // id 由库分配。**用 insertPlan 还回来的 id**：那是"本次新插入的那条"的 id。
+        // 「取库里最大的 id」只是**恰好**相等——Reconciler 也在用同一个计数器发号，
+        // 以后一旦回收 id 或按位置插入，就会静默返回别的计划的 id。
+        var localId = 0L
+        local.mutate { db ->
+            val inserted = LocalDbOps.insertPlan(
                 db = db,
                 title = title,
                 time = time,
                 medicines = medicines.map { it.toEntity() },
                 now = System.currentTimeMillis(),
             )
+            localId = inserted.localId
+            inserted.db
         }
         onPlansChanged()
-        // insertPlan 用的是当时的 nextLocalId，新计划的 id 就是它。
-        return updated.plans.maxOfOrNull { it.localId } ?: 0L
+        return localId
     }
 
     /** 改计划。 */
