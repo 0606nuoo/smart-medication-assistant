@@ -5,10 +5,15 @@ import androidx.lifecycle.viewModelScope
 import com.smartmedication.assistant.data.repo.RecordsRepository
 import com.smartmedication.assistant.domain.DoseStatus
 import com.smartmedication.assistant.domain.model.DoseRecord
+import com.smartmedication.assistant.domain.model.LocalDoseRecord
 import com.smartmedication.assistant.domain.model.RecordsGroup
 import com.smartmedication.assistant.ui.components.UiState
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 
@@ -21,15 +26,40 @@ import kotlinx.coroutines.flow.stateIn
  * 「没取到」不等于「确实没有」。本地库永远有数据，所以真正的"失败"不存在，
  * 但"还没读到"和"确实没有"必须分得开。
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class RecordsViewModel(repository: RecordsRepository) : ViewModel() {
 
-    val state: StateFlow<UiState<List<RecordsGroup>>> = repository.records()
-        .map { records -> UiState.Ready(groupByDate(records)) }
+    /**
+     * 重新读本地库的触发器。
+     *
+     * 本地库是 DataStore 的流，读失败极少（坏 JSON 已经降级成空库）。
+     * 但真失败时不能给一颗**点了没反应**的「重试」——重新读一次是真能做的事，
+     * 就得真的重新读。
+     */
+    private val reload = MutableStateFlow(0)
+
+    val state: StateFlow<UiState<List<RecordsGroup>>> = reload
+        .flatMapLatest {
+            // catch 放在 flatMapLatest **里面**：放在外面的话，上游一失败
+            // 整个流就结束了，reload 再怎么加也传不下去。
+            repository.records()
+                .map<List<LocalDoseRecord>, UiState<List<RecordsGroup>>> { records ->
+                    UiState.Ready(groupByDate(records))
+                }
+                .catch { throwable ->
+                    emit(UiState.Error(throwable.message ?: "读取服药记录失败"))
+                }
+        }
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(5_000),
             initialValue = UiState.Loading,
         )
+
+    /** 重新读一次本地库。 */
+    fun retry() {
+        reload.value = reload.value + 1
+    }
 }
 
 /**
@@ -38,7 +68,7 @@ class RecordsViewModel(repository: RecordsRepository) : ViewModel() {
  * 日期**新的在前**（老人最关心的是今天和昨天）。
  */
 private fun groupByDate(
-    records: List<com.smartmedication.assistant.domain.model.LocalDoseRecord>,
+    records: List<LocalDoseRecord>,
 ): List<RecordsGroup> = records
     .groupBy { it.date }
     .toList()

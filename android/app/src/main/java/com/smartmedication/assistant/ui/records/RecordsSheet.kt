@@ -55,7 +55,11 @@ fun RecordsSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
     ) {
-        RecordsSheetContent(state = state, onSyncNow = onSyncNow)
+        RecordsSheetContent(
+            state = state,
+            onSyncNow = onSyncNow,
+            onRetry = viewModel::retry,
+        )
     }
 }
 
@@ -69,6 +73,7 @@ internal fun RecordsSheetContent(
     state: UiState<List<RecordsGroup>>,
     modifier: Modifier = Modifier,
     onSyncNow: () -> Unit = {},
+    onRetry: () -> Unit = {},
 ) {
     when (val current = state) {
         // 本地库还没读出来的时候**不能**显示「暂无记录」——
@@ -77,7 +82,7 @@ internal fun RecordsSheetContent(
 
         is UiState.Error -> LoadErrorView(
             message = current.message,
-            onRetry = {},
+            onRetry = onRetry,
             modifier = modifier.fillMaxWidth(),
         )
 

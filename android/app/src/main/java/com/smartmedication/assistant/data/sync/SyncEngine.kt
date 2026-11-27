@@ -1,9 +1,9 @@
 package com.smartmedication.assistant.data.sync
 
 import com.smartmedication.assistant.data.local.LocalDb
+import com.smartmedication.assistant.data.local.LocalDbGateway
 import com.smartmedication.assistant.data.local.LocalMedicineEntity
 import com.smartmedication.assistant.data.local.LocalPlanEntity
-import com.smartmedication.assistant.data.local.LocalStore
 import com.smartmedication.assistant.data.remote.ApiClient
 import com.smartmedication.assistant.data.remote.ApiException
 import com.smartmedication.assistant.data.remote.MedicineCreateDto
@@ -71,7 +71,14 @@ data class SyncStatus(
  */
 class SyncEngine(
     private val api: ApiClient,
-    private val local: LocalStore,
+    /**
+     * 本地库。
+     *
+     * 依赖 [LocalDbGateway] 而不是具体的 [LocalStore]：LocalStore 依赖
+     * DataStore 与 Context，JVM 单测里起不来。这个引擎是唯一需要在单测里
+     * 整轮跑起来的编排层——那三条不许破的规矩全靠它钉住。
+     */
+    private val local: LocalDbGateway,
     private val scope: CoroutineScope,
     /**
      * 同步之后本地计划变了要重排闹钟（由 `AppContainer` 提供）。

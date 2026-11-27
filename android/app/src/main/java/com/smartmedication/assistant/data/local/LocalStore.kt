@@ -34,7 +34,7 @@ private val Context.localDataStore: DataStore<Preferences> by preferencesDataSto
  * DataStore 的单写者保证是**按文件**的（`preferencesDataStore` 委托是进程内单例），
  * 多建对象不会写坏文件——但"两处各自维护状态"是真的 bug，所以别那么写。
  */
-class LocalStore(context: Context) {
+class LocalStore(context: Context) : LocalDbGateway {
 
     private val appContext: Context = context.applicationContext
 
@@ -64,7 +64,7 @@ class LocalStore(context: Context) {
      * `block` 在 DataStore 的写锁内执行，所以「读出来 → 改 → 写回去」不会
      * 丢掉并发的另一笔修改。所有本地改动都走这里，不要自己 `edit`。
      */
-    suspend fun mutate(block: (LocalDb) -> LocalDb): LocalDb {
+    override suspend fun mutate(block: (LocalDb) -> LocalDb): LocalDb {
         var result: LocalDb = LocalDb()
         appContext.localDataStore.edit { prefs ->
             val current = decode(prefs[Keys.LOCAL_DB])
@@ -75,7 +75,7 @@ class LocalStore(context: Context) {
     }
 
     /** 读一份快照。 */
-    suspend fun snapshot(): LocalDb = db.first()
+    override suspend fun snapshot(): LocalDb = db.first()
 
     /** 按本地 id 找一条计划。 */
     suspend fun plan(localId: Long): LocalPlan? =
@@ -119,7 +119,7 @@ class LocalStore(context: Context) {
         /** 纯函数，好让 JVM 单测直接测（不用起 DataStore）。 */
         fun decode(raw: String?): LocalDb {
             if (raw.isNullOrBlank()) return LocalDb()
-            return runCatching { json.decodeFromString<LocalDb>(raw) }
+            val decoded = runCatching { json.decodeFromString<LocalDb>(raw) }
                 .getOrElse { error ->
                     // 写一行日志：本地库坏了要能查。
                     //
@@ -136,6 +136,31 @@ class LocalStore(context: Context) {
                     }
                     LocalDb()
                 }
+            return checkSchemaVersion(decoded)
+        }
+
+        /**
+         * 版本对不上就按空库处理。
+         *
+         * 本地库是**权威来源**，读不懂结构时不能猜——猜错了就是给老人显示
+         * 一份"今天不用吃药"的假数据。清空之后第一次联网同步会把后端的计划
+         * 导回来，这是远端镜像的天然自愈能力。
+         *
+         * - **比当前新**：用户降级装了旧包，或数据来自更新的备份。结构读不懂。
+         * - **比当前旧**：以后 [LocalDb.SCHEMA_VERSION] 涨上去时，老数据要在这里
+         *   **迁移**成新结构——迁移点就是这一行，别把老数据当坏数据丢掉。
+         *   现在只有 v1，不存在更旧的版本，所以两种情况都按空库处理。
+         */
+        private fun checkSchemaVersion(db: LocalDb): LocalDb {
+            if (db.schemaVersion == LocalDb.SCHEMA_VERSION) return db
+            runCatching {
+                android.util.Log.w(
+                    "LocalStore",
+                    "本地库版本对不上，按空库处理：读到的 ${db.schemaVersion}，" +
+                        "当前 ${LocalDb.SCHEMA_VERSION}",
+                )
+            }
+            return LocalDb()
         }
 
         /** 编码（对称于 [decode]）。 */

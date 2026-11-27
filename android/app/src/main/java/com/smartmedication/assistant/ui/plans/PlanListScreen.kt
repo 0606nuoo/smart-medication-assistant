@@ -93,6 +93,7 @@ fun PlanListScreen(
             state = plansState,
             onEdit = onEdit,
             onDelete = { pendingDelete = it },
+            onRetry = viewModel::retry,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding),
@@ -134,6 +135,7 @@ private fun PlanListContent(
     onEdit: (Long) -> Unit,
     onDelete: (LocalPlan) -> Unit,
     modifier: Modifier = Modifier,
+    onRetry: () -> Unit = {},
 ) {
     when (val current = state) {
         is UiState.Loading -> {
@@ -144,7 +146,7 @@ private fun PlanListContent(
         is UiState.Error -> {
             LoadErrorView(
                 message = current.message,
-                onRetry = {},
+                onRetry = onRetry,
                 modifier = modifier.fillMaxSize(),
             )
             return

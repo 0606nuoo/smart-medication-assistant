@@ -1,6 +1,7 @@
 package com.smartmedication.assistant.ui.verify
 
 import android.net.Uri
+import androidx.annotation.VisibleForTesting
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.smartmedication.assistant.alarm.PlanSnapshot
@@ -108,6 +109,7 @@ class VerifyImageViewModel(
      * 所以那几条用例直接把阶段摆好——验的是**判定**（「核对没通过就不许写记录」），
      * 不是网络。
      */
+    @VisibleForTesting
     internal fun setPhaseForTest(phase: VerifyPhase) {
         _phase.value = phase
     }
@@ -183,6 +185,7 @@ class VerifyImageViewModel(
      * 测试用：绕开 [Uri]（JVM 单测里 android.jar 的 Uri 是桩，构造不出来）。
      * 与 [setPhaseForTest] 同一个性质——**只给测试用**。
      */
+    @VisibleForTesting
     internal fun onPhotoBytesForTest(bytes: ByteArray) {
         if (_phase.value is VerifyPhase.Working) return
         viewModelScope.launch {

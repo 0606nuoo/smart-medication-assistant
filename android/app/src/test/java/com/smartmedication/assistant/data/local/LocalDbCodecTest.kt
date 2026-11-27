@@ -165,6 +165,36 @@ class LocalDbCodecTest {
     }
 
     @Test
+    fun `库版本比当前程序新时按空库处理`() {
+        // 降级安装旧包，或数据来自更新的备份：结构读不懂就不能猜。
+        // 猜错了就是给老人显示一份"今天不用吃药"的假数据。
+        val raw = """
+            {"schemaVersion":99,"nextLocalId":5,"records":[],
+             "plans":[{"localId":1,"title":"早间服药","time":"08:00","syncState":"SYNCED"}]}
+        """.trimIndent()
+
+        val decoded = LocalStore.decode(raw)
+
+        assertEquals(LocalDb(), decoded)
+        assertTrue("空库的计划列表必须为空", decoded.plans.isEmpty())
+    }
+
+    @Test
+    fun `库版本比当前程序旧时也按空库处理`() {
+        // 现在只有 v1，不存在更旧的版本——所以"更旧"同样是读不懂的结构。
+        // 将来 SCHEMA_VERSION 涨到 2 时，老数据要在这里迁移，
+        // 而不是当成坏数据丢掉。
+        val raw = """
+            {"schemaVersion":0,"nextLocalId":5,"records":[],
+             "plans":[{"localId":1,"title":"早间服药","time":"08:00","syncState":"SYNCED"}]}
+        """.trimIndent()
+
+        val decoded = LocalStore.decode(raw)
+
+        assertEquals(LocalDb(), decoded)
+    }
+
+    @Test
     fun `参考照片路径与已核对能编码再解码回来`() {
         val db = LocalDb(
             plans = listOf(
