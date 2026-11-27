@@ -37,7 +37,7 @@
   - `tests/test_ai.py` — AI 模块的纯函数测试
 - `docs/` — `README.md`（**文档索引，先看它**）、`api_design.md`（接口契约）、
   `page_design.md`（页面设计）、`android_client_design.md`（原生端设计）、
-  `archive/`（归档的历史文档）、`superpowers/`（superpowers 工具的 spec / plan 工作区）
+  `archive/`（归档的历史文档）
 - `legacy/flutter-app/` — 归档的 Flutter 客户端（对照参考，非主线）
 - `ai/` — AI 识别模块（Python 包：mock 与云端两种识别实现）
 

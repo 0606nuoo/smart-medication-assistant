@@ -26,7 +26,6 @@
 | 位置 | 内容 |
 |---|---|
 | [`archive/`](archive/) | 已不再描述现状、但值得保留的历史文档（第一版需求基线等） |
-| [`superpowers/`](superpowers/) | superpowers 工具的 spec / plan 工作区——**设计过程本身**，不是产品文档 |
 
 ## 仓库级说明
 
