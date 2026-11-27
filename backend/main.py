@@ -2,6 +2,7 @@ from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.formparsers import MultiPartException
 from typing import List
 from backend.database import get_connection, init_db
@@ -10,11 +11,65 @@ from ai.compare import compare
 from ai.errors import AiRequestError, AiResponseError, AiUnavailableError
 from ai.recognizer import get_recognizer
 from ai.schemas import PlanMedicine, PlanSnapshot
+import logging
+import os
 import sqlite3
+import time
+
+
+# 日志级别从环境变量读，默认 INFO。设成 WARNING 可以只留告警。
+# **日志里只许出现"发生了什么"，不许出现"计划里有什么"**——
+# 计划内容、识别结果、图片字节都是健康数据，见 backend/README.md 的「绝不做的事」。
+_LOG_LEVEL_NAME = os.environ.get("SMA_LOG_LEVEL", "INFO").upper()
+logging.basicConfig(
+    level=getattr(logging, _LOG_LEVEL_NAME, logging.INFO),
+    format="%(asctime)s %(levelname)s %(name)s %(message)s",
+)
+logger = logging.getLogger("sma.api")
 
 
 app = FastAPI(title="Smart Medication Assistant API")
 init_db()
+
+
+@app.middleware("http")
+async def log_request(request: Request, call_next):
+    """每个请求记一行：方法、路由模板、状态码、耗时。
+
+    记的是**路由模板**（`/plans/{plan_id}`）而不是实际路径——
+    计划编号算不得什么，但模板里根本没有编号，少一个泄漏点少一个。
+
+    **不记请求体**。请求体里有计划名、药名、AI 的快照。
+    """
+    started = time.perf_counter()
+    try:
+        response = await call_next(request)
+    except Exception as exc:
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        # 只记异常**类型**，不记消息——异常消息里可能带着模型返回的内容。
+        logger.warning(
+            "%s %s -> 异常 %s (%.0fms)",
+            request.method,
+            _route_template(request),
+            type(exc).__name__,
+            elapsed_ms,
+        )
+        raise
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    logger.info(
+        "%s %s -> %s (%.0fms)",
+        request.method,
+        _route_template(request),
+        response.status_code,
+        elapsed_ms,
+    )
+    return response
+
+
+def _route_template(request: Request) -> str:
+    """取匹配到的路由模板；没匹配上（404）就退回原始路径。"""
+    route = request.scope.get("route")
+    return getattr(route, "path", None) or request.url.path
 
 
 # multipart 解析的上限。Starlette 的 request.form() 默认只有 1MB，手机照片必超，
@@ -38,7 +93,12 @@ class MedicineCreate(BaseModel):
 
 class PlanCreate(BaseModel):
     title: str
-    time: str
+    # 服药时刻，**必须补零**的 `HH:MM`。
+    #
+    # 后端挑「下一顿」用的是字符串比较（`row["time"] >= current_time`），
+    # 所以 `"9:00"` 会排在 `"10:00"` 后面——挑错。客户端一律过 TimeFormat 补零，
+    # 这里再兜一道：非法格式直接 422，不让它进库。
+    time: str = Field(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
     medicines: List[MedicineCreate]
 
 
@@ -203,6 +263,8 @@ def get_today_plans():
                 "medicines": [dict(row) for row in medicine_rows],
                 "status": statuses.get(next_row["plan_id"], "pending"),
             }
+    except sqlite3.Error:
+        return business_failure("获取失败")
     finally:
         conn.close()
 
@@ -221,24 +283,27 @@ def get_today_plans():
 def get_plans():
     conn = get_connection()
 
-    rows = conn.execute(
-        """
-        SELECT plan_id, title, time
-        FROM plans
-        ORDER BY time
-        """
-    ).fetchall()
+    try:
+        rows = conn.execute(
+            """
+            SELECT plan_id, title, time
+            FROM plans
+            ORDER BY time
+            """
+        ).fetchall()
 
-    plans = [
-        {
-            "plan_id": row["plan_id"],
-            "title": row["title"],
-            "time": row["time"],
-        }
-        for row in rows
-    ]
-
-    conn.close()
+        plans = [
+            {
+                "plan_id": row["plan_id"],
+                "title": row["title"],
+                "time": row["time"],
+            }
+            for row in rows
+        ]
+    except sqlite3.Error:
+        return business_failure("获取失败")
+    finally:
+        conn.close()
 
     return {
         "success": True,
@@ -272,6 +337,8 @@ def get_plan(plan_id: int):
             """,
             (plan_id,),
         ).fetchall()
+    except sqlite3.Error:
+        return business_failure("获取失败")
     finally:
         conn.close()
 
@@ -291,39 +358,44 @@ def get_plan(plan_id: int):
 def create_plan(plan: PlanCreate):
     conn = get_connection()
 
-    cursor = conn.execute(
-        """
-        INSERT INTO plans (title, time)
-        VALUES (?, ?)
-        """,
-        (plan.title, plan.time),
-    )
-
-    plan_id = cursor.lastrowid
-
-    for medicine in plan.medicines:
-        conn.execute(
+    try:
+        cursor = conn.execute(
             """
-            INSERT INTO medicines (
-                plan_id,
-                name,
-                count,
-                note,
-                appearance
-            )
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO plans (title, time)
+            VALUES (?, ?)
             """,
-            (
-                plan_id,
-                medicine.name,
-                medicine.count,
-                medicine.note,
-                medicine.appearance,
-            ),
+            (plan.title, plan.time),
         )
 
-    conn.commit()
-    conn.close()
+        plan_id = cursor.lastrowid
+
+        for medicine in plan.medicines:
+            conn.execute(
+                """
+                INSERT INTO medicines (
+                    plan_id,
+                    name,
+                    count,
+                    note,
+                    appearance
+                )
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    plan_id,
+                    medicine.name,
+                    medicine.count,
+                    medicine.note,
+                    medicine.appearance,
+                ),
+            )
+
+        conn.commit()
+    except sqlite3.Error:
+        conn.rollback()
+        return business_failure("服药计划创建失败")
+    finally:
+        conn.close()
 
     return {
         "success": True,
@@ -472,6 +544,9 @@ def confirm_record(record: ConfirmRecord):
             (record.plan_id, scheduled_date),
         )
         conn.commit()
+    except sqlite3.Error:
+        conn.rollback()
+        return business_failure("记录服药失败")
     finally:
         conn.close()
 
@@ -551,6 +626,9 @@ def snooze_record(record: SnoozeRecord):
                 (next_reminder_time, latest_record["record_id"]),
             )
         conn.commit()
+    except sqlite3.Error:
+        conn.rollback()
+        return business_failure("设置稍后提醒失败")
     finally:
         conn.close()
 
@@ -576,6 +654,8 @@ def get_records():
             ORDER BY scheduled_date DESC, scheduled_time, record_id
             """
         ).fetchall()
+    except sqlite3.Error:
+        return business_failure("获取失败")
     finally:
         conn.close()
 
@@ -626,7 +706,11 @@ async def ai_identify(request: Request):
             max_files=2, max_fields=4, max_part_size=MAX_REQUEST_BYTES
         )
     except (AssertionError, RuntimeError, ValueError, MultiPartException,
-            HTTPException):
+            HTTPException, StarletteHTTPException):
+        # Starlette 自己会把 multipart 解析错误包成 HTTPException(400) 抛出来。
+        # **必须显式捕获 starlette 那个**：fastapi.HTTPException 是它的**子类**，
+        # 捕获子类接不住父类——漏了就变成 HTTP 400 + {"detail":...}，
+        # 客户端拿到的不是中文提示，而是一句老人看不懂的英文。
         return business_failure("图片解析失败，请重新拍照")
 
     image = form.get("image")
@@ -645,12 +729,18 @@ async def ai_identify(request: Request):
     try:
         # get_recognizer() 每次请求都调用一次，才能随时跟着环境变量切换实现。
         recognizer = get_recognizer()
+        started = time.perf_counter()
         identified = await run_in_threadpool(recognizer.identify, image_bytes)
+        logger.info("AI 识别完成 (%.0fms)", (time.perf_counter() - started) * 1000)
     except AiUnavailableError:
+        # 只记异常类型，不记消息——异常消息里可能带着模型返回的内容。
+        logger.warning("AI 识别未配置 (AiUnavailableError)")
         return business_failure("AI 识别服务未配置")
     except AiRequestError:
+        logger.warning("AI 识别请求失败 (AiRequestError)")
         return business_failure("识别服务暂时不可用，请稍后重试")
     except AiResponseError:
+        logger.warning("AI 识别结果解析失败 (AiResponseError)")
         return business_failure("识别结果无法解析，请重新拍照")
 
     return {
@@ -704,9 +794,11 @@ async def verify_image(request: Request):
             max_part_size=MAX_REQUEST_BYTES,
         )
     except (AssertionError, RuntimeError, ValueError, MultiPartException,
-            HTTPException):
+            HTTPException, StarletteHTTPException):
         # python-multipart 没装时会抛 AssertionError/RuntimeError；multipart 本身
-        # 格式不对时也会抛异常。都当成业务失败，回中文提示而不是 400。
+        # 格式不对时 Starlette 会抛 HTTPException(400)。**必须显式捕获 starlette
+        # 那个**：fastapi.HTTPException 是它的子类，捕获子类接不住父类——
+        # 漏了就变成 HTTP 400 + {"detail":...}，客户端拿不到中文提示。
         return business_failure("图片解析失败，请重新拍照")
 
     image = form.get("image")
@@ -794,14 +886,20 @@ async def verify_image(request: Request):
 
     try:
         recognizer = get_recognizer()
+        started = time.perf_counter()
         judgement = await run_in_threadpool(
             recognizer.judge, image_bytes, ordered_references, plan
         )
+        logger.info("AI 核对完成 (%.0fms)", (time.perf_counter() - started) * 1000)
     except AiUnavailableError:
+        # 只记异常类型，不记消息——异常消息里可能带着模型返回的内容。
+        logger.warning("AI 核对未配置 (AiUnavailableError)")
         return business_failure("AI 识别服务未配置")
     except AiRequestError:
+        logger.warning("AI 核对请求失败 (AiRequestError)")
         return business_failure("识别服务暂时不可用，请稍后重试")
     except AiResponseError:
+        logger.warning("AI 核对结果解析失败 (AiResponseError)")
         return business_failure("识别结果无法解析，请重新拍照")
 
     outcome = compare(plan, judgement)

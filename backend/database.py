@@ -1,8 +1,14 @@
+import os
 import sqlite3
 from pathlib import Path
 
 
-DB_PATH = Path(__file__).resolve().parent / "medication.db"
+# 库文件位置。默认就在 backend/ 下面；用 SMA_DB_PATH 可以指到别处
+# （NAS、容器挂载点、外部盘）。**测试不要用环境变量**——
+# 测试用 unittest.mock.patch.object(database, "DB_PATH", ...) 指向临时文件，
+# 那是按文件生效的，不受这里影响。
+_DEFAULT_DB_PATH = Path(__file__).resolve().parent / "medication.db"
+DB_PATH = Path(os.environ.get("SMA_DB_PATH") or _DEFAULT_DB_PATH)
 
 
 def get_connection():
