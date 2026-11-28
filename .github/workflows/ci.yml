@@ -93,7 +93,10 @@ jobs:
           # local.properties 是 gitignore 的，CI 里现写一份（AGP 也认 sdk.dir）。
           echo "sdk.dir=$SDK" >> android/local.properties
           if [ ! -d "$SDK/platforms/android-37.0" ]; then
-            SDKMANAGER="$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1)"
+            # `|| true` 是必须的：glob 无匹配时 ls 返回非零，pipefail 会把它
+            # 带出管道 → 赋值语句返回非零 → set -e 直接终止脚本，
+            # 于是「缺平台时补装」这条兜底路径反而会先崩掉。
+            SDKMANAGER="$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1 || true)"
             if [ -z "$SDKMANAGER" ]; then
               echo "runner 上既没有 platforms;android-37.0，也没有 sdkmanager" >&2
               exit 1
@@ -105,8 +108,8 @@ jobs:
       # Kotlin 编译器的执行策略是机器级配置（不进仓库），CI 里写进 ~/.gradle。
       - name: 让 Kotlin 编译器在 Gradle 进程内运行
         run: echo "kotlin.compiler.execution.strategy=in-process" >> ~/.gradle/gradle.properties
-      # 不写 local.properties：sdk.dir 是 gitignore 的，CI 靠 ANDROID_HOME
-      #（runner 自带，已设好）。
+      # sdk.dir 已在上面「准备 Android SDK」那步写进 android/local.properties
+      # （那文件是 gitignore 的），ANDROID_HOME 也已指到同一个 SDK。
       # android.suppressUnsupportedCompileSdk=37.0 已在 android/gradle.properties 里，CI 不用管。
       - run: ./gradlew :app:testDebugUnitTest :app:assembleDebug
         working-directory: android
