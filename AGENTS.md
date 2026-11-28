@@ -429,8 +429,17 @@ AI 识别药物与药片核对（`POST /ai/identify` + `POST /verify-image`）�
 - **CI 的 action 全部钉到 commit SHA**（`actions/checkout` / `setup-python` /
   `setup-java` / `gradle/actions`），顶层 `permissions: contents: read`，
   checkout 带 `persist-credentials: false`。
-  **改 workflow 时新加的 action 也要钉 SHA**——标签（`v4`/`v5`）是可移动的，
+  **改 workflow 时新加的 action 也要钉 SHA**——标签（`v7`/`v6`）是可移动的，
   指向该大版本的最新发布，供应链意义上的固定必须用 SHA（SHA 后跟注释标版本号）。
+  挑版本时确认 `runs.using` 是 **node24**：node20 的大版本会被 GitHub 警告
+  （"Node.js 20 is deprecated"），将来会彻底不能用。
+- **CI 的 Android SDK 是 runner 自带的，**不装任何东西**：
+  `ubuntu-latest` 镜像里已有 cmdline-tools 12.0、`platforms;android-37.0`、
+  build-tools 36.0.0/37.0.0、platform-tools，`ANDROID_HOME=/usr/local/lib/android/sdk`，
+  许可也已接受。**别在 workflow 里调 `sdkmanager`**——它**不在 PATH 上**
+  （exit 127, command not found）；也**别用 `android-actions/setup-android@v3`**
+  （它默认装已下架的 `tools` 包）。workflow 里那步只是把 `ANDROID_HOME` 与
+  `local.properties` 的 `sdk.dir` 指过去，再留一条「镜像若少了平台才补装」的兜底。
 - **`backend/requirements.txt` 不钉版本是**有意的取舍**，不是漏了**：
   CI 装到的就是当下最新的 fastapi / pydantic，跟开发者新装一份虚拟环境一致，
   上游一坏 CI 就红。改钉版本的代价是 CI 与本地装到**不同版本**
