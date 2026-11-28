@@ -426,6 +426,16 @@ AI 识别药物与药片核对（`POST /ai/identify` + `POST /verify-image`）�
   靠 cwd 进 `sys.path`）。仪器测试单独一个说明性 workflow
   （`.github/workflows/instrumented.yml`），**不进主 CI**。
   **没有 pre-commit、没有 lint/format 工具配置**——别假设存在这些。
+- **CI 的 action 全部钉到 commit SHA**（`actions/checkout` / `setup-python` /
+  `setup-java` / `gradle/actions`），顶层 `permissions: contents: read`，
+  checkout 带 `persist-credentials: false`。
+  **改 workflow 时新加的 action 也要钉 SHA**——标签（`v4`/`v5`）是可移动的，
+  指向该大版本的最新发布，供应链意义上的固定必须用 SHA（SHA 后跟注释标版本号）。
+- **`backend/requirements.txt` 不钉版本是**有意的取舍**，不是漏了**：
+  CI 装到的就是当下最新的 fastapi / pydantic，跟开发者新装一份虚拟环境一致，
+  上游一坏 CI 就红。改钉版本的代价是 CI 与本地装到**不同版本**
+  （等于 CI 测的不是开发者跑的东西），或手工维护一份升级清单。
+  真正的供应链风险在 action（那些代码会拿到令牌），已经用 SHA 钉死了。
 - **没有远程子模块、`.env` 示例、Dockerfile**——本地开发就是直接 `pip install` + `uvicorn`。
 
 ## 本机环境注意事项
@@ -511,6 +521,15 @@ AI 识别药物与药片核对（`POST /ai/identify` + `POST /verify-image`）�
     计划没同步上去时记录不许发、一项失败不拖死整轮、远端已删就地收敛、
     导入远端计划后会重排闹钟。
   - 客户端 `LocalDbCodecTest` — 补上 `schemaVersion` 对不上时按空库处理。
+- 漏服判定与健壮性收尾（2026-11-28）新增的测试：
+  - 客户端 `HomeViewModelTest` — 首页的「加载失败 + 重试」：**读不到时是 Error
+    而不是 Ready(空计划)**（假终态比慢一拍严重得多）、重试后能从失败回到内容、
+    `refresh` 只重算不重读而 `retry` 才重读。
+  - 客户端 `StatusVisualsTest` — 状态 → 图标/颜色的映射：待确认用**警告色**（不是红）、
+    待完成/待确认/延迟完成的图标**两两不同**。
+    ⚠️ 这条测试钉住的是**从 composable 里抽出来的纯函数**
+    （`ui/components/StatusLabel.kt` 的 `tintRole` / `statusTint` / `iconVector`）——
+    别把它们收回成 composable 里的私有属性，否则这条测试就没东西可测了。
 - 拍照核对之后新增的测试：
   - 后端 `backend/tests/test_ai.py` — AI 模块的**纯函数**用例（比对算法、提示词、
     配置读取、识别器切换、VLM 线格式与容错解析）。不碰网络不碰数据库。
