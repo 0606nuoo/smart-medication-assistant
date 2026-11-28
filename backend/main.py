@@ -1,12 +1,13 @@
 from fastapi import FastAPI, HTTPException, Request
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, model_validator
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.formparsers import MultiPartException
-from typing import List
+from dataclasses import dataclass
+from typing import List, Literal, Optional, Tuple
 from backend.database import get_connection, init_db
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from ai.compare import compare
 from ai.errors import AiRequestError, AiResponseError, AiUnavailableError
 from ai.recognizer import get_recognizer
@@ -91,6 +92,62 @@ class MedicineCreate(BaseModel):
     appearance: str = ""
 
 
+class RepeatIn(BaseModel):
+    """一条计划的重复规则。
+
+    三种类型：
+    - `daily`：每天都吃。
+    - `weekly`：每周指定的那几天（`days_of_week` 多选，ISO 编号 1=周一 … 7=周日）。
+    - `interval`：每 N 天吃一次（`interval_days >= 2`，`start_date` 是锚点，必填）。
+
+    校验放在这一层，不让非法值进库：`interval_days = 0` 会在取模时抛
+    `ZeroDivisionError` → 500，星期越界会让「今天要不要吃」永远判错。
+    """
+
+    type: Literal["daily", "weekly", "interval"] = "daily"
+    # 星期几，ISO 编号 1=周一 … 7=周日。**顺序无关**——读回来按升序去重。
+    days_of_week: List[int] = Field(default_factory=list)
+    # 每 N 天一次。1 表示「每天」，对 daily/weekly 没有意义，只作占位。
+    interval_days: int = Field(default=1, ge=1)
+    # 生效区间，YYYY-MM-DD。None = 没有上下限。
+    start_date: Optional[str] = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    end_date: Optional[str] = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+
+    @model_validator(mode="after")
+    def _check_repeat(self):
+        # 星期越界（0 或 8）会让「今天要不要吃」永远判错，直接拒掉。
+        for day in self.days_of_week:
+            if not 1 <= day <= 7:
+                raise ValueError("days_of_week 只能是 1..7（1=周一，7=周日）")
+
+        if self.type == "weekly" and not self.days_of_week:
+            raise ValueError("weekly 必须至少选择一个星期")
+
+        if self.type == "interval":
+            if self.interval_days < 2:
+                raise ValueError("interval 的 interval_days 必须 >= 2")
+            # 没有锚点就不知道相位，只能「宁可多提醒也不要漏」——但那等于退化成每天，
+            # 与调用方的意图不符，所以这里拒掉，让调用方明确给出锚点。
+            if not self.start_date:
+                raise ValueError("interval 必须给出 start_date 作为锚点")
+
+        # 日期不仅要格式对，还得是真实存在的日期（2026-02-30 不是日期）。
+        for value in (self.start_date, self.end_date):
+            if value is not None:
+                try:
+                    date.fromisoformat(value)
+                except ValueError:
+                    raise ValueError("start_date / end_date 必须是真实的日期")
+
+        if self.start_date and self.end_date and self.end_date < self.start_date:
+            raise ValueError("end_date 不能早于 start_date")
+
+        # 星期去重并按升序——「周一三五」和「三五周一」是同一条规则，
+        # 存成两种写法会让对账永远判成「远端漂移」。
+        self.days_of_week = sorted(set(self.days_of_week))
+        return self
+
+
 class PlanCreate(BaseModel):
     title: str
     # 服药时刻，**必须补零**的 `HH:MM`。
@@ -100,6 +157,9 @@ class PlanCreate(BaseModel):
     # 这里再兜一道：非法格式直接 422，不让它进库。
     time: str = Field(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
     medicines: List[MedicineCreate]
+    # 重复规则。不传就是「每天都吃」——老客户端没有这个字段，语义不变。
+    # PUT 复用本模型，所以修改计划也能整体改重复规则。
+    repeat: RepeatIn = Field(default_factory=RepeatIn)
 
 
 class ConfirmRecord(BaseModel):
@@ -128,6 +188,106 @@ class PlanJsonIn(BaseModel):
     title: str = ""
     time: str = ""
     medicines: List[PlanMedicineIn]
+
+
+@dataclass(frozen=True)
+class RepeatRule:
+    """一条计划的重复规则（日期已经是 `date` 对象）。
+
+    判定「某天要不要吃」只有 `doses_on` 这一个入口——
+    客户端照同一套语义实现，两边必须逐条一致。
+    """
+
+    type: str = "daily"
+    days_of_week: Tuple[int, ...] = ()
+    interval_days: int = 1
+    # None = 没有上下限。
+    start_date: Optional[date] = None
+    end_date: Optional[date] = None
+
+    @classmethod
+    def from_row(cls, row) -> "RepeatRule":
+        return cls(
+            type=row["repeat_type"] or "daily",
+            days_of_week=tuple(parse_days(row["repeat_days"])),
+            interval_days=row["repeat_interval_days"] or 1,
+            start_date=parse_iso_date(row["repeat_start_date"]),
+            end_date=parse_iso_date(row["repeat_end_date"]),
+        )
+
+
+def parse_iso_date(value):
+    """把 `YYYY-MM-DD` 解析成 date；空串或非法值返回 None（当作没有边界）。
+
+    库里的值都是写路径校验过的，解析失败只可能是外部改库——
+    那就当作没有边界：**宁可多提醒也不要漏**。
+    """
+    if not value:
+        return None
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def parse_days(value):
+    """把逗号分隔的星期串解成整数列表；空串返回空列表。"""
+    days = []
+    for part in (value or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            days.append(int(part))
+        except ValueError:
+            continue
+    return days
+
+
+def doses_on(rule: RepeatRule, day: date) -> bool:
+    """这一天这条计划要不要吃。
+
+    - 过了 `end_date` 就恒为 False（计划自动过期）。
+    - `weekly` 用 ISO 星期编号（1=周一 … 7=周日），跟 `date.isoweekday()` 一致。
+    - `interval` 按锚点算相位：`(day - start_date).days % interval_days == 0`。
+    - `interval` 没有锚点时兜底为 True——宁可多提醒也不要漏。
+    """
+    if rule.start_date is not None and day < rule.start_date:
+        return False
+    if rule.end_date is not None and day > rule.end_date:
+        return False
+    if rule.type == "weekly":
+        return day.isoweekday() in rule.days_of_week
+    if rule.type == "interval":
+        if rule.start_date is None:
+            return True
+        # 取模的除数兜底为 1：0 会在库里撞上坏数据，不能让它变成 500。
+        interval = rule.interval_days if rule.interval_days >= 1 else 1
+        return (day - rule.start_date).days % interval == 0
+    return True
+
+
+def repeat_columns(repeat: RepeatIn):
+    """把重复规则摊成 plans 表的 5 列。空串 = 没有上下限。"""
+    return (
+        repeat.type,
+        ",".join(str(day) for day in repeat.days_of_week),
+        repeat.interval_days,
+        repeat.start_date or "",
+        repeat.end_date or "",
+    )
+
+
+def repeat_payload(row) -> dict:
+    """计划行里的重复规则，转成响应里的 `repeat` 对象（永远存在）。"""
+    rule = RepeatRule.from_row(row)
+    return {
+        "type": rule.type,
+        "days_of_week": list(rule.days_of_week),
+        "interval_days": rule.interval_days,
+        "start_date": rule.start_date.isoformat() if rule.start_date else None,
+        "end_date": rule.end_date.isoformat() if rule.end_date else None,
+    }
 
 
 def business_failure(message):
@@ -196,13 +356,16 @@ def get_today_plans():
     now = datetime.now()
     today = now.strftime("%Y-%m-%d")
     current_time = now.strftime("%H:%M")
+    # 重复规则按「哪一天」判定，用 date 对象比字符串可靠。
+    today_date = now.date()
     conn = get_connection()
 
     try:
-        # 当前计划没有日期或星期字段，第一版把所有计划视为每天重复。
+        # 带上重复规则列，今天不该吃的计划在这里就被滤掉。
         plan_rows = conn.execute(
             """
-            SELECT plan_id, title, time
+            SELECT plan_id, title, time, repeat_type, repeat_days,
+                   repeat_interval_days, repeat_start_date, repeat_end_date
             FROM plans
             ORDER BY time, plan_id
             """
@@ -224,6 +387,11 @@ def get_today_plans():
         unfinished_plans = []
 
         for row in plan_rows:
+            # 今天不该吃的计划（周几没选上 / 还没到起始日 / 已经过期）整条不算。
+            # `plans[]`、`unfinished_plans`、`next_plan` 必须用同一份过滤后的列表——
+            # 否则 next_plan 会挑到一个非服药日的计划（「今天不用吃药，但界面说下一顿是它」）。
+            if not doses_on(RepeatRule.from_row(row), today_date):
+                continue
             status = statuses.get(row["plan_id"], "pending")
             plans.append({
                 "plan_id": row["plan_id"],
@@ -262,6 +430,7 @@ def get_today_plans():
                 "time": next_row["time"],
                 "medicines": [dict(row) for row in medicine_rows],
                 "status": statuses.get(next_row["plan_id"], "pending"),
+                "repeat": repeat_payload(next_row),
             }
     except sqlite3.Error:
         return business_failure("获取失败")
@@ -286,7 +455,8 @@ def get_plans():
     try:
         rows = conn.execute(
             """
-            SELECT plan_id, title, time
+            SELECT plan_id, title, time, repeat_type, repeat_days,
+                   repeat_interval_days, repeat_start_date, repeat_end_date
             FROM plans
             ORDER BY time
             """
@@ -297,6 +467,9 @@ def get_plans():
                 "plan_id": row["plan_id"],
                 "title": row["title"],
                 "time": row["time"],
+                # 重复规则必须出现在列表里：客户端的远端快照是列表 + 详情合并出来的，
+                # 详情可能取不到（404）。只有详情上有的话，客户端拿到的就是空的。
+                "repeat": repeat_payload(row),
             }
             for row in rows
         ]
@@ -318,7 +491,11 @@ def get_plan(plan_id: int):
 
     try:
         plan = conn.execute(
-            "SELECT plan_id, title, time FROM plans WHERE plan_id = ?",
+            """
+            SELECT plan_id, title, time, repeat_type, repeat_days,
+                   repeat_interval_days, repeat_start_date, repeat_end_date
+            FROM plans WHERE plan_id = ?
+            """,
             (plan_id,),
         ).fetchone()
         if plan is None:
@@ -350,6 +527,7 @@ def get_plan(plan_id: int):
             "title": plan["title"],
             "time": plan["time"],
             "medicines": [dict(row) for row in medicines],
+            "repeat": repeat_payload(plan),
         },
     }
 
@@ -361,10 +539,13 @@ def create_plan(plan: PlanCreate):
     try:
         cursor = conn.execute(
             """
-            INSERT INTO plans (title, time)
-            VALUES (?, ?)
+            INSERT INTO plans (
+                title, time, repeat_type, repeat_days, repeat_interval_days,
+                repeat_start_date, repeat_end_date
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (plan.title, plan.time),
+            (plan.title, plan.time) + repeat_columns(plan.repeat),
         )
 
         plan_id = cursor.lastrowid
@@ -413,8 +594,13 @@ def update_plan(plan_id: int, plan: PlanCreate):
         # 计划字段和药物列表一起提交，任何一步失败都回滚。
         conn.execute("BEGIN IMMEDIATE")
         cursor = conn.execute(
-            "UPDATE plans SET title = ?, time = ? WHERE plan_id = ?",
-            (plan.title, plan.time, plan_id),
+            """
+            UPDATE plans
+            SET title = ?, time = ?, repeat_type = ?, repeat_days = ?,
+                repeat_interval_days = ?, repeat_start_date = ?, repeat_end_date = ?
+            WHERE plan_id = ?
+            """,
+            (plan.title, plan.time) + repeat_columns(plan.repeat) + (plan_id,),
         )
         if cursor.rowcount == 0:
             return {

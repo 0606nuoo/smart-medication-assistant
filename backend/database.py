@@ -79,7 +79,12 @@ def init_db():
             CREATE TABLE IF NOT EXISTS plans (
                 plan_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 title TEXT NOT NULL,
-                time TEXT NOT NULL
+                time TEXT NOT NULL,
+                repeat_type TEXT NOT NULL DEFAULT 'daily',
+                repeat_days TEXT NOT NULL DEFAULT '',
+                repeat_interval_days INTEGER NOT NULL DEFAULT 1,
+                repeat_start_date TEXT NOT NULL DEFAULT '',
+                repeat_end_date TEXT NOT NULL DEFAULT ''
             )
             """
         )
@@ -132,6 +137,34 @@ def init_db():
         medicine_columns = conn.execute("PRAGMA table_info(medicines)").fetchall()
         if "appearance" not in {column["name"] for column in medicine_columns}:
             conn.execute("ALTER TABLE medicines ADD COLUMN appearance TEXT DEFAULT ''")
+
+        # 兼容已有数据库：plans 缺重复规则列时补上。
+        # CREATE TABLE IF NOT EXISTS 不会改已存在的表结构，所以老库必须在这里迁移，
+        # 否则老库 SELECT repeat_type 会直接 sqlite3.OperationalError → 500。
+        # 老行一律补成「每天」——以前没有重复规则，语义就是每天。
+        plan_columns = conn.execute("PRAGMA table_info(plans)").fetchall()
+        plan_column_names = {column["name"] for column in plan_columns}
+        if "repeat_type" not in plan_column_names:
+            conn.execute(
+                "ALTER TABLE plans ADD COLUMN repeat_type TEXT NOT NULL DEFAULT 'daily'"
+            )
+        if "repeat_days" not in plan_column_names:
+            conn.execute(
+                "ALTER TABLE plans ADD COLUMN repeat_days TEXT NOT NULL DEFAULT ''"
+            )
+        if "repeat_interval_days" not in plan_column_names:
+            conn.execute(
+                "ALTER TABLE plans "
+                "ADD COLUMN repeat_interval_days INTEGER NOT NULL DEFAULT 1"
+            )
+        if "repeat_start_date" not in plan_column_names:
+            conn.execute(
+                "ALTER TABLE plans ADD COLUMN repeat_start_date TEXT NOT NULL DEFAULT ''"
+            )
+        if "repeat_end_date" not in plan_column_names:
+            conn.execute(
+                "ALTER TABLE plans ADD COLUMN repeat_end_date TEXT NOT NULL DEFAULT ''"
+            )
 
         plan_column = next(column for column in columns if column["name"] == "plan_id")
         foreign_keys = conn.execute("PRAGMA foreign_key_list(records)").fetchall()

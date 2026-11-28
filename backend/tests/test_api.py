@@ -64,6 +64,27 @@ class FixedDatetime(datetime):
         return cls(2026, 10, 7, 12, 0, 0)
 
 
+# 不带 repeat 建的计划，读回来就是「每天都吃」。
+DAILY_REPEAT = {
+    "type": "daily",
+    "days_of_week": [],
+    "interval_days": 1,
+    "start_date": None,
+    "end_date": None,
+}
+
+
+def weekly_repeat(*days):
+    """weekly 的 repeat 期望值（星期按升序去重，顺序无关）。"""
+    return {
+        "type": "weekly",
+        "days_of_week": sorted(set(days)),
+        "interval_days": 1,
+        "start_date": None,
+        "end_date": None,
+    }
+
+
 class ApiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -151,6 +172,17 @@ class ApiTests(unittest.TestCase):
         self.assertTrue(result["success"])
         return result["data"]["plan_id"]
 
+    def create_plan_with_repeat(self, scheduled_time, repeat, medicines=None):
+        """建一条带重复规则的计划。"""
+        result = self.request("POST", "/plans", {
+            "title": f"Plan {scheduled_time}",
+            "time": scheduled_time,
+            "medicines": medicines or [],
+            "repeat": repeat,
+        })
+        self.assertTrue(result["success"])
+        return result["data"]["plan_id"]
+
     def add_record(self, plan_id, status, date="2026-10-07"):
         conn = database.get_connection()
         try:
@@ -167,12 +199,12 @@ class ApiTests(unittest.TestCase):
         finally:
             conn.close()
 
-    def today(self):
+    def today(self, expected_date="2026-10-07"):
         result = self.request("GET", "/plans/today")
         self.assertTrue(result["success"])
         self.assertEqual(result["message"], "获取成功")
         self.assertEqual(set(result["data"]), {"date", "next_plan", "plans"})
-        self.assertEqual(result["data"]["date"], "2026-10-07")
+        self.assertEqual(result["data"]["date"], expected_date)
         return result["data"]
 
     def test_empty_database(self):
@@ -188,8 +220,10 @@ class ApiTests(unittest.TestCase):
         evening = self.create_plan("20:00")
         morning = self.create_plan("08:00")
         self.assertEqual(self.request("GET", "/plans")["data"], [
-            {"plan_id": morning, "title": "Plan 08:00", "time": "08:00"},
-            {"plan_id": evening, "title": "Plan 20:00", "time": "20:00"},
+            {"plan_id": morning, "title": "Plan 08:00", "time": "08:00",
+             "repeat": DAILY_REPEAT},
+            {"plan_id": evening, "title": "Plan 20:00", "time": "20:00",
+             "repeat": DAILY_REPEAT},
         ])
 
     def test_get_plan_detail_contains_all_medicines_and_notes(self):
@@ -210,6 +244,7 @@ class ApiTests(unittest.TestCase):
                     {"medicine_id": 3, "name": "B", "count": 2, "note": "",
                      "appearance": ""},
                 ],
+                "repeat": DAILY_REPEAT,
             },
         })
         self.assertEqual(self.saved_medicines(other)[0]["name"], "Other")
@@ -223,6 +258,7 @@ class ApiTests(unittest.TestCase):
             "data": {
                 "plan_id": plan, "title": "Plan 20:00", "time": "20:00",
                 "medicines": [],
+                "repeat": DAILY_REPEAT,
             },
         })
 
@@ -241,6 +277,7 @@ class ApiTests(unittest.TestCase):
             "plan_id": plan, "title": "Updated", "time": "21:00",
             "medicines": [{"medicine_id": 2, "name": "New", "count": 2,
                             "note": "New note", "appearance": ""}],
+            "repeat": DAILY_REPEAT,
         })
 
     def test_get_plan_detail_deleted_plan_with_history(self):
@@ -292,6 +329,7 @@ class ApiTests(unittest.TestCase):
                     {"medicine_id": 3, "name": "B", "count": 2},
                 ],
                 "status": "pending",
+                "repeat": DAILY_REPEAT,
             },
             "plans": [
                 {"plan_id": morning, "time": "08:00", "status": "pending"},
@@ -354,6 +392,112 @@ class ApiTests(unittest.TestCase):
             2026, 10, 7, 12, 0, 30
         )):
             self.assertEqual(self.today()["next_plan"]["plan_id"], noon)
+
+    # ---- 重复规则：/plans/today 只返回今天该吃的计划 ----
+    # 测试里的时钟固定在 2026-10-07（周三，ISO 星期 3）。
+
+    def test_today_includes_weekly_plan_on_selected_weekday(self):
+        """周一三五 → 2026-10-07 是周三，该出现。"""
+        plan = self.create_plan_with_repeat("08:00", {
+            "type": "weekly", "days_of_week": [1, 3, 5],
+        })
+        self.assertEqual([row["plan_id"] for row in self.today()["plans"]], [plan])
+
+    def test_today_skips_weekly_plan_on_unselected_weekday(self):
+        """只选周一 → 周三不吃，不该出现在列表里。"""
+        self.create_plan_with_repeat("08:00", {
+            "type": "weekly", "days_of_week": [1],
+        })
+        self.assertEqual(self.today()["plans"], [])
+        self.assertIsNone(self.today()["next_plan"])
+
+    def test_today_includes_weekly_plan_on_another_selected_weekday(self):
+        """只选周四 → 换到 2026-10-08（周四）就该出现。"""
+        plan = self.create_plan_with_repeat("08:00", {
+            "type": "weekly", "days_of_week": [4],
+        })
+        with patch.object(FixedDatetime, "now", return_value=datetime(
+            2026, 10, 8, 9, 0
+        )):
+            self.assertEqual(
+                [row["plan_id"] for row in self.today("2026-10-08")["plans"]],
+                [plan],
+            )
+
+    def test_today_interval_doses_on_anchor_phase(self):
+        """每 2 天一次、锚点 2026-10-05 → 10-05 / 10-07 / 10-09 是服药日。"""
+        plan = self.create_plan_with_repeat("08:00", {
+            "type": "interval", "interval_days": 2, "start_date": "2026-10-05",
+        })
+        dose_days = [
+            datetime(2026, 10, 5, 9, 0),
+            datetime(2026, 10, 7, 9, 0),
+            datetime(2026, 10, 9, 9, 0),
+        ]
+        for moment in dose_days:
+            with patch.object(FixedDatetime, "now", return_value=moment):
+                day = moment.strftime("%Y-%m-%d")
+                self.assertEqual(
+                    [row["plan_id"] for row in self.today(day)["plans"]],
+                    [plan], f"{moment:%Y-%m-%d} 应该是服药日",
+                )
+
+    def test_today_interval_skips_off_phase_days(self):
+        """锚点 2026-10-05、每 2 天 → 10-06 / 10-08 不吃。"""
+        self.create_plan_with_repeat("08:00", {
+            "type": "interval", "interval_days": 2, "start_date": "2026-10-05",
+        })
+        for moment in (datetime(2026, 10, 6, 9, 0), datetime(2026, 10, 8, 9, 0)):
+            with patch.object(FixedDatetime, "now", return_value=moment):
+                day = moment.strftime("%Y-%m-%d")
+                self.assertEqual(
+                    self.today(day)["plans"], [],
+                    f"{moment:%Y-%m-%d} 不该是服药日",
+                )
+
+    def test_today_skips_plan_before_start_date(self):
+        """还没到起始日 → 今天不吃。"""
+        self.create_plan_with_repeat("08:00", {
+            "type": "daily", "start_date": "2026-10-08",
+        })
+        self.assertEqual(self.today()["plans"], [])
+        self.assertIsNone(self.today()["next_plan"])
+
+    def test_today_includes_plan_on_last_day_of_range(self):
+        """end_date 就是今天 → 今天还吃（不是过期）。"""
+        plan = self.create_plan_with_repeat("08:00", {
+            "type": "daily", "start_date": "2026-10-01", "end_date": "2026-10-07",
+        })
+        self.assertEqual([row["plan_id"] for row in self.today()["plans"]], [plan])
+
+    def test_today_skips_expired_plan(self):
+        """end_date 已过 → 计划自动过期，不进今天的列表。"""
+        self.create_plan_with_repeat("08:00", {
+            "type": "daily", "end_date": "2026-10-06",
+        })
+        self.assertEqual(self.today()["plans"], [])
+        self.assertIsNone(self.today()["next_plan"])
+
+    def test_today_next_plan_uses_the_same_filtered_list(self):
+        """今天不该吃、时间最早的计划既不进 plans[]，也不该被 next_plan 挑中。
+
+        否则会出现「今天不用吃药，但界面说下一顿是它」。
+        """
+        skipped = self.create_plan_with_repeat("13:00", {
+            "type": "weekly", "days_of_week": [1],
+        })
+        daily = self.create_plan("20:00")
+        result = self.today()
+        self.assertEqual([row["plan_id"] for row in result["plans"]], [daily])
+        self.assertNotIn(skipped, [row["plan_id"] for row in result["plans"]])
+        self.assertEqual(result["next_plan"]["plan_id"], daily)
+
+    def test_today_next_plan_carries_the_repeat_rule(self):
+        """next_plan 带 repeat，客户端不用再查一次详情。"""
+        self.create_plan_with_repeat("13:00", {
+            "type": "weekly", "days_of_week": [1, 3, 5],
+        })
+        self.assertEqual(self.today()["next_plan"]["repeat"], weekly_repeat(1, 3, 5))
 
     def test_confirm_persists_and_updates_today_and_history(self):
         plan = self.create_plan("13:00")
@@ -647,6 +791,7 @@ class ApiTests(unittest.TestCase):
         })
         self.assertEqual(self.request("GET", "/plans")["data"], [{
             "plan_id": plan, "title": "Updated title", "time": "13:00",
+            "repeat": DAILY_REPEAT,
         }])
         self.assertEqual(self.today()["next_plan"]["title"], "Updated title")
 
@@ -691,6 +836,96 @@ class ApiTests(unittest.TestCase):
         })
         self.assertEqual(self.saved_medicines(plan), [])
         self.assertEqual(self.today()["next_plan"]["medicines"], [])
+
+    # ---- 重复规则：存取往返 ----
+
+    def test_repeat_daily_round_trip(self):
+        plan = self.create_plan_with_repeat("08:00", {
+            "type": "daily", "days_of_week": [], "interval_days": 1,
+            "start_date": None, "end_date": None,
+        })
+        self.assertEqual(
+            self.request("GET", f"/plans/{plan}")["data"]["repeat"], DAILY_REPEAT,
+        )
+        self.assertEqual(
+            self.request("GET", "/plans")["data"][0]["repeat"], DAILY_REPEAT,
+        )
+
+    def test_repeat_weekly_round_trip(self):
+        plan = self.create_plan_with_repeat("08:00", {
+            "type": "weekly", "days_of_week": [1, 3, 5], "interval_days": 1,
+            "start_date": "2026-10-01", "end_date": "2026-12-31",
+        })
+        expected = {
+            "type": "weekly", "days_of_week": [1, 3, 5], "interval_days": 1,
+            "start_date": "2026-10-01", "end_date": "2026-12-31",
+        }
+        self.assertEqual(
+            self.request("GET", f"/plans/{plan}")["data"]["repeat"], expected,
+        )
+        self.assertEqual(
+            self.request("GET", "/plans")["data"][0]["repeat"], expected,
+        )
+
+    def test_repeat_interval_round_trip(self):
+        plan = self.create_plan_with_repeat("08:00", {
+            "type": "interval", "days_of_week": [], "interval_days": 3,
+            "start_date": "2026-10-05", "end_date": None,
+        })
+        expected = {
+            "type": "interval", "days_of_week": [], "interval_days": 3,
+            "start_date": "2026-10-05", "end_date": None,
+        }
+        self.assertEqual(
+            self.request("GET", f"/plans/{plan}")["data"]["repeat"], expected,
+        )
+        self.assertEqual(
+            self.request("GET", "/plans")["data"][0]["repeat"], expected,
+        )
+
+    def test_repeat_defaults_to_daily_when_omitted(self):
+        """老客户端不带 repeat → 语义不变，还是「每天都吃」。"""
+        plan = self.create_plan("08:00")
+        self.assertEqual(
+            self.request("GET", f"/plans/{plan}")["data"]["repeat"], DAILY_REPEAT,
+        )
+        self.assertEqual(
+            self.request("GET", "/plans")["data"][0]["repeat"], DAILY_REPEAT,
+        )
+        self.assertEqual(self.today()["next_plan"]["repeat"], DAILY_REPEAT)
+
+    def test_repeat_days_are_order_independent(self):
+        """「三五周一」和「周一三五」是同一条规则，读回来按升序。"""
+        plan = self.create_plan_with_repeat("08:00", {
+            "type": "weekly", "days_of_week": [5, 3, 1],
+        })
+        self.assertEqual(
+            self.request("GET", f"/plans/{plan}")["data"]["repeat"]["days_of_week"],
+            [1, 3, 5],
+        )
+
+    def test_update_plan_replaces_repeat_rule(self):
+        """PUT 是全量覆盖语义：重复规则也整个换掉。"""
+        plan = self.create_plan_with_repeat("08:00", {
+            "type": "weekly", "days_of_week": [1, 3, 5],
+        })
+        result = self.request("PUT", f"/plans/{plan}", {
+            "title": "Plan 08:00", "time": "08:00", "medicines": [],
+            "repeat": {
+                "type": "interval", "interval_days": 2, "start_date": "2026-10-05",
+            },
+        })
+        self.assertTrue(result["success"])
+        expected = {
+            "type": "interval", "days_of_week": [], "interval_days": 2,
+            "start_date": "2026-10-05", "end_date": None,
+        }
+        self.assertEqual(
+            self.request("GET", f"/plans/{plan}")["data"]["repeat"], expected,
+        )
+        self.assertEqual(
+            self.request("GET", "/plans")["data"][0]["repeat"], expected,
+        )
 
     def test_update_unknown_plan_keeps_existing_data(self):
         plan = self.create_plan("13:00", [{"name": "Old", "count": 1}])
@@ -1508,6 +1743,70 @@ class ApiTests(unittest.TestCase):
         }, expected_status=422)
         self.assertIn("detail", result)
 
+    # ---- 重复规则：非法入参一律 422，不许进库 ----
+
+    def assert_repeat_rejected(self, repeat):
+        """非法重复规则 → 422，且计划没被建出来。"""
+        before = len(self.request("GET", "/plans")["data"])
+        result = self.request("POST", "/plans", {
+            "title": "Plan 08:00", "time": "08:00", "medicines": [],
+            "repeat": repeat,
+        }, expected_status=422)
+        self.assertIn("detail", result)
+        self.assertEqual(len(self.request("GET", "/plans")["data"]), before)
+
+    def test_repeat_weekly_without_days_is_rejected(self):
+        self.assert_repeat_rejected({"type": "weekly", "days_of_week": []})
+
+    def test_repeat_weekly_with_day_zero_is_rejected(self):
+        self.assert_repeat_rejected({"type": "weekly", "days_of_week": [0]})
+
+    def test_repeat_weekly_with_day_eight_is_rejected(self):
+        self.assert_repeat_rejected({"type": "weekly", "days_of_week": [8]})
+
+    def test_repeat_interval_with_small_interval_is_rejected(self):
+        self.assert_repeat_rejected({
+            "type": "interval", "interval_days": 1, "start_date": "2026-10-01",
+        })
+
+    def test_repeat_interval_without_start_date_is_rejected(self):
+        self.assert_repeat_rejected({"type": "interval", "interval_days": 2})
+
+    def test_repeat_interval_days_zero_is_rejected(self):
+        """interval_days = 0 会在取模时抛 ZeroDivisionError —— 必须 422，不能 500。"""
+        self.assert_repeat_rejected({
+            "type": "interval", "interval_days": 0, "start_date": "2026-10-01",
+        })
+
+    def test_repeat_rejects_invalid_date_format(self):
+        self.assert_repeat_rejected({"type": "daily", "start_date": "2026/10/01"})
+        self.assert_repeat_rejected({"type": "daily", "end_date": "2026/10/01"})
+
+    def test_repeat_rejects_nonexistent_date(self):
+        """格式对但日期不存在（2026-13-01）也要拒掉。"""
+        self.assert_repeat_rejected({"type": "daily", "start_date": "2026-13-01"})
+
+    def test_repeat_rejects_end_date_before_start_date(self):
+        self.assert_repeat_rejected({
+            "type": "daily", "start_date": "2026-10-07", "end_date": "2026-10-06",
+        })
+
+    def test_repeat_rejects_unknown_type(self):
+        self.assert_repeat_rejected({"type": "monthly"})
+
+    def test_update_plan_rejects_invalid_repeat(self):
+        """PUT 复用同一个模型，校验规则一样。"""
+        plan = self.create_plan("20:00")
+        result = self.request("PUT", f"/plans/{plan}", {
+            "title": "Plan 20:00", "time": "20:00", "medicines": [],
+            "repeat": {"type": "interval", "interval_days": 2},
+        }, expected_status=422)
+        self.assertIn("detail", result)
+        # 校验没过就不能改坏老数据。
+        self.assertEqual(
+            self.request("GET", f"/plans/{plan}")["data"]["repeat"], DAILY_REPEAT,
+        )
+
     def test_identify_rejects_oversized_content_length(self):
         """请求体超限时要在读 body 之前就挡住。
 
@@ -1613,6 +1912,14 @@ class DatabaseMigrationTests(unittest.TestCase):
                 if table == "medicines":
                     for row in rows:
                         self.assertEqual(row.pop("appearance"), "")
+                if table == "plans":
+                    for row in rows:
+                        # 新增的重复规则列：老计划一律是「每天」（以前没有重复规则）。
+                        self.assertEqual(row.pop("repeat_type"), "daily")
+                        self.assertEqual(row.pop("repeat_days"), "")
+                        self.assertEqual(row.pop("repeat_interval_days"), 1)
+                        self.assertEqual(row.pop("repeat_start_date"), "")
+                        self.assertEqual(row.pop("repeat_end_date"), "")
                 self.assertEqual(rows, original_rows)
             columns = conn.execute("PRAGMA table_info(records)").fetchall()
             self.assertEqual(sum(row["name"] == "next_reminder_time" for row in columns), 1)
@@ -1635,6 +1942,31 @@ class DatabaseMigrationTests(unittest.TestCase):
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["name"], "Existing medicine")
             self.assertEqual(rows[0]["appearance"], "")
+        finally:
+            conn.close()
+
+    def test_migration_adds_repeat_columns_once(self):
+        """老库没有重复规则列 → 迁移补上，老行读出来是「每天」，再跑一次不重复加。"""
+        database.init_db()
+        database.init_db()
+        conn = database.get_connection()
+        try:
+            columns = conn.execute("PRAGMA table_info(plans)").fetchall()
+            names = ["repeat_type", "repeat_days", "repeat_interval_days",
+                     "repeat_start_date", "repeat_end_date"]
+            for name in names:
+                self.assertEqual(sum(row["name"] == name for row in columns), 1)
+            rows = [dict(row) for row in conn.execute(
+                "SELECT * FROM plans ORDER BY plan_id"
+            )]
+            # 老计划一行不少，重复规则补成「每天」（以前没有重复规则）。
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["title"], "Existing plan")
+            self.assertEqual(rows[0]["repeat_type"], "daily")
+            self.assertEqual(rows[0]["repeat_days"], "")
+            self.assertEqual(rows[0]["repeat_interval_days"], 1)
+            self.assertEqual(rows[0]["repeat_start_date"], "")
+            self.assertEqual(rows[0]["repeat_end_date"], "")
         finally:
             conn.close()
 

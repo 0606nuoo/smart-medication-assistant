@@ -7,6 +7,7 @@
 第一版项目重点实现：
 
 - 服药计划管理
+- 服药计划的重复规则（每天 / 每周指定几天 / 每隔 N 天）
 - 今日服药计划展示
 - 已服用确认
 - 稍后提醒
@@ -147,6 +148,13 @@ HTTP 422
   "plan_id": 1,
   "title": "晚间服药",
   "time": "20:00",
+  "repeat": {
+    "type": "weekly",
+    "days_of_week": [1, 3, 5],
+    "interval_days": 1,
+    "start_date": "2026-11-28",
+    "end_date": null
+  },
   "medicines": [
     {
       "medicine_id": 1,
@@ -166,6 +174,50 @@ HTTP 422
 ```
 
 `medicines` 里的 `appearance` 可空，为空字符串表示该味药没有填外观描述。
+
+#### 重复规则 `repeat`
+
+一条计划带**一个**重复规则。三种类型：
+
+| `type` | 含义 | 必需字段 |
+|---|---|---|
+| `daily` | 每天都吃 | — |
+| `weekly` | 每周指定的那几天（多选） | `days_of_week` 非空，每个 ∈ 1..7 |
+| `interval` | 每 N 天吃一次 | `interval_days >= 2`，且 `start_date` 必填（锚点） |
+
+字段含义：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `type` | string | `daily` / `weekly` / `interval` |
+| `days_of_week` | int[] | ISO 星期编号，**1=周一 … 7=周日**（不是 0=周日那套） |
+| `interval_days` | int | `interval` 的间隔天数 N；其它类型恒为 1 |
+| `start_date` | string \| null | 生效起始日 `YYYY-MM-DD`；`null` = 没有下限 |
+| `end_date` | string \| null | 生效结束日 `YYYY-MM-DD`；`null` = 没有上限 |
+
+`days_of_week` **顺序无关**：「周一三五」与「三五周一」是同一条规则。
+服务端去重并按**升序**返回，客户端比较时也要按集合比，别按顺序比。
+
+#### 判定「某天要不要吃」
+
+客户端与后端**必须用同一套规则**（这是硬要求，规则函数一致比「今天是哪天」更要紧）：
+
+```text
+1. start_date 有值且 day < start_date  → 不吃
+2. end_date   有值且 day > end_date    → 不吃（计划已过期）
+3. type == daily                       → 吃
+4. type == weekly                      → day 的 ISO 星期编号 ∈ days_of_week 才吃
+5. type == interval:
+     没有 start_date（锚点）           → 吃（宁可多提醒也不要漏）
+     否则 (day - start_date).days % interval_days == 0 才吃
+```
+
+> **`repeat` 永远存在**：连 `daily` 的计划也带这个对象，客户端不用判空。
+> 老客户端不带 `repeat` 建计划时，服务端按 `daily` 存。
+
+> **`GET /plans/today` 的 `plans[]` 里没有 `repeat`**：那里面列的全是今天该吃的，
+> 重复规则对它们没有意义。`repeat` 只出现在 `GET /plans`、`GET /plans/{plan_id}`
+> 与 `GET /plans/today` 的 `next_plan` 上。
 
 `status` 第一版暂定：
 
@@ -237,6 +289,13 @@ GET /plans/today
 - 下一次需要服用什么药
 - 今日完成情况
 
+**只返回今天该吃的计划。** 带重复规则的计划要按 `repeat` 过滤掉
+（判定规则见 3.2）：不是今天该吃的那几天、还没到 `start_date`、
+或者已经过了 `end_date` 的计划，都不进这个列表。
+
+`plans[]`、`next_plan` 用的是**同一份过滤后的列表**——
+不会出现「列表里没有它，但下一顿却是它」。
+
 #### 返回示例
 
 ```json
@@ -261,7 +320,14 @@ GET /plans/today
           "count": 2
         }
       ],
-      "status": "pending"
+      "status": "pending",
+      "repeat": {
+        "type": "daily",
+        "days_of_week": [],
+        "interval_days": 1,
+        "start_date": null,
+        "end_date": null
+      }
     },
     "plans": [
       {
@@ -284,6 +350,10 @@ GET /plans/today
 }
 ```
 
+> ⚠️ **已知限制**：`data.date` 是**服务器**的本地日期。客户端以自己的时钟为准，
+> 跨时区部署时两者可能差一天。客户端是**本地优先**的，本来就不用这个端点
+> ——真正要一致的是**规则函数**（见 3.2），不是「今天是哪天」。
+
 ---
 
 ## 5. 服药计划管理接口
@@ -302,6 +372,13 @@ POST /plans
 {
   "title": "晚间服药",
   "time": "20:00",
+  "repeat": {
+    "type": "weekly",
+    "days_of_week": [1, 3, 5],
+    "interval_days": 1,
+    "start_date": "2026-11-28",
+    "end_date": null
+  },
   "medicines": [
     {
       "name": "A类药物",
@@ -325,6 +402,22 @@ POST /plans
 它**不参与身份认定**——身份靠图对图判定。
 
 `time` 必须是补零的 `HH:MM`（见 2.3），否则 422。
+
+`repeat` 是**可选字段**，省略时按 `daily`（每天都吃）存——老客户端没有这个字段，
+语义不变。字段含义与三种类型的语义见 3.2。
+
+`repeat` 不合法时 **422**（与 `time` 同一类，走参数校验失败那条路）：
+
+| 情况 | 说明 |
+|---|---|
+| `type` 不在 `daily` / `weekly` / `interval` 里 | 422 |
+| `weekly` 但 `days_of_week` 为空 | 422 |
+| `days_of_week` 里有不在 1..7 的值 | 422 |
+| `interval` 但 `interval_days < 2` | 422 |
+| `interval` 但没有 `start_date`（缺锚点） | 422 |
+| `interval_days < 1` | 422（0 会在取模时炸掉，绝不能进库） |
+| `start_date` / `end_date` 不是 `YYYY-MM-DD` 或不是真实日期 | 422 |
+| `end_date` 早于 `start_date` | 422 |
 
 #### 返回示例
 
@@ -361,16 +454,33 @@ GET /plans
     {
       "plan_id": 1,
       "title": "早间服药",
-      "time": "08:00"
+      "time": "08:00",
+      "repeat": {
+        "type": "daily",
+        "days_of_week": [],
+        "interval_days": 1,
+        "start_date": null,
+        "end_date": null
+      }
     },
     {
       "plan_id": 2,
       "title": "晚间服药",
-      "time": "20:00"
+      "time": "20:00",
+      "repeat": {
+        "type": "interval",
+        "days_of_week": [],
+        "interval_days": 2,
+        "start_date": "2026-11-28",
+        "end_date": null
+      }
     }
   ]
 }
 ```
+
+> **`GET /plans` 的每一项都带 `repeat`**：客户端的远端快照是「列表 + 详情」合并出来的，
+> 而详情可能取不到（404）。只有详情上有 `repeat` 的话，客户端拿到的就是空的。
 
 ---
 
@@ -382,7 +492,11 @@ GET /plans
 PUT /plans/{plan_id}
 ```
 
-`plan_id` 为要修改的计划编号。请求体沿用创建计划的字段，完整提交 `title`、`time` 和 `medicines`。
+`plan_id` 为要修改的计划编号。请求体沿用创建计划的字段，完整提交 `title`、`time`、
+`repeat` 和 `medicines`。
+
+`repeat` 与 `medicines` 一样是**全量覆盖**语义：不传 `repeat` 等于把它改回
+`daily`，传了就整个换掉。校验规则与创建时完全一样（见 5.1）。
 
 药物明细里的 `appearance` 是可选字段，为空时表示没填外观描述。
 
@@ -395,6 +509,13 @@ PUT /plans/{plan_id}
 {
   "title": "晚间服药",
   "time": "21:00",
+  "repeat": {
+    "type": "daily",
+    "days_of_week": [],
+    "interval_days": 1,
+    "start_date": null,
+    "end_date": null
+  },
   "medicines": [
     {
       "name": "A类药物",
@@ -408,9 +529,9 @@ PUT /plans/{plan_id}
 
 #### 后端操作
 
-1. 更新计划的 `title` 和 `time`，保留 `plan_id`。
+1. 更新计划的 `title`、`time` 和重复规则，保留 `plan_id`。
 2. 删除该计划原有药物列表，再写入请求中的药物；`medicine_id` 会重新分配。`medicines` 可以为空列表，表示清空药物。
-3. 两步在同一事务中完成，失败时全部回滚。
+3. 上面几步在同一事务中完成，失败时全部回滚。
 4. 不修改 `records`：原计划时间、确认时间、状态及已经保存的稍后提醒时间均保留。当天已经确认的计划修改后仍视为已完成。
 
 #### 返回示例
@@ -496,6 +617,9 @@ GET /plans/{plan_id}
 
 查询 `plans` 中指定计划，并返回 `medicines` 中属于该计划的全部药物，按 `medicine_id` 正序排列。无药物时返回 `medicines: []`。此接口只读取当前计划，不读写服药记录或今日完成状态。
 
+同时返回这条计划的重复规则 `repeat`（字段含义见 3.2）。它**永远存在**——
+连 `daily` 的计划也带这个对象。
+
 药物明细里的 `appearance` 是可选字段，为空时表示没填外观描述。
 
 它由 **AI 识别药物时自动回填**（见第 9 章 `POST /ai/identify`），供人阅读与展示。
@@ -511,6 +635,13 @@ GET /plans/{plan_id}
     "plan_id": 1,
     "title": "晚间服药",
     "time": "20:00",
+    "repeat": {
+      "type": "weekly",
+      "days_of_week": [1, 3, 5],
+      "interval_days": 1,
+      "start_date": null,
+      "end_date": null
+    },
     "medicines": [
       {
         "medicine_id": 1,
@@ -1190,7 +1321,14 @@ AI 模块定位为辅助核对，不用于：
         {"medicine_id": 1, "name": "A类药物", "count": 1},
         {"medicine_id": 2, "name": "B类药物", "count": 2}
       ],
-      "status": "pending"
+      "status": "pending",
+      "repeat": {
+        "type": "daily",
+        "days_of_week": [],
+        "interval_days": 1,
+        "start_date": null,
+        "end_date": null
+      }
     },
     "plans": [
       {"plan_id": 1, "time": "08:00", "status": "completed"},
@@ -1210,7 +1348,7 @@ AI 模块定位为辅助核对，不用于：
 
 | 方法 | 接口 | 功能 |
 |---|---|---|
-| GET | `/plans/today` | 获取今日服药计划 |
+| GET | `/plans/today` | 获取今日服药计划（**只返回今天该吃的**） |
 | GET | `/plans` | 获取全部服药计划 |
 | GET | `/plans/{plan_id}` | 获取指定服药计划详情及药物 |
 | POST | `/plans` | 创建服药计划 |
@@ -1231,8 +1369,12 @@ AI 模块定位为辅助核对，不用于：
 
 ### 后端
 
-**11 个端点全部实现**（清单见第 12 章），`backend/tests/` 里有 99 个接口用例
+**11 个端点全部实现**（清单见第 12 章），`backend/tests/` 里有 127 个接口用例
 与 47 个 AI 模块用例。AI 走**云端 + mock 双实现**，由 `SMA_AI_*` 环境变量切换。
+
+**服药计划的重复规则已实现**（`daily` / `weekly` / `interval`，见 3.2）：
+计划带一个重复规则，`GET /plans/today` 按它过滤出今天该吃的计划。
+老库启动时自动补列迁移（`plans` 表加 5 列），老计划按「每天」读出来。
 
 ### 客户端
 
