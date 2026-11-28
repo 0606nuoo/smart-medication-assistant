@@ -9,6 +9,7 @@ import com.smartmedication.assistant.domain.model.RecordsGroup
 import com.smartmedication.assistant.domain.PlanSyncState
 import com.smartmedication.assistant.domain.RecordOp
 import com.smartmedication.assistant.domain.RecordSyncState
+import com.smartmedication.assistant.domain.model.RepeatRule
 import com.smartmedication.assistant.domain.model.UNKNOWN_PLAN_LOCAL_ID
 
 /**
@@ -30,6 +31,14 @@ data class RemotePlanSnapshot(
     /** `HH:mm`（远端可能没补零，比对时要规范化）。 */
     val time: String,
     val medicines: List<LocalMedicineEntity>,
+    /**
+     * 远端的重复规则。
+     *
+     * **null = 后端没有这个字段（老后端）= 未知**，不是「每天」。
+     * 未知的时候**不比**——把 null 当成「每天」去比会恒判漂移，
+     * 每 60 秒推一次 PUT，「待同步」计数永远不降。
+     */
+    val repeat: RepeatRule? = null,
 )
 
 /** 要推给后端的计划操作。 */
@@ -41,6 +50,8 @@ sealed interface PlanOp {
         val title: String,
         val time: String,
         val medicines: List<LocalMedicineEntity>,
+        /** 重复规则（跟着计划一起推）。 */
+        val repeat: RepeatRule = RepeatRule(),
     ) : PlanOp
 
     data class Update(
@@ -49,6 +60,8 @@ sealed interface PlanOp {
         val title: String,
         val time: String,
         val medicines: List<LocalMedicineEntity>,
+        /** 重复规则（跟着计划一起推）。 */
+        val repeat: RepeatRule = RepeatRule(),
     ) : PlanOp
 
     data class Delete(
@@ -149,6 +162,7 @@ object Reconciler {
                         title = plan.title,
                         time = plan.time,
                         medicines = plan.medicines,
+                        repeat = plan.repeat,
                     )
                     merged += plan
                 }
@@ -161,6 +175,7 @@ object Reconciler {
                             title = plan.title,
                             time = plan.time,
                             medicines = plan.medicines,
+                            repeat = plan.repeat,
                         )
                     }
                     merged += plan
@@ -177,6 +192,7 @@ object Reconciler {
                             title = plan.title,
                             time = plan.time,
                             medicines = plan.medicines,
+                            repeat = plan.repeat,
                         )
                         merged += plan.copy(
                             remoteId = null,
@@ -196,12 +212,17 @@ object Reconciler {
                                             title = plan.title,
                                             time = plan.time,
                                             medicines = plan.medicines,
+                                            repeat = plan.repeat,
                                         )
                                     }
 
                                 ConflictPolicy.REMOTE_WINS -> plan.copy(
                                     title = remotePlan.title,
                                     time = LocalDbOps.normalizeTime(remotePlan.time),
+                                    // 重复规则也要跟着换：`copy` 不写这个字段
+                                    // 就等于把它抹回默认值「每天」。
+                                    // 远端没这个字段（老后端）时保留本地那份。
+                                    repeat = remotePlan.repeat ?: plan.repeat,
                                     // 参考照片只在本机，远端不知道它：直接覆盖等于
                                     // **把参考照片弄丢**——这味药就再也核不了了。
                                     // 按**药名**把本地的 photoPath 找回来。
@@ -239,6 +260,9 @@ object Reconciler {
                 medicines = remotePlan.medicines,
                 syncState = PlanSyncState.SYNCED,
                 updatedAt = 0L,
+                // 导入的计划也要带上重复规则：漏了的话它会被当成「每天都吃」。
+                // 远端没这个字段（老后端）时就是「每天」。
+                repeat = remotePlan.repeat ?: RepeatRule(),
             )
             merged += imported
             importedPlanIds += imported.localId
@@ -253,10 +277,17 @@ object Reconciler {
     }
 
     /**
-     * 内容是否相同（标题 + 时间 + 药物清单，顺序敏感）。
+     * 内容是否相同（标题 + 时间 + 药物清单 + 重复规则）。
      *
      * 时间两边都规范化再比——后端不校验 `time`，远端可能是 `"9:00"`，
      * 本地是 `"09:00"`，它们指的是同一个时刻。
+     *
+     * 重复规则**归一化后**再比：「周一三五」和「三五周一」是同一条规则，
+     * 后端也是去重升序返回的——按原样比会判成漂移。
+     *
+     * ⚠️ **远端没有 repeat 字段（老后端）时不比**：那是「未知」不是「每天」。
+     * 把未知当成「每天」去比 → 恒判漂移 → 每 60 秒推一次 PUT，
+     * 「待同步」计数永远不降（`appearance` 那个坑的同款）。
      */
     fun sameContent(local: LocalPlanEntity, remote: RemotePlanSnapshot): Boolean =
         local.title == remote.title &&
@@ -266,7 +297,10 @@ object Reconciler {
             // 否则每一轮都判成「远端漂移」→ 每 60 秒推一次 PUT，永远推不完。
             // **两边都过投影**（对称），只过一边照样不相等。
             local.medicines.map { it.syncComparable() } ==
-            remote.medicines.map { it.syncComparable() }
+            remote.medicines.map { it.syncComparable() } &&
+            // 远端没这个字段 → 不知道，不判漂移。
+            (remote.repeat == null ||
+                local.repeat.normalized() == remote.repeat.normalized())
 
     /**
      * 认领：本地标着 `PENDING_CREATE`（remoteId 为 null），但远端已经有
@@ -274,6 +308,14 @@ object Reconciler {
      * 只是 remoteId 没来得及写回（崩溃窗口）。
      *
      * 认领它（把 remoteId 补上、状态转 SYNCED），**不要再建一个一模一样的**。
+     *
+     * ⚠️ **认领不比 repeat**：认领的语义是「找回**同一条**」，判据是**身份**
+     * （标题 + 时间 + 药物）。repeat 是**内容**——内容不同 ≠ 不是同一条。
+     * 比了会出事：本地 PENDING_CREATE 的是「每周一三五」，远端有一条
+     * 标题/时间/药物完全相同但 repeat 是「每天」的 → 不认领 → 走 POST
+     * → **建出第二条同名计划 → 两条都排闹钟 → 一天响两次**。
+     *
+     * **认领不比 repeat，对账要比 repeat**——这两件事语义不同，别混。
      */
     fun adoptMatchingRemote(
         local: List<LocalPlanEntity>,

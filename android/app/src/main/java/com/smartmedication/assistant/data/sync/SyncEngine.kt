@@ -7,9 +7,11 @@ import com.smartmedication.assistant.data.local.LocalPlanEntity
 import com.smartmedication.assistant.data.remote.ApiClient
 import com.smartmedication.assistant.data.remote.ApiException
 import com.smartmedication.assistant.data.remote.MedicineCreateDto
+import com.smartmedication.assistant.data.remote.RepeatRuleDto
 import com.smartmedication.assistant.data.repo.toDomain
 import com.smartmedication.assistant.domain.PlanSyncState
 import com.smartmedication.assistant.domain.RecordSyncState
+import com.smartmedication.assistant.domain.model.RepeatRule
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -265,6 +267,11 @@ class SyncEngine(
                     remoteId = summary.planId,
                     title = summary.title,
                     time = summary.time,
+                    // **以列表里的 repeat 为准**：详情可能取不到（404 / 网络抖动），
+                    // 重复规则只挂在详情上 → 快照里没有 → 每轮同步都判成漂移
+                    // → 每 60 秒推一次 PUT，永远推不完（`appearance` 那个坑的同款）。
+                    // 列表里没有（老后端压根没这个字段）才退到详情。
+                    repeat = summary.repeat?.toDomain() ?: plan?.repeat,
                     medicines = plan?.medicines.orEmpty().map {
                         // **外观描述必须一起带上**：漏了的话远端快照恒为 null，
                         // 每轮同步都判成"远端漂移"→ 转 PENDING_UPDATE →
@@ -332,6 +339,7 @@ class SyncEngine(
                     title = plan.title,
                     time = plan.time,
                     medicines = plan.medicines.map { it.toCreateDto() },
+                    repeat = plan.repeat.toCreateDto(),
                 )
                 current = local.mutate { it.copyWithPlan(plan.localId) { p ->
                     p.copy(remoteId = remoteId, syncState = PlanSyncState.SYNCED)
@@ -353,6 +361,7 @@ class SyncEngine(
                     title = plan.title,
                     time = plan.time,
                     medicines = plan.medicines.map { it.toCreateDto() },
+                    repeat = plan.repeat.toCreateDto(),
                 )
                 current = local.mutate { it.copyWithPlan(plan.localId) { p ->
                     p.copy(syncState = PlanSyncState.SYNCED)
@@ -465,6 +474,23 @@ private fun LocalMedicineEntity.toCreateDto(): MedicineCreateDto =
         appearance = appearance.orEmpty(),
     )
 
+/**
+ * 本地的重复规则 → 请求体里的 `repeat`。
+ *
+ * 先归一化再发：本地可能是「三五周一」，后端会自己去重排序，
+ * 但发归一化后的形态能保证两边是同一条规则（省掉一次无谓的漂移判定）。
+ */
+private fun RepeatRule.toCreateDto(): RepeatRuleDto {
+    val normalized = normalized()
+    return RepeatRuleDto(
+        type = normalized.type.wire,
+        daysOfWeek = normalized.daysOfWeek.sorted(),
+        intervalDays = normalized.intervalDays,
+        startDate = normalized.startDate,
+        endDate = normalized.endDate,
+    )
+}
+
 /** 刚推上去的计划：远端视图里也要换成新内容（否则会被当成"远端漂移"再推一遍）。 */
 private fun MutableList<RemotePlanSnapshot>.replacePlan(
     localId: Long,
@@ -477,6 +503,10 @@ private fun MutableList<RemotePlanSnapshot>.replacePlan(
         title = plan.title,
         time = plan.time,
         medicines = plan.medicines,
+        // **重复规则必须一起带上**：漏了这里 = 推完之后本地有规则、远端视图里没有
+        // → 每轮同步都判成远端漂移 → 每 60 秒推一次 PUT，永远推不完
+        // （`appearance` 那个 bug 的第三次重演）。
+        repeat = plan.repeat,
     )
     if (index >= 0) set(index, snapshot) else add(snapshot)
 }

@@ -33,6 +33,11 @@ data class PlanDetail(
     val title: String,
     val time: String,
     val medicines: List<Medicine>,
+    /**
+     * 重复规则；null = 后端没有这个字段（老后端）= **未知**，
+     * 不是「每天」。
+     */
+    val repeat: RepeatRule? = null,
 )
 
 /** 远端的一条服药记录。 */

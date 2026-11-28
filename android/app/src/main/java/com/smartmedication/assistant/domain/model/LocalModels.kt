@@ -17,6 +17,13 @@ data class LocalPlan(
     val medicines: List<LocalMedicine>,
     /** 远端 id；null = 还没推给后端。 */
     val remoteId: Int? = null,
+    /**
+     * 重复规则：这条计划**不是每天都吃**。
+     *
+     * 默认值是「每天」——老库里没有这个字段，解出来就是每天，
+     * 语义与加这个字段之前完全一样。
+     */
+    val repeat: RepeatRule = RepeatRule(),
 )
 
 /** 计划里的一味药。 */

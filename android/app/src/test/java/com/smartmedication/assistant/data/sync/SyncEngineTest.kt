@@ -10,6 +10,8 @@ import com.smartmedication.assistant.domain.DoseStatus
 import com.smartmedication.assistant.domain.PlanSyncState
 import com.smartmedication.assistant.domain.RecordOp
 import com.smartmedication.assistant.domain.RecordSyncState
+import com.smartmedication.assistant.domain.model.RepeatRule
+import com.smartmedication.assistant.domain.model.RepeatType
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.test.runTest
@@ -96,6 +98,12 @@ class SyncEngineTest {
         medicines = listOf(LocalMedicineEntity(name = "阿司匹林", count = 1)),
         syncState = PlanSyncState.PENDING_CREATE,
         updatedAt = 1L,
+    )
+
+    /** 每周指定的星期（ISO 编号：1 = 周一 … 7 = 周日）。 */
+    private fun weekly(vararg days: Int) = RepeatRule(
+        type = RepeatType.WEEKLY,
+        daysOfWeek = days.toSet(),
     )
 
     private fun pendingRecord(localId: Long, planLocalId: Long, title: String) =
@@ -269,6 +277,173 @@ class SyncEngineTest {
         assertEquals(1, result.importedPlans)
         assertEquals("导入的计划必须重排闹钟", 1, plansChangedCalls)
         assertEquals("晚间服药", local.db.plans.single().title)
+    }
+
+    // ---------- 重复规则 ----------
+
+    @Test
+    fun `远端带回的重复规则会落到本地`() = runTest {
+        local.db = LocalDb(nextLocalId = 1L)
+
+        enqueueSuccess(
+            """[{"plan_id":9,"title":"晚间服药","time":"20:00","repeat":{"type":"weekly",
+               "days_of_week":[1,3,5],"interval_days":1,"start_date":null,"end_date":null}}]"""
+        )                                                                        // GET /plans
+        enqueueSuccess(
+            """{"plan_id":9,"title":"晚间服药","time":"20:00",
+               "medicines":[{"medicine_id":1,"name":"阿司匹林","count":1,"note":"","appearance":""}],
+               "repeat":{"type":"weekly","days_of_week":[1,3,5],"interval_days":1,
+               "start_date":null,"end_date":null}}"""
+        )                                                                        // GET /plans/9
+        enqueueSuccess("[]")                                                   // GET /records
+
+        newEngine().syncOnce()
+
+        assertEquals(
+            "远端是「每周一三五」，本地就不能是「每天」",
+            weekly(1, 3, 5),
+            local.db.plans.single().repeat,
+        )
+    }
+
+    @Test
+    fun `详情取不到时 重复规则以列表里的为准`() = runTest {
+        // 远端快照是「列表 + 详情」合并出来的，详情可能取不到（404 / 网络抖动）。
+        // 重复规则只挂在详情上 → 快照里没有 → 每轮同步都判成漂移。
+        local.db = LocalDb(nextLocalId = 1L)
+
+        enqueueSuccess(
+            """[{"plan_id":9,"title":"晚间服药","time":"20:00","repeat":{"type":"weekly",
+               "days_of_week":[1,3,5],"interval_days":1,"start_date":null,"end_date":null}}]"""
+        )                                                                        // GET /plans
+        enqueueBusinessFailure("服药计划不存在")                              // GET /plans/9 → 404
+        enqueueSuccess("[]")                                                   // GET /records
+
+        newEngine().syncOnce()
+
+        assertEquals(weekly(1, 3, 5), local.db.plans.single().repeat)
+    }
+
+    @Test
+    fun `远端没有重复规则时 导入的计划就是每天`() = runTest {
+        // 老后端压根没有 repeat 字段 → 那是「未知」，导入时按「每天」处理。
+        local.db = LocalDb(nextLocalId = 1L)
+
+        enqueueSuccess("""[{"plan_id":9,"title":"晚间服药","time":"20:00"}]""")   // GET /plans
+        enqueueSuccess(
+            """{"plan_id":9,"title":"晚间服药","time":"20:00","medicines":[{"medicine_id":1,"name":"阿司匹林","count":1,"note":"","appearance":""}]}"""
+        )                                                                        // GET /plans/9
+        enqueueSuccess("[]")                                                   // GET /records
+
+        newEngine().syncOnce()
+
+        assertEquals(RepeatRule(), local.db.plans.single().repeat)
+    }
+
+    @Test
+    fun `新建计划时重复规则跟着推上去`() = runTest {
+        local.db = LocalDb(
+            plans = listOf(
+                pendingPlan(1L, "早间服药", "08:00").copy(repeat = weekly(1, 3, 5))
+            ),
+            nextLocalId = 2L,
+        )
+
+        enqueueSuccess("[]")                          // GET /plans
+        enqueueSuccess("""{"plan_id":5}""")            // POST /plans
+        enqueueSuccess("[]")                          // GET /records
+
+        newEngine().syncOnce()
+
+        val body = allRequests().first { it.method == "POST" && it.path == "/plans" }
+            .body.readUtf8()
+        assertTrue("请求体要带上重复规则：$body", body.contains(""""days_of_week":[1,3,5]"""))
+        assertTrue(body.contains(""""type":"weekly""""))
+    }
+
+    @Test
+    fun `推完之后不会又推一次同一条计划`() = runTest {
+        // 推完计划后，远端视图里也要换成新内容——包括重复规则。
+        // 漏了它 = 推完之后对账又判成「远端漂移」→ 每 60 秒推一次 PUT，
+        // 永远推不完（`appearance` 那个 bug 的同款）。
+        local.db = LocalDb(
+            plans = listOf(
+                pendingPlan(1L, "早间服药", "08:00").copy(repeat = weekly(1, 3, 5))
+            ),
+            nextLocalId = 2L,
+        )
+
+        enqueueSuccess("[]")                          // GET /plans
+        enqueueSuccess("""{"plan_id":5}""")            // POST /plans
+        enqueueSuccess("[]")                          // GET /records
+
+        newEngine().syncOnce()
+
+        val calls = allCalls()
+        assertEquals("新建一次就够", 1, calls.count { it == "POST /plans" })
+        assertEquals(
+            "推完之后不该又判成远端漂移再推一次",
+            0,
+            calls.count { it.startsWith("PUT /plans") },
+        )
+    }
+
+    @Test
+    fun `规则变了只推一次 下一轮不再重推`() = runTest {
+        // 本地是「每周一三五」、远端还是「每天」→ 判成漂移 → 推一次。
+        // 推完之后下一轮远端也变了 → 不该再推（否则永远推不完）。
+        local.db = LocalDb(
+            plans = listOf(
+                pendingPlan(1L, "早间服药", "08:00").copy(
+                    remoteId = 5,
+                    syncState = PlanSyncState.SYNCED,
+                    repeat = weekly(1, 3, 5),
+                )
+            ),
+            nextLocalId = 2L,
+        )
+
+        // 第 1 轮：远端是「每天」→ 漂移 → PUT。
+        enqueueSuccess(
+            """[{"plan_id":5,"title":"早间服药","time":"08:00","repeat":{"type":"daily",
+               "days_of_week":[],"interval_days":1,"start_date":null,"end_date":null}}]"""
+        )                                                                        // GET /plans
+        enqueueSuccess(
+            """{"plan_id":5,"title":"早间服药","time":"08:00",
+               "medicines":[{"medicine_id":1,"name":"阿司匹林","count":1,"note":"","appearance":""}],
+               "repeat":{"type":"daily","days_of_week":[],"interval_days":1,
+               "start_date":null,"end_date":null}}"""
+        )                                                                        // GET /plans/5
+        enqueueSuccess("""{"plan_id":5}""")                                    // PUT /plans/5
+        enqueueSuccess("[]")                                                   // GET /records
+
+        val engine = newEngine()
+        engine.syncOnce()
+
+        val firstRound = allCalls()
+        assertEquals("规则变了该推一次", 1, firstRound.count { it == "PUT /plans/5" })
+
+        // 第 2 轮：远端已经是「每周一三五」→ 不该再推。
+        enqueueSuccess(
+            """[{"plan_id":5,"title":"早间服药","time":"08:00","repeat":{"type":"weekly",
+               "days_of_week":[1,3,5],"interval_days":1,"start_date":null,"end_date":null}}]"""
+        )                                                                        // GET /plans
+        enqueueSuccess(
+            """{"plan_id":5,"title":"早间服药","time":"08:00",
+               "medicines":[{"medicine_id":1,"name":"阿司匹林","count":1,"note":"","appearance":""}],
+               "repeat":{"type":"weekly","days_of_week":[1,3,5],"interval_days":1,
+               "start_date":null,"end_date":null}}"""
+        )                                                                        // GET /plans/5
+        enqueueSuccess("[]")                                                   // GET /records
+
+        engine.syncOnce()
+
+        val secondRound = allCalls()
+        assertEquals(
+            "已经推上去了，不该再推",
+            0,
+            secondRound.count { it.startsWith("PUT /plans") },
+        )
     }
 }
 

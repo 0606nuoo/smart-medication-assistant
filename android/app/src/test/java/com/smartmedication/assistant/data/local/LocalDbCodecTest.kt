@@ -3,6 +3,8 @@ package com.smartmedication.assistant.data.local
 import com.smartmedication.assistant.domain.DoseStatus
 import com.smartmedication.assistant.domain.PlanSyncState
 import com.smartmedication.assistant.domain.RecordSyncState
+import com.smartmedication.assistant.domain.model.RepeatRule
+import com.smartmedication.assistant.domain.model.RepeatType
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -249,5 +251,48 @@ class LocalDbCodecTest {
 
         assertNull(decoded.plans.single().medicines.single().photoPath)
         assertFalse(decoded.records.single().verified)
+    }
+
+    @Test
+    fun `重复规则能编码再解码回来`() {
+        val db = LocalDb(
+            plans = listOf(
+                LocalPlanEntity(
+                    localId = 1L,
+                    title = "早间服药",
+                    time = "08:00",
+                    repeat = RepeatRule(
+                        type = RepeatType.WEEKLY,
+                        daysOfWeek = setOf(1, 3, 5),
+                        startDate = "2026-10-01",
+                        endDate = "2026-12-31",
+                    ),
+                )
+            ),
+        )
+
+        val decoded = LocalStore.decode(LocalStore.encode(db))
+
+        val repeat = decoded.plans.single().repeat
+        assertEquals(RepeatType.WEEKLY, repeat.type)
+        assertEquals(setOf(1, 3, 5), repeat.daysOfWeek)
+        assertEquals("2026-10-01", repeat.startDate)
+        assertEquals("2026-12-31", repeat.endDate)
+    }
+
+    @Test
+    fun `旧库里没有重复规则 解码成每天`() {
+        // 重复规则是纯增量字段：老库的 JSON 没有这个 key，解码成「每天」就行，
+        // 不需要迁移，也不需要升 schemaVersion。
+        val raw = """
+            {"schemaVersion":1,"nextLocalId":1,"records":[],
+             "plans":[{"localId":1,"title":"早间服药","time":"08:00","syncState":"SYNCED"}]}
+        """.trimIndent()
+
+        val decoded = LocalStore.decode(raw)
+
+        assertEquals(1, decoded.plans.size)
+        assertEquals(RepeatRule(), decoded.plans.single().repeat)
+        assertEquals(RepeatType.DAILY, decoded.plans.single().repeat.type)
     }
 }

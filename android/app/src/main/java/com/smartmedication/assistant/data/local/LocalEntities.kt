@@ -4,6 +4,7 @@ import com.smartmedication.assistant.domain.DoseStatus
 import com.smartmedication.assistant.domain.PlanSyncState
 import com.smartmedication.assistant.domain.RecordOp
 import com.smartmedication.assistant.domain.RecordSyncState
+import com.smartmedication.assistant.domain.model.RepeatRule
 import kotlinx.serialization.Serializable
 
 /**
@@ -42,6 +43,13 @@ data class LocalPlanEntity(
     val syncState: PlanSyncState = PlanSyncState.PENDING_CREATE,
     /** 本地最后修改时间（epoch millis）。 */
     val updatedAt: Long = 0L,
+    /**
+     * 重复规则：这条计划**不是每天都吃**。
+     *
+     * 纯增量字段：老库的 JSON 没有这个 key，解码出来就是「每天」——
+     * **不需要迁移**，所以本地的 `schemaVersion` 保持 1 不变。
+     */
+    val repeat: RepeatRule = RepeatRule(),
 )
 
 @Serializable

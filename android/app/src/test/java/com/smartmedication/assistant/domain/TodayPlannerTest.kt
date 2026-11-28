@@ -2,9 +2,12 @@ package com.smartmedication.assistant.domain
 
 import com.smartmedication.assistant.domain.model.LocalDoseRecord
 import com.smartmedication.assistant.domain.model.LocalPlan
+import com.smartmedication.assistant.domain.model.RepeatRule
+import com.smartmedication.assistant.domain.model.RepeatType
 import com.smartmedication.assistant.domain.model.UNKNOWN_PLAN_LOCAL_ID
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.LocalDateTime
 
@@ -20,11 +23,13 @@ class TodayPlannerTest {
         localId: Long,
         title: String = "服药",
         time: String = "08:00",
+        repeat: RepeatRule = RepeatRule(),
     ) = LocalPlan(
         localId = localId,
         title = title,
         time = time,
         medicines = emptyList(),
+        repeat = repeat,
     )
 
     private fun record(
@@ -326,6 +331,96 @@ class TodayPlannerTest {
         assertEquals(1L, after?.localId)
     }
 
+    // ---------- 重复规则：今天不是服药日就不该出现 ----------
+
+    // 今天的测试日期 2026-11-15 是**周日**（ISO 星期 7）。
+
+    @Test
+    fun `非服药日不进今天的列表`() {
+        // 「每周一三五」在周日不吃。
+        val entries = TodayPlanner.todayEntries(
+            listOf(plan(1, "早", "08:00", repeat = weekly(1, 3, 5))),
+            emptyList(),
+            at(7, 0),
+        )
+
+        assertTrue("今天不是服药日，就不该出现在今天的列表里", entries.isEmpty())
+    }
+
+    @Test
+    fun `今天该吃的照旧进列表`() {
+        // 「每周日」在周日要吃。
+        val entries = TodayPlanner.todayEntries(
+            listOf(plan(1, "早", "08:00", repeat = weekly(7))),
+            emptyList(),
+            at(7, 0),
+        )
+
+        assertEquals(listOf(1L), entries.map { it.planLocalId })
+    }
+
+    @Test
+    fun `非服药日不进下一顿`() {
+        val plans = listOf(
+            plan(1, "早", "08:00", repeat = weekly(1, 3, 5)),
+            plan(2, "晚", "20:00"),
+        )
+
+        val next = TodayPlanner.nextDose(plans, emptyList(), at(19, 0))
+
+        assertEquals(2L, next?.localId)
+    }
+
+    @Test
+    fun `今天只有非服药日的计划时没有下一顿`() {
+        val plans = listOf(plan(1, "早", "08:00", repeat = weekly(1, 3, 5)))
+
+        assertNull(TodayPlanner.nextDose(plans, emptyList(), at(7, 0)))
+    }
+
+    @Test
+    fun `非服药日不判漏服`() {
+        // ⚠️ 护栏必须加在 statusOf 入口：提醒页直接调它，不经过列表的过滤。
+        // 今天不吃 → 不是「今天还没吃药」，不能显示「待确认」。
+        val status = TodayPlanner.statusOf(
+            plan(1, "早", "08:00", repeat = weekly(1, 3, 5)),
+            emptyList(),
+            at(21, 0),
+        )
+
+        assertEquals(DoseStatus.PENDING, status)
+    }
+
+    @Test
+    fun `今天该吃的照旧判漏服`() {
+        val status = TodayPlanner.statusOf(
+            plan(1, "早", "08:00", repeat = weekly(7)),
+            emptyList(),
+            at(9, 30),
+        )
+
+        assertEquals(DoseStatus.UNCONFIRMED, status)
+    }
+
+    @Test
+    fun `每 N 天的计划在相位之外不进列表`() {
+        // 锚点 2026-11-13、每 2 天 → 11-13 / 11-15 是服药日，11-14 不是。
+        val rule = RepeatRule(
+            type = RepeatType.INTERVAL,
+            intervalDays = 2,
+            startDate = "2026-11-13",
+        )
+
+        assertEquals(
+            listOf(1L),
+            TodayPlanner.todayEntries(
+                listOf(plan(1, "早", "08:00", repeat = rule)),
+                emptyList(),
+                at(7, 0),
+            ).map { it.planLocalId },
+        )
+    }
+
     private fun at(hour: Int, minute: Int, second: Int = 0) =
         LocalDateTime.of(2026, 11, 15, hour, minute, second)
 
@@ -334,5 +429,11 @@ class TodayPlannerTest {
 
     companion object {
         private const val TODAY = "2026-11-15"
+
+        /** 每周指定的星期（ISO 编号：1 = 周一 … 7 = 周日）。 */
+        private fun weekly(vararg days: Int) = RepeatRule(
+            type = RepeatType.WEEKLY,
+            daysOfWeek = days.toSet(),
+        )
     }
 }

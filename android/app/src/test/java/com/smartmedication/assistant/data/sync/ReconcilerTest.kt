@@ -5,6 +5,8 @@ import com.smartmedication.assistant.data.local.LocalPlanEntity
 import com.smartmedication.assistant.data.local.LocalRecordEntity
 import com.smartmedication.assistant.domain.model.DoseRecord
 import com.smartmedication.assistant.domain.model.RecordsGroup
+import com.smartmedication.assistant.domain.model.RepeatRule
+import com.smartmedication.assistant.domain.model.RepeatType
 import com.smartmedication.assistant.domain.DoseStatus
 import com.smartmedication.assistant.domain.PlanSyncState
 import com.smartmedication.assistant.domain.RecordSyncState
@@ -31,6 +33,7 @@ class ReconcilerTest {
         time: String = "08:00",
         syncState: PlanSyncState = PlanSyncState.PENDING_CREATE,
         medicines: List<LocalMedicineEntity> = listOf(medicine),
+        repeat: RepeatRule = RepeatRule(),
     ) = LocalPlanEntity(
         localId = localId,
         remoteId = remoteId,
@@ -38,6 +41,7 @@ class ReconcilerTest {
         time = time,
         medicines = medicines,
         syncState = syncState,
+        repeat = repeat,
     )
 
     private fun remotePlan(
@@ -45,7 +49,14 @@ class ReconcilerTest {
         title: String = "早间服药",
         time: String = "08:00",
         medicines: List<LocalMedicineEntity> = listOf(medicine),
-    ) = RemotePlanSnapshot(remoteId, title, time, medicines)
+        repeat: RepeatRule? = null,
+    ) = RemotePlanSnapshot(remoteId, title, time, medicines, repeat)
+
+    /** 每周指定的星期（ISO 编号：1 = 周一 … 7 = 周日）。 */
+    private fun weekly(vararg days: Int) = RepeatRule(
+        type = RepeatType.WEEKLY,
+        daysOfWeek = days.toSet(),
+    )
 
     // ---------- 计划 ----------
 
@@ -283,6 +294,31 @@ class ReconcilerTest {
     }
 
     @Test
+    fun `本地没有外观描述而远端是空串 算一样`() {
+        // 远端镜像里「没填」就是空串（后端没有 null），本地表单产出的是 null
+        // （`appearance.trim().ifBlank { null }`）。
+        // 不把两者统一的话：**每一条没写外观描述的计划**都判成「远端漂移」
+        // → 每 60 秒推一次 PUT，永远推不完，「待同步」计数也永远挂着。
+        val local = localPlan(
+            remoteId = 7,
+            syncState = PlanSyncState.SYNCED,
+            medicines = listOf(LocalMedicineEntity("阿司匹林", 1, null, null)),
+        )
+        val remote = remotePlan(
+            medicines = listOf(LocalMedicineEntity("阿司匹林", 1, "", "")),
+        )
+
+        assertTrue(
+            "null 与空串在远端镜像是同一件事，不该判成漂移",
+            Reconciler.sameContent(local, remote),
+        )
+
+        val result = Reconciler.reconcile(listOf(local), listOf(remote))
+
+        assertTrue("内容一样就不该再推一次", result.ops.isEmpty())
+    }
+
+    @Test
     fun `外观描述不一样时 不认领远端计划`() {
         val adopted = Reconciler.adoptMatchingRemote(
             listOf(
@@ -387,6 +423,193 @@ class ReconcilerTest {
             "medicine_photos/a.jpg",
             result.plans.single().medicines.single().photoPath,
         )
+    }
+
+    // ---------- 重复规则 ----------
+
+    @Test
+    fun `重复规则不一样 判成内容不同`() {
+        val local = localPlan(
+            remoteId = 7,
+            syncState = PlanSyncState.SYNCED,
+            repeat = weekly(1, 3, 5),
+        )
+        val remote = remotePlan(repeat = RepeatRule())
+
+        assertFalse(Reconciler.sameContent(local, remote))
+
+        val result = Reconciler.reconcile(listOf(local), listOf(remote))
+
+        assertTrue("规则变了就该推一次", result.ops.single() is PlanOp.Update)
+    }
+
+    @Test
+    fun `重复规则一样 判成内容相同`() {
+        val local = localPlan(
+            remoteId = 7,
+            syncState = PlanSyncState.SYNCED,
+            repeat = weekly(1, 3, 5),
+        )
+        val remote = remotePlan(repeat = weekly(1, 3, 5))
+
+        assertTrue(Reconciler.sameContent(local, remote))
+
+        val result = Reconciler.reconcile(listOf(local), listOf(remote))
+
+        assertTrue("内容一样就不该再推一次", result.ops.isEmpty())
+    }
+
+    @Test
+    fun `星期顺序不同也算同一条规则`() {
+        // 后端把星期去重并按升序返回：「三五周一」与「周一三五」是同一条规则。
+        // 按顺序比 → 判成漂移 → 每 60 秒推一次 PUT，永远推不完。
+        val local = localPlan(
+            remoteId = 7,
+            syncState = PlanSyncState.SYNCED,
+            repeat = weekly(1, 3, 5),
+        )
+        val remote = remotePlan(repeat = weekly(5, 3, 1))
+
+        assertTrue(Reconciler.sameContent(local, remote))
+    }
+
+    @Test
+    fun `远端没有重复规则时不知道 不判漂移`() {
+        // 老后端压根没有 repeat 字段 → 那是「未知」，不是「每天」。
+        // 把未知当成「每天」→ 恒判漂移 → 每 60 秒推一次 PUT，待同步计数永远不降。
+        val local = localPlan(
+            remoteId = 7,
+            syncState = PlanSyncState.SYNCED,
+            repeat = weekly(1, 3, 5),
+        )
+        val remote = remotePlan(repeat = null)
+
+        assertTrue(Reconciler.sameContent(local, remote))
+
+        val result = Reconciler.reconcile(listOf(local), listOf(remote))
+
+        assertTrue("远端不知道规则，就不该推", result.ops.isEmpty())
+    }
+
+    @Test
+    fun `参考照片照样被忽略 重复规则照样要比`() {
+        // 参考照片只在本机（`syncComparable` 投影忽略它），
+        // 重复规则是远端也有的字段（**不进**那个投影）→ 规则变了照样判漂移。
+        val local = localPlan(
+            remoteId = 7,
+            syncState = PlanSyncState.SYNCED,
+            medicines = listOf(
+                LocalMedicineEntity("阿司匹林", 1, null, null, "medicine_photos/a.jpg"),
+            ),
+            repeat = weekly(1, 3, 5),
+        )
+        val remote = remotePlan(
+            medicines = listOf(LocalMedicineEntity("阿司匹林", 1, null, null, null)),
+            repeat = RepeatRule(),
+        )
+
+        assertFalse(Reconciler.sameContent(local, remote))
+    }
+
+    @Test
+    fun `认领不比重复规则 只差规则也要认领`() {
+        // 认领的语义是「找回**同一条**」，判据是身份（标题 + 时间 + 药物）；
+        // repeat 是**内容**——内容不同 ≠ 不是同一条。
+        // 比了就会走 POST → **建出第二条同名计划 → 两条都排闹钟 → 一天响两次**。
+        val adopted = Reconciler.adoptMatchingRemote(
+            listOf(
+                localPlan(
+                    remoteId = null,
+                    syncState = PlanSyncState.PENDING_CREATE,
+                    repeat = weekly(1, 3, 5),
+                )
+            ),
+            listOf(remotePlan(remoteId = 7, repeat = RepeatRule())),
+        )
+
+        assertEquals(7, adopted.single().remoteId)
+        assertEquals(PlanSyncState.SYNCED, adopted.single().syncState)
+    }
+
+    @Test
+    fun `认领时不比较重复规则`() {
+        val result = Reconciler.reconcile(
+            listOf(
+                localPlan(
+                    remoteId = null,
+                    syncState = PlanSyncState.PENDING_CREATE,
+                    repeat = weekly(1, 3, 5),
+                )
+            ),
+            listOf(remotePlan(remoteId = 7, repeat = RepeatRule())),
+        )
+
+        assertTrue(
+            "认领了就说明远端已经有了，不该再 POST 一次",
+            result.ops.none { it is PlanOp.Create },
+        )
+    }
+
+    @Test
+    fun `远端赢的时候重复规则也换成远端的`() {
+        val result = Reconciler.reconcile(
+            listOf(
+                localPlan(
+                    remoteId = 7,
+                    syncState = PlanSyncState.SYNCED,
+                    repeat = weekly(1, 3, 5),
+                )
+            ),
+            listOf(remotePlan(repeat = RepeatRule())),
+            policy = ConflictPolicy.REMOTE_WINS,
+        )
+
+        assertEquals(RepeatRule(), result.plans.single().repeat)
+    }
+
+    @Test
+    fun `导入远端计划时重复规则一起带过来`() {
+        val result = Reconciler.reconcile(
+            emptyList(),
+            listOf(remotePlan(remoteId = 7, repeat = weekly(1, 3, 5))),
+            nextLocalId = 5L,
+        )
+
+        assertEquals(weekly(1, 3, 5), result.plans.single().repeat)
+    }
+
+    @Test
+    fun `远端没有重复规则时导入的计划就是每天`() {
+        val result = Reconciler.reconcile(
+            emptyList(),
+            listOf(remotePlan(remoteId = 7, repeat = null)),
+            nextLocalId = 5L,
+        )
+
+        assertEquals(RepeatRule(), result.plans.single().repeat)
+    }
+
+    @Test
+    fun `新建与修改计划时重复规则跟着一起推`() {
+        val created = Reconciler.reconcile(
+            listOf(localPlan(repeat = weekly(1, 3, 5))),
+            emptyList(),
+        ).ops.single()
+
+        assertEquals(weekly(1, 3, 5), (created as PlanOp.Create).repeat)
+
+        val updated = Reconciler.reconcile(
+            listOf(
+                localPlan(
+                    remoteId = 7,
+                    syncState = PlanSyncState.PENDING_UPDATE,
+                    repeat = weekly(1, 3, 5),
+                )
+            ),
+            listOf(remotePlan(repeat = weekly(1, 3, 5))),
+        ).ops.single()
+
+        assertEquals(weekly(1, 3, 5), (updated as PlanOp.Update).repeat)
     }
 
     // ---------- 记录 ----------

@@ -24,6 +24,8 @@ internal fun LocalPlanEntity.toDomain(): LocalPlan = LocalPlan(
         )
     },
     remoteId = remoteId,
+    // 重复规则必须一起带上：漏了的话界面会以为这条计划每天都吃。
+    repeat = repeat,
 )
 
 internal fun LocalRecordEntity.toDomain(): LocalDoseRecord = LocalDoseRecord(

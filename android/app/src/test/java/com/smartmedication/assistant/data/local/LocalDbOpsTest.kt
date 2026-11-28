@@ -4,6 +4,8 @@ import com.smartmedication.assistant.domain.DoseStatus
 import com.smartmedication.assistant.domain.PlanSyncState
 import com.smartmedication.assistant.domain.RecordOp
 import com.smartmedication.assistant.domain.RecordSyncState
+import com.smartmedication.assistant.domain.model.RepeatRule
+import com.smartmedication.assistant.domain.model.RepeatType
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -381,7 +383,53 @@ class LocalDbOpsTest {
         assertEquals("白色圆形片", updated.plans.single().medicines.single().appearance)
     }
 
+    @Test
+    fun `新建计划保留重复规则`() {
+        val db = LocalDbOps.insertPlan(
+            LocalDb(), "早间服药", "08:00", listOf(medicine), NOW, weekly(1, 3, 5),
+        ).db
+
+        assertEquals(weekly(1, 3, 5), db.plans.single().repeat)
+    }
+
+    @Test
+    fun `只改时间也不会把重复规则抹回每天`() {
+        // 用户只改了一下时间，规则不该被悄悄抹成「每天」。
+        var db = LocalDbOps.insertPlan(
+            LocalDb(), "早间服药", "08:00", listOf(medicine), NOW, weekly(1, 3, 5),
+        ).db
+
+        db = LocalDbOps.updatePlan(db, 1L, "早间服药", "09:00", listOf(medicine), NOW)
+
+        assertEquals(weekly(1, 3, 5), db.plans.single().repeat)
+    }
+
+    @Test
+    fun `改了重复规则就换成新的`() {
+        var db = LocalDbOps.insertPlan(
+            LocalDb(), "早间服药", "08:00", listOf(medicine), NOW, weekly(1, 3, 5),
+        ).db
+
+        db = LocalDbOps.updatePlan(
+            db,
+            1L,
+            "早间服药",
+            "08:00",
+            listOf(medicine),
+            NOW,
+            RepeatRule(),
+        )
+
+        assertEquals(RepeatRule(), db.plans.single().repeat)
+    }
+
     companion object {
         private const val NOW = 1_762_000_000_000L
+
+        /** 每周一三五（ISO 编号：1 = 周一 … 7 = 周日）。 */
+        private fun weekly(vararg days: Int) = RepeatRule(
+            type = RepeatType.WEEKLY,
+            daysOfWeek = days.toSet(),
+        )
     }
 }

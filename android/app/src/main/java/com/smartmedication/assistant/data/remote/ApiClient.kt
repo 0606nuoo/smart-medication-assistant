@@ -5,6 +5,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -115,6 +116,7 @@ class ApiClient(
         title: String,
         time: String,
         medicines: List<MedicineCreateDto>,
+        repeat: RepeatRuleDto = RepeatRuleDto(),
     ): Int = envelopeData(
         "POST",
         "/plans",
@@ -122,6 +124,8 @@ class ApiClient(
             put("title", title)
             put("time", time)
             put("medicines", json.encodeToJsonElement(medicines))
+            // 重复规则**必须一起发**：后端不带这个字段就是「每天都吃」。
+            put("repeat", repeat.toJson())
         },
         formatErrorMessage = FORMAT_ERROR_SAVE,
     ) { element ->
@@ -134,6 +138,7 @@ class ApiClient(
         title: String,
         time: String,
         medicines: List<MedicineCreateDto>,
+        repeat: RepeatRuleDto = RepeatRuleDto(),
     ): Int = envelopeData(
         "PUT",
         "/plans/$planId",
@@ -141,6 +146,8 @@ class ApiClient(
             put("title", title)
             put("time", time)
             put("medicines", json.encodeToJsonElement(medicines))
+            // PUT 是**全量覆盖**语义：重复规则也整个换掉。
+            put("repeat", repeat.toJson())
         },
         formatErrorMessage = FORMAT_ERROR_SAVE,
     ) { element ->
@@ -453,3 +460,19 @@ private fun JsonObject.boolField(name: String): Boolean? =
 
 private fun JsonObject.stringField(name: String): String? =
     (this[name] as? JsonPrimitive)?.contentOrNull
+
+/**
+ * 重复规则 → 请求体里的 `repeat` 对象。
+ *
+ * **手写，不走 `encodeToJsonElement`**：ApiClient 的 Json **没开** `encodeDefaults`，
+ * 序列化会把默认值（`days_of_week = []`、`interval_days = 1`、
+ * `start_date = null`）全省掉——请求体的形状就不确定了。
+ * 这里显式写全五个字段，与后端 `repeat_payload` 的形状**一模一样**。
+ */
+private fun RepeatRuleDto.toJson(): JsonObject = buildJsonObject {
+    put("type", type)
+    put("days_of_week", JsonArray(daysOfWeek.map { JsonPrimitive(it) }))
+    put("interval_days", intervalDays)
+    put("start_date", startDate?.let { JsonPrimitive(it) } ?: JsonNull)
+    put("end_date", endDate?.let { JsonPrimitive(it) } ?: JsonNull)
+}

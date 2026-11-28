@@ -6,6 +6,7 @@ import com.smartmedication.assistant.data.remote.IdentifyResultDto
 import com.smartmedication.assistant.data.remote.MedicationRecordDto
 import com.smartmedication.assistant.data.remote.MedicineDto
 import com.smartmedication.assistant.data.remote.PlanDetailDto
+import com.smartmedication.assistant.data.remote.RepeatRuleDto
 import com.smartmedication.assistant.data.remote.RecordsGroupDto
 import com.smartmedication.assistant.data.remote.VerifyDetectedDto
 import com.smartmedication.assistant.data.remote.VerifyDifferenceDto
@@ -19,6 +20,8 @@ import com.smartmedication.assistant.domain.model.Medicine
 import com.smartmedication.assistant.domain.model.MedicineDifference
 import com.smartmedication.assistant.domain.model.PlanDetail
 import com.smartmedication.assistant.domain.model.RecordsGroup
+import com.smartmedication.assistant.domain.model.RepeatRule
+import com.smartmedication.assistant.domain.model.RepeatType
 import com.smartmedication.assistant.domain.model.VerifyResult
 
 /**
@@ -54,6 +57,22 @@ internal fun PlanDetailDto.toDomain(): PlanDetail = PlanDetail(
     title = title,
     time = time,
     medicines = medicines.map { it.toDomain() },
+    repeat = repeat?.toDomain(),
+)
+
+/**
+ * 远端的重复规则 → 领域模型。
+ *
+ * 星期用**集合**接：后端把星期去重并按升序返回，「三五周一」与「周一三五」
+ * 是同一条规则——按顺序比会判成「远端漂移」，然后每 60 秒推一次 PUT，
+ * 永远推不完。
+ */
+internal fun RepeatRuleDto.toDomain(): RepeatRule = RepeatRule(
+    type = RepeatType.fromWire(type),
+    daysOfWeek = daysOfWeek.toSet(),
+    intervalDays = intervalDays,
+    startDate = startDate,
+    endDate = endDate,
 )
 
 // ---------- 拍照核对 ----------
@@ -118,12 +137,25 @@ internal fun LocalPlan.toAlarmSnapshot(): PlanSnapshot = PlanSnapshot(
 // ---------- 同步比对用的投影 ----------
 
 /**
- * 设备本地的字段不参与同步比对：参考照片只在本机，远端镜像里没有。
+ * 比对前要抹掉/统一的东西：
  *
- * 比对前必须过这个投影，否则本地有 photoPath、远端恒为 null →
- * 每轮同步都判成「远端漂移」→ 转 PENDING_UPDATE → 每 60 秒推一次 PUT，永远推不完，
- * 「待同步」计数也永远挂着。
+ * - **参考照片**（`photoPath`）：只在本机，远端镜像里没有 → 抹掉。
+ *   不抹的话本地有 photoPath、远端恒为 null → 每轮同步都判成「远端漂移」
+ *   → 转 PENDING_UPDATE → 每 60 秒推一次 PUT，永远推不完，
+ *   「待同步」计数也永远挂着。
+ * - **`note` / `appearance` 的 null 与空串**：**远端镜像里这两者是一回事**——
+ *   后端没有 null，用 `''` 表示「没填」（`toCreateDto()` 推过去时
+ *   `appearance.orEmpty()`，回拉时远端就是 `''`）。
+ *   而本地表单产出的是 **null**（`appearance.trim().ifBlank { null }`），
+ *   `note` 也是空串、不是 null。
+ *   不统一的话：本地 `null` vs 远端 `''` → 判成内容不同 →
+ *   **每一条没写外观描述的计划都会每 60 秒推一次 PUT，永远推不完**
+ *   （`appearance` 那个坑的同款，只是根因在比较而不是映射）。
  *
  * **两边都要过**（本地与远端对称），只过一边照样不相等。
  */
-internal fun LocalMedicineEntity.syncComparable(): LocalMedicineEntity = copy(photoPath = null)
+internal fun LocalMedicineEntity.syncComparable(): LocalMedicineEntity = copy(
+    photoPath = null,
+    note = note.orEmpty(),
+    appearance = appearance.orEmpty(),
+)

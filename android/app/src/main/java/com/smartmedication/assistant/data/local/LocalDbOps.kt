@@ -4,6 +4,7 @@ import com.smartmedication.assistant.domain.PlanSyncState
 import com.smartmedication.assistant.domain.RecordOp
 import com.smartmedication.assistant.domain.RecordSyncState
 import com.smartmedication.assistant.domain.TimeFormat
+import com.smartmedication.assistant.domain.model.RepeatRule
 
 /**
  * 新建一条计划的**结果**：改完的库 + **这一条**新计划的本地 id。
@@ -47,6 +48,8 @@ object LocalDbOps {
      * 时间在这里**补零**：`"9:00"` 不补零会在挑"下一顿"时排到 `"10:00"` 后面
      * （客户端和后端都是按字符串比较挑的）。
      *
+     * @param repeat 重复规则，默认「每天」。
+     *
      * @return 改完的库 + **本次新插入的那条**的本地 id（见 [InsertPlanResult]）。
      */
     fun insertPlan(
@@ -55,6 +58,7 @@ object LocalDbOps {
         time: String,
         medicines: List<LocalMedicineEntity>,
         now: Long,
+        repeat: RepeatRule = RepeatRule(),
     ): InsertPlanResult {
         val localId = allocateLocalId(db)
         val plan = LocalPlanEntity(
@@ -65,6 +69,7 @@ object LocalDbOps {
             medicines = medicines,
             syncState = PlanSyncState.PENDING_CREATE,
             updatedAt = now,
+            repeat = repeat.normalized(),
         )
         return InsertPlanResult(
             db = db.copy(
@@ -81,6 +86,10 @@ object LocalDbOps {
      * 同步状态：**还没推给后端**的（`remoteId == null`）继续保持 `PENDING_CREATE`
      * ——它本来就没在后端存在过，改完直接一次 `POST /plans` 推上去就行，
      * 先 `POST` 再 `PUT` 是白跑一趟。
+     *
+     * @param repeat 重复规则；**null = 沿用库里原来的那条**。
+     *   用户只改一下时间也会走这里——要是这里默认成「每天」，
+     *   一次改时间就把「每周一三五」悄悄抹成了「每天」。
      */
     fun updatePlan(
         db: LocalDb,
@@ -89,6 +98,7 @@ object LocalDbOps {
         time: String,
         medicines: List<LocalMedicineEntity>,
         now: Long,
+        repeat: RepeatRule? = null,
     ): LocalDb {
         var found = false
         val plans = db.plans.map { plan ->
@@ -100,6 +110,9 @@ object LocalDbOps {
                     title = title,
                     time = normalizeTime(time),
                     medicines = medicines,
+                    // **必须显式带上 repeat**：`copy` 不写这个字段就等于
+                    // 把它抹回默认值「每天」。
+                    repeat = (repeat ?: plan.repeat).normalized(),
                     syncState = if (plan.remoteId == null) {
                         PlanSyncState.PENDING_CREATE
                     } else {

@@ -29,6 +29,15 @@ import java.time.LocalTime
  * 另外还派生一个**纯显示态**：[DoseStatus.UNCONFIRMED]（「待确认」）——
  * 过了计划时刻 + [MISSED_DOSE_GRACE_MINUTES] 分钟还没有「已完成」的记录，
  * 这一顿就是**漏服**。它**不落库、不上传**（见 [isMissed]）。
+ *
+ * ## 重复规则
+ *
+ * 不是每天都吃的计划（每周几 / 每 N 天），**今天不是服药日就不该出现在
+ * 今天的列表里**，也不该被挑成「下一顿」——否则界面会说「今天不用吃药」
+ * 却把下一顿指给一条今天不用吃的计划。
+ *
+ * 判定只有一个入口：[com.smartmedication.assistant.domain.model.RepeatRule.dosesOn]，
+ * 与后端 `backend/main.py::doses_on` 逐条对齐。
  */
 object TodayPlanner {
 
@@ -56,6 +65,11 @@ object TodayPlanner {
      *   挂不上本地计划，只能按计划名认。认错了顶多状态显示得保守一点，
      *   但认不出来的话，**已经吃过的药会被算进"下一顿"**——老人会再吃一次。
      *
+     * ⚠️ **护栏加在入口**：今天**不是服药日** → 一律不判漏服。
+     * `ui/reminder/ReminderViewModel.kt` 直接调本函数，不经过 [todayEntries]
+     * 的过滤；只在 [isMissed] 里加护栏的话，老人在提醒页打开一条
+     * 「今天不用吃」的计划，界面会显示「待确认」——**替老人断言"今天还没吃药"**。
+     *
      * @param now 当前时刻。用来判"今天"（日期）与漏服（过了宽限期没有）。
      */
     fun statusOf(
@@ -81,6 +95,10 @@ object TodayPlanner {
         // 「后写入的覆盖先写入的」：取最后一条的状态。
         if (matched.any { it.status.isCompleted }) return matched.last().status
 
+        // 今天不是服药日 → 不是「还没吃药」，是「今天不用吃药」。
+        // 判成「待确认」是替老人断言了一件假事实。
+        if (!plan.repeat.dosesOn(now.toLocalDate())) return DoseStatus.PENDING
+
         // 今天**没有**「已完成」的记录——两种都算"没吃"：
         // 一条记录都没有，或者只有 snooze 留下的待完成记录。
         return if (isMissed(plan, now)) DoseStatus.UNCONFIRMED else DoseStatus.PENDING
@@ -89,6 +107,7 @@ object TodayPlanner {
     /**
      * 今天的服药计划列表（一个计划一行）。
      *
+     * **先按重复规则过滤**（今天不是服药日的计划不进列表），再排序。
      * 顺序与后端一致：按 `(时间, 计划 id)` 排。
      */
     fun todayEntries(
@@ -97,6 +116,8 @@ object TodayPlanner {
         now: LocalDateTime,
     ): List<LocalTodayEntry> {
         return plans
+            // 今天不是服药日的计划不进今天的列表（后端 `/plans/today` 同款过滤）。
+            .filter { it.repeat.dosesOn(now.toLocalDate()) }
             .sortedWith(compareBy({ it.time }, { it.localId }))
             .map { plan ->
                 LocalTodayEntry(
@@ -111,6 +132,7 @@ object TodayPlanner {
     /**
      * 下一顿是哪个计划？
      *
+     * - **今天不是服药日**的计划不算（它今天不用吃）；
      * - 已完成 / 延迟完成的**不算**（今天已经吃过了）；
      * - 取第一个 `time >= 当前时刻` 的；
      * - 一个都没有（今天全吃过了，或剩下的都过了时间）就**回选最早的未完成计划**——
@@ -124,6 +146,8 @@ object TodayPlanner {
         val currentTime = "%02d:%02d".format(now.hour, now.minute)
 
         val unfinished = plans
+            // 今天不是服药日的计划不参与（它今天不用吃）。
+            .filter { it.repeat.dosesOn(now.toLocalDate()) }
             // 漏服（UNCONFIRMED）**也不算已完成**——漏吃药的时候，
             // 界面要显示"该吃的那顿"，不是"今天没有"。
             .filter { !statusOf(it, records, now).isCompleted }
@@ -140,6 +164,8 @@ object TodayPlanner {
      * `unconfirmed` 在后端仍然没有产生路径，只是界面上把"没吃"说出来。
      */
     private fun isMissed(plan: LocalPlan, now: LocalDateTime): Boolean {
+        // 双保险：今天不是服药日就不是「漏服」。
+        if (!plan.repeat.dosesOn(now.toLocalDate())) return false
         // 非法时间（老数据里可能有 ""）不算漏服——它压根排不了闹钟。
         val normalized = TimeFormat.normalize(plan.time) ?: return false
         // **按「今天」的这一刻算**，不是拿裸 HH:mm 去比。

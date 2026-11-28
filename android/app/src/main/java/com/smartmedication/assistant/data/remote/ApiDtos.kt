@@ -41,6 +41,30 @@ data class PlanDto(
     val time: String,
     val medicines: List<MedicineDto>? = null,
     val status: String? = null,
+    /** 重复规则；`/plans/today` 的 `next_plan` 带它。老后端不带 → null（未知）。 */
+    val repeat: RepeatRuleDto? = null,
+)
+
+/**
+ * 重复规则（后端 `backend/main.py::RepeatIn`）。
+ *
+ * ⚠️ **外层的那个 `repeat` 字段要可空**：null = 后端压根没这个字段
+ * （用户升级了 App、后端还是旧版）= **未知**，不是「每天」。
+ * 把 null 当成「每天」去比 → 恒判漂移 → 每 60 秒推一次 PUT，
+ * 「待同步」计数永远不降（`appearance` 那个坑的同款）。
+ */
+@Serializable
+data class RepeatRuleDto(
+    /** `daily` / `weekly` / `interval`。 */
+    val type: String = "daily",
+    /** ISO 星期编号：1 = 周一 … 7 = 周日。**顺序无关**——后端去重并升序返回。 */
+    @SerialName("days_of_week") val daysOfWeek: List<Int> = emptyList(),
+    /** 每 N 天一次（`interval` 用，>= 2）。 */
+    @SerialName("interval_days") val intervalDays: Int = 1,
+    /** `yyyy-MM-dd`；null = 没有下限。 */
+    @SerialName("start_date") val startDate: String? = null,
+    /** `yyyy-MM-dd`；null = 没有上限。 */
+    @SerialName("end_date") val endDate: String? = null,
 )
 
 @Serializable
@@ -117,6 +141,16 @@ data class PlanSummaryDto(
     @SerialName("plan_id") val planId: Int,
     val title: String,
     val time: String,
+    /**
+     * 重复规则。
+     *
+     * **远端快照以这里为准**：快照是「列表 + 详情」合并出来的，详情可能取不到
+     * （404 或网络抖动）——重复规则只挂在详情上 → 快照里没有 → 每轮同步
+     * 都判成漂移。
+     *
+     * 可空是为了区分「后端没有这个字段」（老后端 = 未知）与「后端说是每天」。
+     */
+    val repeat: RepeatRuleDto? = null,
 )
 
 @Serializable
@@ -125,6 +159,7 @@ data class PlanDetailDto(
     val title: String,
     val time: String,
     val medicines: List<MedicineDto>,
+    val repeat: RepeatRuleDto? = null,
 )
 
 @Serializable

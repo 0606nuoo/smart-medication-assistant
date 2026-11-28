@@ -6,6 +6,7 @@ import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
@@ -111,27 +112,49 @@ class ApiClientWriteTest {
 
     @Test
     fun `fetchPlans 解析计划列表`() = runBlocking {
-        enqueue("""{"success":true,"message":"获取成功","data":[{"plan_id":1,"title":"早间服药","time":"08:00"}]}""")
+        enqueue(
+            """{"success":true,"message":"获取成功","data":[{"plan_id":1,"title":"早间服药","time":"08:00",
+               "repeat":{"type":"weekly","days_of_week":[1,3,5],"interval_days":1,
+               "start_date":null,"end_date":null}}]}"""
+        )
 
         val plans = client.fetchPlans()
 
         assertEquals(1, plans.size)
         assertEquals(1, plans[0].planId)
         assertEquals("早间服药", plans[0].title)
+        assertEquals("weekly", plans[0].repeat?.type)
+        assertEquals(listOf(1, 3, 5), plans[0].repeat?.daysOfWeek)
         assertEquals("/plans", server.takeRequest().path)
+    }
+
+    @Test
+    fun `老后端不带重复规则时解成 null 而不是每天`() = runBlocking {
+        // null = **未知**（后端压根没这个字段），不是「每天」。
+        // 把未知当成「每天」→ 恒判漂移 → 每 60 秒推一次 PUT，永远推不完。
+        enqueue("""{"success":true,"message":"获取成功","data":[{"plan_id":1,"title":"早间服药","time":"08:00"}]}""")
+
+        val plans = client.fetchPlans()
+
+        assertNull(plans.single().repeat)
     }
 
     @Test
     fun `fetchPlan 解析计划详情且药物带 note`() = runBlocking {
         enqueue(
             """{"success":true,"message":"获取成功","data":{"plan_id":1,"title":"早间服药","time":"08:00",
-               "medicines":[{"medicine_id":1,"name":"A类药物","count":1,"note":"饭后"}]}}"""
+               "medicines":[{"medicine_id":1,"name":"A类药物","count":1,"note":"饭后"}],
+               "repeat":{"type":"interval","days_of_week":[],"interval_days":2,
+               "start_date":"2026-10-05","end_date":null}}}"""
         )
 
         val plan = client.fetchPlan(1)
 
         assertEquals(1, plan.planId)
         assertEquals("饭后", plan.medicines[0].note)
+        assertEquals("interval", plan.repeat?.type)
+        assertEquals(2, plan.repeat?.intervalDays)
+        assertEquals("2026-10-05", plan.repeat?.startDate)
         assertEquals("/plans/1", server.takeRequest().path)
     }
 
@@ -157,6 +180,35 @@ class ApiClientWriteTest {
         assertEquals(true, body.contains(""""time":"20:00""""))
         assertEquals(true, body.contains(""""name":"A类药物""""))
         assertEquals(true, body.contains(""""count":2"""))
+        assertEquals(
+            """{"type":"daily","days_of_week":[],"interval_days":1,"start_date":null,"end_date":null}""",
+            repeatOf(body),
+        )
+    }
+
+    @Test
+    fun `createPlan 的请求体带上重复规则`() = runBlocking {
+        enqueue("""{"success":true,"message":"服药计划创建成功","data":{"plan_id":7}}""")
+
+        client.createPlan(
+            title = "晚间服药",
+            time = "20:00",
+            medicines = listOf(MedicineCreateDto(name = "A类药物", count = 1)),
+            repeat = RepeatRuleDto(
+                type = "weekly",
+                daysOfWeek = listOf(1, 3, 5),
+                startDate = "2026-10-01",
+                endDate = "2026-12-31",
+            ),
+        )
+
+        val body = server.takeRequest().body.readUtf8()
+        assertEquals(
+            """{"title":"晚间服药","time":"20:00","medicines":[{"name":"A类药物","count":1}],""" +
+                """"repeat":{"type":"weekly","days_of_week":[1,3,5],"interval_days":1,""" +
+                """"start_date":"2026-10-01","end_date":"2026-12-31"}}""",
+            body,
+        )
     }
 
     @Test
@@ -174,7 +226,37 @@ class ApiClientWriteTest {
         val request = server.takeRequest()
         assertEquals("PUT", request.method)
         assertEquals("/plans/7", request.path)
-        assertEquals(true, request.body.readUtf8().contains(""""time":"20:30""""))
+        val body = request.body.readUtf8()
+        assertEquals(true, body.contains(""""time":"20:30""""))
+        assertEquals(
+            """{"type":"daily","days_of_week":[],"interval_days":1,"start_date":null,"end_date":null}""",
+            repeatOf(body),
+        )
+    }
+
+    @Test
+    fun `updatePlan 的请求体带上重复规则`() = runBlocking {
+        enqueue("""{"success":true,"message":"服药计划修改成功","data":{"plan_id":7}}""")
+
+        client.updatePlan(
+            planId = 7,
+            title = "晚间服药",
+            time = "20:30",
+            medicines = listOf(MedicineCreateDto(name = "A类药物", count = 1)),
+            repeat = RepeatRuleDto(
+                type = "interval",
+                intervalDays = 2,
+                startDate = "2026-10-05",
+            ),
+        )
+
+        val body = server.takeRequest().body.readUtf8()
+        assertEquals(
+            """{"title":"晚间服药","time":"20:30","medicines":[{"name":"A类药物","count":1}],""" +
+                """"repeat":{"type":"interval","days_of_week":[],"interval_days":2,""" +
+                """"start_date":"2026-10-05","end_date":null}}""",
+            body,
+        )
     }
 
     @Test
@@ -224,5 +306,23 @@ class ApiClientWriteTest {
             return e
         }
         throw AssertionError("期望抛出 ApiException，但没有")
+    }
+
+    /** 从请求体里抠出 `repeat` 那一段（逐字节比）。 */
+    private fun repeatOf(body: String): String {
+        val start = body.indexOf(""""repeat":""")
+        assertTrue("请求体里得有 repeat：$body", start >= 0)
+        val from = body.indexOf('{', start)
+        var depth = 0
+        for (index in from until body.length) {
+            when (body[index]) {
+                '{' -> depth++
+                '}' -> {
+                    depth--
+                    if (depth == 0) return body.substring(from, index + 1)
+                }
+            }
+        }
+        throw AssertionError("repeat 那一段没闭合：$body")
     }
 }
