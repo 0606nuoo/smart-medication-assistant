@@ -38,10 +38,24 @@ name: 仪器测试（说明性）
 #         - uses: gradle/actions/setup-gradle@748248ddd2a24f49513d8f472f81c3a07d4d50e1 # v4.4.4
 #         # **不要**用 android-actions/setup-android@v3：它默认装 `tools` 包，
 #         # 那个包已下架 → "Failed to find package 'tools'"，job 直接挂。
-#         # runner 自带 sdkmanager（见 ci.yml 里那段说明）。
-#         - name: 接受 SDK 许可
-#           run: yes | sdkmanager --licenses > /dev/null || true
-#         - run: sdkmanager "platforms;android-37.0" "build-tools;36.0.0" "platform-tools"
+#         # 也**别直接调 sdkmanager**：runner 镜像里它不在 PATH 上
+#         # （exit 127, command not found）。
+#         # runner 自带完整 SDK（cmdline-tools 12.0、platforms;android-37.0、
+#         # build-tools 36.0.0/37.0.0、platform-tools），
+#         # ANDROID_HOME=/usr/local/lib/android/sdk，许可也已接受——
+#         # 指过去就行，缺件才用镜像里的 cmdline-tools 补装（见 ci.yml 那段）。
+#         - name: 准备 Android SDK
+#           run: |
+#             set -euo pipefail
+#             SDK=/usr/local/lib/android/sdk
+#             echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+#             echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+#             echo "sdk.dir=$SDK" >> android/local.properties
+#             if [ ! -d "$SDK/platforms/android-37.0" ]; then
+#               SDKMANAGER="$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager | head -1)"
+#               yes | "$SDKMANAGER" --licenses > /dev/null || true
+#               "$SDKMANAGER" "platforms;android-37.0" "build-tools;36.0.0" "platform-tools"
+#             fi
 #         - name: 让 Kotlin 编译器在 Gradle 进程内运行
 #           run: echo "kotlin.compiler.execution.strategy=in-process" >> ~/.gradle/gradle.properties
 #         - name: 起模拟器

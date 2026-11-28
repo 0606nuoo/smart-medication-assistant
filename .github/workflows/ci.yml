@@ -66,19 +66,38 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@748248ddd2a24f49513d8f472f81c3a07d4d50e1 # v4.4.4
-      # ubuntu-latest runner **自带** Android SDK 与 sdkmanager（ANDROID_HOME 已设，
-      # cmdline-tools 也在 PATH 上）。
+      # ubuntu-latest runner **自带** Android SDK，而且**我们要的东西全都在**：
+      # cmdline-tools 12.0、platforms;android-37.0、build-tools 36.0.0/37.0.0、
+      # platform-tools 37.0.3（见 actions/runner-images 的镜像清单），
+      # ANDROID_HOME=/usr/local/lib/android/sdk，镜像也**已经接受过 SDK 许可**。
+      # 所以**不需要装任何东西**。
       #
-      # ⚠️ **故意不用** `android-actions/setup-android@v3`：它默认会装 `tools` 包，
-      # 而那个包已经从 Google 的 SDK 仓库下架了 →
-      # "Warning: Failed to find package 'tools'" → 整个 job 直接挂掉
-      # （2026-11-27 首次跑 CI 就是这么挂的）。runner 自带的 sdkmanager 够用。
-      - name: 接受 SDK 许可
-        run: yes | sdkmanager --licenses > /dev/null || true
-      # ⚠️ platforms;android-37.0 的包名以本机 source.properties 为准
-      # （AndroidVersion.ApiLevel=37.0）。若报 "package not found"，
-      # 就改成仓库里实际有的那个（先 `sdkmanager --list | grep platforms` 核对）。
-      - run: sdkmanager "platforms;android-37.0" "build-tools;36.0.0" "platform-tools"
+      # ⚠️ 别用 `android-actions/setup-android@v3`：它默认会装 `tools` 包，
+      # 而那个包已从 Google 的 SDK 仓库下架 →
+      # "Warning: Failed to find package 'tools'" → 整个 job 直接挂掉。
+      # ⚠️ 也**别直接调 sdkmanager**：runner 镜像里它**不在 PATH 上**
+      # （2026-11-28 首跑就是这么挂的：exit 127, sdkmanager: command not found）。
+      #
+      # 这里的写法是「指到镜像自带的 SDK；万一镜像更新后少了平台，才用镜像里的
+      # cmdline-tools 补装」——两种情况都覆盖，且缺件时报错报得清楚。
+      - name: 准备 Android SDK
+        run: |
+          set -euo pipefail
+          SDK=/usr/local/lib/android/sdk
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          # local.properties 是 gitignore 的，CI 里现写一份（AGP 也认 sdk.dir）。
+          echo "sdk.dir=$SDK" >> android/local.properties
+          if [ ! -d "$SDK/platforms/android-37.0" ]; then
+            SDKMANAGER="$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1)"
+            if [ -z "$SDKMANAGER" ]; then
+              echo "runner 上既没有 platforms;android-37.0，也没有 sdkmanager" >&2
+              exit 1
+            fi
+            yes | "$SDKMANAGER" --licenses > /dev/null || true
+            "$SDKMANAGER" "platforms;android-37.0" "build-tools;36.0.0" "platform-tools"
+          fi
+          ls "$SDK/platforms" "$SDK/build-tools"
       # Kotlin 编译器的执行策略是机器级配置（不进仓库），CI 里写进 ~/.gradle。
       - name: 让 Kotlin 编译器在 Gradle 进程内运行
         run: echo "kotlin.compiler.execution.strategy=in-process" >> ~/.gradle/gradle.properties
