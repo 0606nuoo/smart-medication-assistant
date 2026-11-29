@@ -32,6 +32,7 @@ import com.smartmedication.assistant.ui.components.SmaButton
 import com.smartmedication.assistant.ui.components.SmaOutlinedButton
 import com.smartmedication.assistant.ui.components.StatusLabel
 import com.smartmedication.assistant.ui.components.UiState
+import java.time.LocalDate
 
 /**
  * 服药提醒页。
@@ -160,6 +161,18 @@ internal fun ReminderContent(
                 text = "${medicine.name} × ${medicine.count}",
                 style = MaterialTheme.typography.titleLarge,
                 modifier = Modifier.padding(vertical = Dimens.SpaceXs),
+            )
+        }
+
+        // 今天不是服药日时明确说清楚，但**不禁用**核对入口：
+        // 老人可能真要补吃一顿，系统不该替他做决定。
+        if (!plan.repeat.dosesOn(LocalDate.now())) {
+            Spacer(Modifier.height(Dimens.SpaceMd))
+            Text(
+                text = "今天不是这个计划的服药日",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
             )
         }
 

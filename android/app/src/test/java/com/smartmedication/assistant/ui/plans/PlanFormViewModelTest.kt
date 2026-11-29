@@ -10,6 +10,8 @@ import com.smartmedication.assistant.data.repo.PlanFormRepository
 import com.smartmedication.assistant.domain.model.IdentifyResult
 import com.smartmedication.assistant.domain.model.LocalMedicine
 import com.smartmedication.assistant.domain.model.LocalPlan
+import com.smartmedication.assistant.domain.model.RepeatRule
+import com.smartmedication.assistant.domain.model.RepeatType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -25,6 +27,7 @@ import org.junit.Before
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
+import java.time.LocalDate
 
 /**
  * 计划表单的规则。
@@ -146,6 +149,93 @@ class PlanFormViewModelTest {
         assertEquals("请填写计划名称", (state as FormState.Invalid).message)
     }
 
+    @Test
+    fun `每周没选星期时保存报错`() = runTest {
+        val vm = viewModel()
+        vm.onTitleChange("工作日服药")
+        vm.onMedicineChange(0) { it.copy(name = "阿司匹林", photoPath = "medicine_photos/x.jpg") }
+        vm.onRepeatChange(
+            RepeatRule(type = RepeatType.WEEKLY, daysOfWeek = emptySet()),
+        )
+
+        vm.save()
+
+        val state = vm.formState.value
+        assertTrue(state is FormState.Invalid)
+        assertEquals("请选择每周的哪几天", (state as FormState.Invalid).message)
+        assertNull(repository.created)
+    }
+
+    @Test
+    fun `每隔少于 2 天时保存报错`() = runTest {
+        val vm = viewModel()
+        vm.onTitleChange("隔天服药")
+        vm.onMedicineChange(0) { it.copy(name = "阿司匹林", photoPath = "medicine_photos/x.jpg") }
+        vm.onRepeatChange(
+            RepeatRule(type = RepeatType.INTERVAL, intervalDays = 1),
+        )
+
+        vm.save()
+
+        val state = vm.formState.value
+        assertTrue(state is FormState.Invalid)
+        assertEquals("每隔几天请填 2 到 365", (state as FormState.Invalid).message)
+        assertNull(repository.created)
+    }
+
+    @Test
+    fun `改了重复规则后保存带上新规则`() = runTest {
+        val vm = viewModel()
+        vm.onTitleChange("工作日服药")
+        vm.onMedicineChange(0) { it.copy(name = "阿司匹林", photoPath = "medicine_photos/x.jpg") }
+        vm.onRepeatChange(
+            RepeatRule(
+                type = RepeatType.WEEKLY,
+                daysOfWeek = setOf(1, 3, 5),
+                startDate = "2026-11-30",
+            ),
+        )
+
+        vm.save()
+
+        assertTrue(vm.formState.value is FormState.Saved)
+        val repeat = repository.createdRepeat
+        assertEquals(RepeatType.WEEKLY, repeat?.type)
+        assertEquals(setOf(1, 3, 5), repeat?.daysOfWeek)
+        assertEquals("2026-11-30", repeat?.startDate)
+    }
+
+    @Test
+    fun `编辑模式回填重复规则`() = runTest {
+        repository.planToLoad = LocalPlan(
+            localId = 1L,
+            title = "工作日服药",
+            time = "08:00",
+            medicines = listOf(LocalMedicine("阿司匹林", 1)),
+            repeat = RepeatRule(
+                type = RepeatType.WEEKLY,
+                daysOfWeek = setOf(1, 3, 5),
+                startDate = "2026-11-30",
+                endDate = "2026-12-05",
+            ),
+        )
+        val vm = viewModel()
+
+        vm.start(existingPlanLocalId = 1L)
+
+        assertEquals(RepeatType.WEEKLY, vm.repeat.value.type)
+        assertEquals(setOf(1, 3, 5), vm.repeat.value.daysOfWeek)
+        assertEquals("2026-11-30", vm.repeat.value.startDate)
+        assertEquals("2026-12-05", vm.repeat.value.endDate)
+    }
+
+    @Test
+    fun `新建时开始日期默认今天`() = runTest {
+        val vm = viewModel()
+
+        assertEquals(LocalDate.now().toString(), vm.repeat.value.startDate)
+    }
+
     // ---------- 识别失败时照片不能丢 ----------
 
     @Test
@@ -237,6 +327,7 @@ class PlanFormViewModelTest {
 
     private class FakePlanFormRepository : PlanFormRepository {
         var created: Triple<String, String, List<LocalMedicine>>? = null
+        var createdRepeat: RepeatRule? = null
         var planToLoad: LocalPlan? = null
 
         override suspend fun plan(localId: Long): LocalPlan? = planToLoad
@@ -245,8 +336,10 @@ class PlanFormViewModelTest {
             title: String,
             time: String,
             medicines: List<LocalMedicine>,
+            repeat: RepeatRule,
         ): Long {
             created = Triple(title, time, medicines)
+            createdRepeat = repeat
             return 1L
         }
 
@@ -255,8 +348,10 @@ class PlanFormViewModelTest {
             title: String,
             time: String,
             medicines: List<LocalMedicine>,
+            repeat: RepeatRule,
         ) {
             created = Triple(title, time, medicines)
+            createdRepeat = repeat
         }
     }
 

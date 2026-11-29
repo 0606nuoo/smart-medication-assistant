@@ -52,6 +52,10 @@ import com.smartmedication.assistant.ui.records.RecordsSheet
 import com.smartmedication.assistant.ui.records.RecordsViewModel
 import com.smartmedication.assistant.ui.theme.Dimens
 import com.smartmedication.assistant.ui.theme.IconPalette
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+import java.time.format.TextStyle
+import java.util.Locale
 
 /**
  * 首页。
@@ -197,7 +201,12 @@ private fun TodayContent(
         }
 
         item {
-            NextDoseCard(next = today.nextPlan, onOpenReminder = onOpenReminder)
+            NextDoseCard(
+                next = today.nextPlan,
+                nextDate = today.nextDoseDate,
+                nextDosePlan = today.nextDosePlan,
+                onOpenReminder = onOpenReminder,
+            )
         }
 
         item {
@@ -294,9 +303,12 @@ private fun SyncStrip(syncStatus: SyncStatus, onSyncNow: () -> Unit) {
 @Composable
 private fun NextDoseCard(
     next: LocalPlan?,
+    nextDate: LocalDate?,
+    nextDosePlan: LocalPlan?,
     onOpenReminder: (LocalPlan) -> Unit,
 ) {
-    if (next == null) {
+    val displayedPlan = next ?: nextDosePlan
+    if (displayedPlan == null) {
         Card(
             colors = CardDefaults.cardColors(
                 containerColor = MaterialTheme.colorScheme.surface,
@@ -332,11 +344,18 @@ private fun NextDoseCard(
         ) {
             Text("下一次服药", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(Dimens.SpaceSm))
+            if (next == null && nextDate != null) {
+                Text(
+                    text = nextDate.displayDate(),
+                    style = MaterialTheme.typography.headlineSmall,
+                )
+                Spacer(Modifier.height(Dimens.SpaceXs))
+            }
             // 时间不合法时不能留白——空白看着像"没加载出来"，
             // 其实是这个计划的时间有问题（后端不校验 time，客户端表单会拦）。
             // 说清楚比留白强。
-            if (TimeFormat.isValid(next.time)) {
-                Text(next.time, style = MaterialTheme.typography.displaySmall)
+            if (TimeFormat.isValid(displayedPlan.time)) {
+                Text(displayedPlan.time, style = MaterialTheme.typography.displaySmall)
             } else {
                 Text(
                     "时间未设置",
@@ -345,7 +364,7 @@ private fun NextDoseCard(
                 )
             }
             Spacer(Modifier.height(Dimens.SpaceMd))
-            next.medicines.forEach { medicine ->
+            displayedPlan.medicines.forEach { medicine ->
                 Text(
                     "${medicine.name} × ${medicine.count}",
                     style = MaterialTheme.typography.titleLarge,
@@ -355,7 +374,7 @@ private fun NextDoseCard(
             Spacer(Modifier.height(Dimens.SpaceMd))
             // 白底蓝字：M3 默认的淡紫按钮压在浅蓝卡片上发灰，看不清。
             SmaTonalButton(
-                onClick = { onOpenReminder(next) },
+                onClick = { onOpenReminder(displayedPlan) },
                 colors = ButtonDefaults.filledTonalButtonColors(
                     containerColor = MaterialTheme.colorScheme.surface,
                     contentColor = MaterialTheme.colorScheme.primary,
@@ -363,6 +382,19 @@ private fun NextDoseCard(
             ) {
                 Text("查看提醒")
             }
+        }
+    }
+}
+
+private fun LocalDate.displayDate(): String {
+    val today = LocalDate.now()
+    return when (this) {
+        today -> "今天"
+        today.plusDays(1) -> "明天"
+        today.plusDays(2) -> "后天"
+        else -> {
+            val weekday = dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.CHINA)
+            "$weekday ${format(DateTimeFormatter.ofPattern("M月d日"))}"
         }
     }
 }

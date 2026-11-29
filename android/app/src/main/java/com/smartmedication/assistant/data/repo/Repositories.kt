@@ -10,6 +10,7 @@ import com.smartmedication.assistant.domain.RecordSyncState
 import com.smartmedication.assistant.domain.model.LocalDoseRecord
 import com.smartmedication.assistant.domain.model.LocalMedicine
 import com.smartmedication.assistant.domain.model.LocalPlan
+import com.smartmedication.assistant.domain.model.RepeatRule
 import kotlinx.coroutines.flow.Flow
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
@@ -34,7 +35,12 @@ interface PlanFormRepository {
     suspend fun plan(localId: Long): LocalPlan?
 
     /** 新建计划，返回本地 id。 */
-    suspend fun createPlan(title: String, time: String, medicines: List<LocalMedicine>): Long
+    suspend fun createPlan(
+        title: String,
+        time: String,
+        medicines: List<LocalMedicine>,
+        repeat: RepeatRule,
+    ): Long
 
     /** 改计划。 */
     suspend fun updatePlan(
@@ -42,6 +48,7 @@ interface PlanFormRepository {
         title: String,
         time: String,
         medicines: List<LocalMedicine>,
+        repeat: RepeatRule,
     )
 }
 
@@ -61,6 +68,7 @@ class PlanRepository(
         title: String,
         time: String,
         medicines: List<LocalMedicine>,
+        repeat: RepeatRule,
     ): Long {
         // id 由库分配。**用 insertPlan 还回来的 id**：那是"本次新插入的那条"的 id。
         // 「取库里最大的 id」只是**恰好**相等——Reconciler 也在用同一个计数器发号，
@@ -73,6 +81,7 @@ class PlanRepository(
                 time = time,
                 medicines = medicines.map { it.toEntity() },
                 now = System.currentTimeMillis(),
+                repeat = repeat,
             )
             localId = inserted.localId
             inserted.db
@@ -87,6 +96,7 @@ class PlanRepository(
         title: String,
         time: String,
         medicines: List<LocalMedicine>,
+        repeat: RepeatRule,
     ) {
         local.mutate { db ->
             LocalDbOps.updatePlan(
@@ -96,6 +106,7 @@ class PlanRepository(
                 time = time,
                 medicines = medicines.map { it.toEntity() },
                 now = System.currentTimeMillis(),
+                repeat = repeat,
             )
         }
         onPlansChanged()

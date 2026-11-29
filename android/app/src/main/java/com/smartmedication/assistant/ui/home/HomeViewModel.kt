@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import java.time.LocalDate
 import java.time.LocalDateTime
 
 /**
@@ -32,6 +33,10 @@ data class HomeData(
     /** 下一顿；null = 今天确实没有要吃的药。 */
     val nextPlan: LocalPlan?,
     val entries: List<LocalTodayEntry>,
+    /** 下一次服药的本地日期；null = 已经没有下一次。 */
+    val nextDoseDate: LocalDate? = null,
+    /** 下一次服药对应的计划；用来显示那天的服药时间。 */
+    val nextDosePlan: LocalPlan? = null,
 )
 
 /**
@@ -105,11 +110,28 @@ class HomeViewModel(
                     val planList = planResult.getOrThrow()
                     val recordList = recordResult.getOrThrow()
                     val now = LocalDateTime.now()
+                    val today = now.toLocalDate()
+                    val todayNext = TodayPlanner.nextDose(planList, recordList, now)
+                    val futureNext = planList
+                        .mapNotNull { plan ->
+                            val date = plan.repeat.nextDoseOnOrAfter(today.plusDays(1))
+                                ?: return@mapNotNull null
+                            plan to date
+                        }
+                        .minWithOrNull(
+                            compareBy<Pair<LocalPlan, LocalDate>>(
+                                { it.second },
+                                { it.first.time },
+                                { it.first.localId },
+                            ),
+                        )
                     UiState.Ready(
                         HomeData(
                             date = TodayPlanner.today(now),
-                            nextPlan = TodayPlanner.nextDose(planList, recordList, now),
+                            nextPlan = todayNext,
                             entries = TodayPlanner.todayEntries(planList, recordList, now),
+                            nextDoseDate = todayNext?.let { today } ?: futureNext?.second,
+                            nextDosePlan = todayNext ?: futureNext?.first,
                         ),
                     )
                 }

@@ -9,12 +9,15 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.EventBusy
 import androidx.compose.material.icons.outlined.Medication
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
@@ -44,7 +47,9 @@ import com.smartmedication.assistant.ui.components.LoadingView
 import com.smartmedication.assistant.ui.components.SmaGroupCard
 import com.smartmedication.assistant.ui.components.SmaGroupRow
 import com.smartmedication.assistant.ui.components.UiState
+import com.smartmedication.assistant.ui.theme.LocalSmaExtendedColors
 import com.smartmedication.assistant.ui.theme.Dimens
+import java.time.LocalDate
 
 /**
  * 服药计划列表。
@@ -195,13 +200,16 @@ private fun PlanRows(
                 plans.forEach { plan ->
                     SmaGroupRow(
                         title = plan.title,
-                        subtitle = plan.time,
+                        subtitle = "${plan.time} · ${plan.repeat.describe()}",
                         icon = Icons.Outlined.Medication,
                         iconBackground = MaterialTheme.colorScheme.primaryContainer,
                         iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
                         divider = false,
                         trailing = {
                             Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (plan.isEnded()) {
+                                    PlanEndedLabel()
+                                }
                                 IconButton(onClick = { onEdit(plan.localId) }) {
                                     Icon(Icons.Outlined.Edit, contentDescription = "编辑")
                                 }
@@ -221,3 +229,34 @@ private fun PlanRows(
         }
     }
 }
+
+/** 计划已结束：这是**计划状态**，不复用四种服药状态。 */
+@Composable
+private fun PlanEndedLabel() {
+    val color = LocalSmaExtendedColors.current.warning
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Icon(
+            imageVector = Icons.Outlined.EventBusy,
+            contentDescription = null,
+            tint = color,
+            modifier = Modifier.size(20.dp),
+        )
+        Spacer(Modifier.width(Dimens.SpaceXs))
+        Text(
+            text = "已结束",
+            style = MaterialTheme.typography.bodyMedium,
+            color = color,
+        )
+    }
+}
+
+/** 结束日期已过；结束日当天仍算有效。 */
+private fun LocalPlan.isEnded(today: LocalDate = LocalDate.now()): Boolean {
+    val endDate = planEndDate() ?: return false
+    return endDate.isBefore(today)
+}
+
+private fun LocalPlan.planEndDate(): LocalDate? =
+    repeat.endDate?.let { value ->
+        runCatching { LocalDate.parse(value) }.getOrNull()
+    }

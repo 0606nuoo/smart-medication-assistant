@@ -13,10 +13,13 @@ import com.smartmedication.assistant.data.repo.PlanFormRepository
 import com.smartmedication.assistant.domain.TimeFormat
 import com.smartmedication.assistant.domain.model.IdentifyResult
 import com.smartmedication.assistant.domain.model.LocalMedicine
+import com.smartmedication.assistant.domain.model.RepeatRule
+import com.smartmedication.assistant.domain.model.RepeatType
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.time.LocalDate
 
 /** 表单里的一条药物。数量用字符串存：输入过程中允许空串，保存时才校验。 */
 data class MedicineForm(
@@ -123,6 +126,11 @@ class PlanFormViewModel(
     private val _time = MutableStateFlow(DEFAULT_TIME)
     val time: StateFlow<String> = _time.asStateFlow()
 
+    private val _repeat = MutableStateFlow(
+        RepeatRule(startDate = LocalDate.now().toString()),
+    )
+    val repeat: StateFlow<RepeatRule> = _repeat.asStateFlow()
+
     private val _medicines = MutableStateFlow(listOf(MedicineForm()))
     val medicines: StateFlow<List<MedicineForm>> = _medicines.asStateFlow()
 
@@ -173,6 +181,7 @@ class PlanFormViewModel(
                 }
                 _title.value = plan.title
                 _time.value = TimeFormat.normalize(plan.time) ?: plan.time
+                _repeat.value = plan.repeat
                 _medicines.value = plan.medicines.map {
                     MedicineForm(
                         name = it.name,
@@ -195,6 +204,10 @@ class PlanFormViewModel(
 
     fun onTimeChange(value: String) {
         _time.value = value
+    }
+
+    fun onRepeatChange(value: RepeatRule) {
+        _repeat.value = value
     }
 
     fun onMedicineChange(index: Int, transform: (MedicineForm) -> MedicineForm) {
@@ -429,6 +442,16 @@ class PlanFormViewModel(
             return
         }
 
+        val repeat = _repeat.value
+        if (repeat.type == RepeatType.WEEKLY && repeat.daysOfWeek.isEmpty()) {
+            _formState.value = FormState.Invalid("请选择每周的哪几天")
+            return
+        }
+        if (repeat.type == RepeatType.INTERVAL && repeat.intervalDays !in 2..365) {
+            _formState.value = FormState.Invalid("每隔几天请填 2 到 365")
+            return
+        }
+
         // **完全空**的行（没照片也没名字）→ 静默忽略（老人可能只是多点了几个空行）。
         val forms = _medicines.value.filter { it.name.isNotBlank() || it.photoPath != null }
         if (forms.isEmpty()) {
@@ -463,9 +486,9 @@ class PlanFormViewModel(
             try {
                 val id = planLocalId
                 if (id == null) {
-                    repository.createPlan(title, normalizedTime, medicines)
+                    repository.createPlan(title, normalizedTime, medicines, repeat.normalized())
                 } else {
-                    repository.updatePlan(id, title, normalizedTime, medicines)
+                    repository.updatePlan(id, title, normalizedTime, medicines, repeat.normalized())
                 }
             } catch (e: Exception) {
                 _formState.value = FormState.Failed(e.message ?: "保存失败，请稍后重试")

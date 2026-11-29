@@ -4,6 +4,8 @@ import com.smartmedication.assistant.data.sync.SyncStatus
 import com.smartmedication.assistant.domain.model.LocalDoseRecord
 import com.smartmedication.assistant.domain.model.LocalMedicine
 import com.smartmedication.assistant.domain.model.LocalPlan
+import com.smartmedication.assistant.domain.model.RepeatRule
+import com.smartmedication.assistant.domain.model.RepeatType
 import com.smartmedication.assistant.ui.components.UiState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -24,6 +26,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.io.IOException
+import java.time.LocalDate
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -167,5 +170,25 @@ class HomeViewModelTest {
         }
         assertTrue("重试之后要重新读到本地库", reread is UiState.Ready)
         assertEquals("retry 要真的重读本地库", 2, subscriptions.get())
+    }
+
+    @Test
+    fun `今天不是服药日时给出下一次的日期和时间`() = runTest {
+        val tomorrow = LocalDate.now().plusDays(1)
+        val weekday = tomorrow.dayOfWeek.value
+        val weeklyPlan = plan.copy(
+            repeat = RepeatRule(
+                type = RepeatType.WEEKLY,
+                daysOfWeek = setOf(weekday),
+            ),
+        )
+        val vm = viewModel(plans = flowOf(listOf(weeklyPlan)))
+
+        val state = vm.awaitReady()
+        val data = (state as UiState.Ready).data
+
+        assertEquals("今天不是服药日就不该有下一顿", null, data.nextPlan)
+        assertEquals("下一次应该在下一次该吃的星期", tomorrow, data.nextDoseDate)
+        assertEquals("下一次应该还能看到计划时间", "08:00", data.nextDosePlan?.time)
     }
 }

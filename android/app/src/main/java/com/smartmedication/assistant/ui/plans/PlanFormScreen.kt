@@ -63,6 +63,7 @@ import com.smartmedication.assistant.ui.components.SmaButton
 import com.smartmedication.assistant.ui.components.SmaOutlinedButton
 import com.smartmedication.assistant.ui.components.SmaTextButton
 import com.smartmedication.assistant.ui.components.LoadingView
+import com.smartmedication.assistant.ui.components.RepeatPicker
 import com.smartmedication.assistant.ui.theme.Dimens
 import com.smartmedication.assistant.ui.verify.PhotoCapture
 import kotlinx.coroutines.Dispatchers
@@ -90,6 +91,7 @@ fun PlanFormScreen(
 ) {
     val title by viewModel.title.collectAsStateWithLifecycle()
     val time by viewModel.time.collectAsStateWithLifecycle()
+    val repeat by viewModel.repeat.collectAsStateWithLifecycle()
     val medicines by viewModel.medicines.collectAsStateWithLifecycle()
     val formState by viewModel.formState.collectAsStateWithLifecycle()
     val loading by viewModel.loading.collectAsStateWithLifecycle()
@@ -198,6 +200,12 @@ fun PlanFormScreen(
             SmaTextButton(onClick = { showTimePicker = true }) {
                 Text("选择时间")
             }
+
+            Spacer(Modifier.height(Dimens.SpaceMd))
+            RepeatPicker(
+                rule = repeat,
+                onRuleChange = viewModel::onRepeatChange,
+            )
 
             Spacer(Modifier.height(Dimens.SpaceMd))
             Text("药物", style = MaterialTheme.typography.titleMedium)

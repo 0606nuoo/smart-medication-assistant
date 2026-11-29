@@ -22,6 +22,7 @@ import com.smartmedication.assistant.data.repo.PlanFormRepository
 import com.smartmedication.assistant.domain.model.IdentifyResult
 import com.smartmedication.assistant.domain.model.LocalMedicine
 import com.smartmedication.assistant.domain.model.LocalPlan
+import com.smartmedication.assistant.domain.model.RepeatRule
 import com.smartmedication.assistant.ui.theme.SmaTheme
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -134,6 +135,7 @@ class PlanFormScreenTest {
             title: String,
             time: String,
             medicines: List<LocalMedicine>,
+            repeat: RepeatRule,
         ): Long = 1L
 
         override suspend fun updatePlan(
@@ -141,6 +143,7 @@ class PlanFormScreenTest {
             title: String,
             time: String,
             medicines: List<LocalMedicine>,
+            repeat: RepeatRule,
         ) = Unit
     }
 
