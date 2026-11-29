@@ -59,4 +59,24 @@ class AlarmRequestCodeTest {
             ReminderScheduler.dailyRequestCode(ReminderScheduler.MAX_LOCAL_ID),
         )
     }
+
+    /**
+     * 稍后提醒顶替每日闹钟时，靠的就是「同码不同 action」。
+     *
+     * 撤每日闹钟（action = DAILY）必须碰不到稍后提醒（action = SNOOZE）——
+     * 否则「稍后提醒」会被自己撤掉，永远不响。
+     * 反过来也一样：稍后提醒的 PendingIntent 不能覆盖每日闹钟的。
+     */
+    @Test
+    fun `撤每日闹钟碰不到稍后提醒`() {
+        assertEquals(
+            ReminderScheduler.dailyRequestCode(7L),
+            ReminderScheduler.snoozeRequestCode(7L),
+        )
+        assertNotEquals(
+            "action 必须不同，否则两个 PendingIntent 是同一个",
+            ReminderScheduler.ACTION_DAILY,
+            ReminderScheduler.ACTION_SNOOZE,
+        )
+    }
 }

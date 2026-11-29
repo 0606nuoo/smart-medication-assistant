@@ -5,6 +5,10 @@ import com.smartmedication.assistant.data.remote.MedicineDto
 import com.smartmedication.assistant.data.remote.PlanDetailDto
 import com.smartmedication.assistant.data.remote.RecordsGroupDto
 import com.smartmedication.assistant.domain.DoseStatus
+import com.smartmedication.assistant.domain.model.LocalMedicine
+import com.smartmedication.assistant.domain.model.LocalPlan
+import com.smartmedication.assistant.domain.model.RepeatRule
+import com.smartmedication.assistant.domain.model.RepeatType
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -93,5 +97,49 @@ class MappersTest {
         assertEquals("2026-11-15", mapped.date)
         assertEquals(1, mapped.records.size)
         assertEquals("早间服药", mapped.records.single().title)
+    }
+
+    // ---------- 排闹钟用的快照 ----------
+
+    /**
+     * 快照必须带上重复规则。
+     *
+     * ⚠️ `markHandledToday` 有**两个**调用方：`ReminderReceiver`（闹钟响了）
+     * 与 `ui/verify/VerifyImageViewModel`（用户拍照核对确认服用）。
+     * 两条路都走 `PlanSnapshot`——漏了 repeat，**用户确认服用后的续排
+     * 会按「每天」算**：周一确认的每周计划会被排到周二。
+     */
+    @Test
+    fun `排闹钟的快照带上重复规则`() {
+        val rule = RepeatRule(
+            type = RepeatType.WEEKLY,
+            daysOfWeek = setOf(1, 3, 5),
+            startDate = "2026-11-01",
+            endDate = "2026-12-05",
+        )
+        val plan = LocalPlan(
+            localId = 7L,
+            title = "早间服药",
+            time = "08:00",
+            medicines = listOf(LocalMedicine(name = "阿司匹林", count = 1)),
+            repeat = rule,
+        )
+
+        val snapshot = plan.toAlarmSnapshot()
+
+        assertEquals(rule, snapshot.repeat)
+        assertEquals(rule.key(), snapshot.repeat.key())
+    }
+
+    @Test
+    fun `没设重复规则时快照是每天`() {
+        val plan = LocalPlan(
+            localId = 7L,
+            title = "早间服药",
+            time = "08:00",
+            medicines = listOf(LocalMedicine(name = "阿司匹林", count = 1)),
+        )
+
+        assertEquals(RepeatRule(), plan.toAlarmSnapshot().repeat)
     }
 }

@@ -423,6 +423,47 @@ class LocalDbOpsTest {
         assertEquals(RepeatRule(), db.plans.single().repeat)
     }
 
+    // ---------- 排闹钟用的快照 ----------
+
+    /**
+     * 快照必须带上重复规则。
+     *
+     * ⚠️ 漏了它，每周的计划会**天天响**——本地库是闹钟的调度输入，
+     * 重复规则不在快照里，闹钟就不知道下一次该排哪天。
+     */
+    @Test
+    fun `排闹钟的快照带上重复规则`() {
+        val rule = weekly(1, 3, 5).copy(startDate = "2026-11-01", endDate = "2026-12-05")
+        val db = LocalDbOps.insertPlan(
+            LocalDb(), "早间服药", "08:00", listOf(medicine), NOW, rule,
+        ).db
+
+        val snapshot = toAlarmSnapshots(db.plans).single()
+
+        assertEquals(rule, snapshot.repeat)
+        assertEquals(rule.key(), snapshot.repeat.key())
+    }
+
+    @Test
+    fun `没设重复规则时快照是每天`() {
+        val db = LocalDbOps.insertPlan(
+            LocalDb(), "早间服药", "08:00", listOf(medicine), NOW,
+        ).db
+
+        assertEquals(RepeatRule(), toAlarmSnapshots(db.plans).single().repeat)
+    }
+
+    @Test
+    fun `待删除的计划不进快照`() {
+        val db = LocalDbOps.insertPlan(
+            LocalDb(), "早间服药", "08:00", listOf(medicine), NOW,
+        ).db
+        // 还没推上去的计划删掉就是真删（墓碑只留给已同步过的）。
+        val deleted = LocalDbOps.deletePlan(db, 1L)
+
+        assertTrue(toAlarmSnapshots(deleted.plans).isEmpty())
+    }
+
     companion object {
         private const val NOW = 1_762_000_000_000L
 

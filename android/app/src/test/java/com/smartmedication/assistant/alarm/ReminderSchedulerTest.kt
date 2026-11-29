@@ -1,6 +1,8 @@
 package com.smartmedication.assistant.alarm
 
 import com.smartmedication.assistant.data.prefs.AlarmStateEntry
+import com.smartmedication.assistant.domain.model.RepeatRule
+import com.smartmedication.assistant.domain.model.RepeatType
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -22,8 +24,13 @@ class ReminderSchedulerTest {
 
     private val zone = ZoneId.systemDefault()
 
-    private fun at(planTime: String, handledDate: String?, now: LocalDateTime): LocalDateTime? =
-        ReminderScheduler.computeNextTrigger(planTime, handledDate, now)?.let {
+    private fun at(
+        planTime: String,
+        handledDate: String?,
+        now: LocalDateTime,
+        repeat: RepeatRule = RepeatRule(),
+    ): LocalDateTime? =
+        ReminderScheduler.computeNextTrigger(planTime, handledDate, now, repeat)?.let {
             java.time.Instant.ofEpochMilli(it).atZone(zone).toLocalDateTime()
         }
 
@@ -182,6 +189,341 @@ class ReminderSchedulerTest {
         assertEquals(
             nowMillis + 1_800_000,
             ReminderScheduler.resolveTrigger(entry, "08:00", candidate, nowMillis, false),
+        )
+    }
+
+    // ---------- 重复规则：下一个服药日 ----------
+
+    /**
+     * 2026-11-04 是**周三**（ISO 星期 3）。
+     * 下面的用例都用它当基准，别改日期。
+     */
+    private val wednesday = LocalDateTime.of(2026, 11, 4, 7, 30)
+
+    private fun weekly(vararg days: Int) = RepeatRule(
+        type = RepeatType.WEEKLY,
+        daysOfWeek = days.toSet(),
+    )
+
+    @Test
+    fun `每周一三五 响完排到下一个服药日 不是周二`() {
+        // 周三 07:30 响完这一顿 → 下一个服药日是**周五**（11-06），
+        // **不是周四**（周四不是服药日）。
+        val next = at("08:00", "2026-11-04", wednesday, weekly(1, 3, 5))
+
+        assertEquals(LocalDateTime.of(2026, 11, 6, 8, 0), next)
+    }
+
+    @Test
+    fun `每周一三五 周二不该响`() {
+        // 周二不是服药日 → 不管几点开 App，下一次都排在**周三**。
+        // 周二 07:30（还没到点）→ 周三 08:00。
+        val tuesday = LocalDateTime.of(2026, 11, 3, 7, 30)
+        assertEquals(
+            LocalDateTime.of(2026, 11, 4, 8, 0),
+            at("08:00", null, tuesday, weekly(1, 3, 5)),
+        )
+
+        // 周二 09:00（已经过了点）→ 下一个服药日仍是**周三**（明天，还没到）。
+        val tuesdayAfter = LocalDateTime.of(2026, 11, 3, 9, 0)
+        assertEquals(
+            LocalDateTime.of(2026, 11, 4, 8, 0),
+            at("08:00", null, tuesdayAfter, weekly(1, 3, 5)),
+        )
+    }
+
+    @Test
+    fun `每周只选周三 就排在下一个周三`() {
+        assertEquals(
+            LocalDateTime.of(2026, 11, 11, 8, 0),
+            at("08:00", "2026-11-04", wednesday, weekly(3)),
+        )
+    }
+
+    @Test
+    fun `今天不是服药日 且时刻已过 排到下一个服药日`() {
+        // 周二（不是服药日）09:00 → 下一个服药日是**周三**（11-04）08:00。
+        // ⚠️ 少了这一步就会排出一个**过去的时刻**（周二 08:00 < now），
+        // 系统收到一个过去的闹钟会立刻触发 → 今天这一顿又响一遍。
+        val tuesday = LocalDateTime.of(2026, 11, 3, 9, 0)
+        assertEquals(
+            LocalDateTime.of(2026, 11, 4, 8, 0),
+            at("08:00", null, tuesday, weekly(3)),
+        )
+    }
+
+    @Test
+    fun `今天不是服药日 且时刻已过 排到的是将来`() {
+        // 排出来的时刻一定在将来——过去时刻的闹钟会立刻触发。
+        val tuesday = LocalDateTime.of(2026, 11, 3, 9, 0)
+        val millis = ReminderScheduler.computeNextTrigger("08:00", null, tuesday, weekly(3))!!
+
+        assertTrue(millis > tuesday.atZone(zone).toInstant().toEpochMilli())
+    }
+
+    @Test
+    fun `开始日在未来时仍然排得上闹钟`() {
+        // ⚠️ **这条最重要**：逐日扫的实现扫不到就返回 null，
+        // 而 null 在重排里的含义是「这条计划排不了」→ 撤闹钟 + 删状态 →
+        // **而且没有任何定时器会再把它排上** → 这条计划永远不响。
+        val rule = RepeatRule(startDate = "2027-12-09")
+        val next = at("08:00", null, wednesday, rule)
+
+        assertEquals(LocalDateTime.of(2027, 12, 9, 8, 0), next)
+    }
+
+    @Test
+    fun `开始日在未来时 相位按开始日对齐`() {
+        // 每 2 天一次、锚点 2027-12-09 → 下一个服药日就是锚点那天。
+        val rule = RepeatRule(
+            type = RepeatType.INTERVAL,
+            intervalDays = 2,
+            startDate = "2027-12-09",
+        )
+        assertEquals(LocalDateTime.of(2027, 12, 9, 8, 0), at("08:00", null, wednesday, rule))
+    }
+
+    @Test
+    fun `结束日已过就排不了`() {
+        // 计划已过期 → 撤闹钟、不再响。
+        val rule = RepeatRule(endDate = "2026-11-01")
+        assertNull(at("08:00", null, wednesday, rule))
+    }
+
+    @Test
+    fun `结束日当天还是要排`() {
+        val rule = RepeatRule(endDate = "2026-11-04")
+        assertEquals(
+            LocalDateTime.of(2026, 11, 4, 8, 0),
+            at("08:00", null, wednesday, rule),
+        )
+    }
+
+    @Test
+    fun `每周规则 落在当前这一分钟里仍算今天`() {
+        // 今天（周三）是服药日，08:00:30 打开 → 08:00 那一顿还是今天的，
+        // 别推到下周五。
+        val now = LocalDateTime.of(2026, 11, 4, 8, 0, 30)
+        val next = at("08:00", null, now, weekly(1, 3, 5))
+
+        assertEquals(LocalDateTime.of(2026, 11, 4, 8, 1, 0), next)
+    }
+
+    @Test
+    fun `非法时间在重复规则下也排不了`() {
+        assertNull(at("乱写", null, wednesday, weekly(1, 3, 5)))
+        assertNull(at("", null, wednesday, weekly(1, 3, 5)))
+    }
+
+    @Test
+    fun `每天是重复规则的特例 行为不变`() {
+        // 「每天」必须与加重复规则之前**完全一样**。
+        assertEquals(
+            LocalDateTime.of(2026, 11, 4, 8, 0),
+            at("08:00", null, wednesday, RepeatRule()),
+        )
+        assertEquals(
+            LocalDateTime.of(2026, 11, 5, 8, 0),
+            at("08:00", "2026-11-04", wednesday, RepeatRule()),
+        )
+    }
+
+    @Test
+    fun `每 N 天一次 按锚点算下一个服药日`() {
+        // 锚点 2026-11-04、每 2 天 → 下一个服药日是 11-06。
+        val rule = RepeatRule(
+            type = RepeatType.INTERVAL,
+            intervalDays = 2,
+            startDate = "2026-11-04",
+        )
+        assertEquals(
+            LocalDateTime.of(2026, 11, 6, 8, 0),
+            at("08:00", "2026-11-04", wednesday, rule),
+        )
+    }
+
+    // ---------- 规则指纹：改了规则就得重排 ----------
+
+    @Test
+    fun `规则指纹变了就按新算的排`() {
+        // 已排的是明天 08:00，但新规则算出的是下周五 → 保留旧的就会**在非服药日响**。
+        val entry = AlarmStateEntry(
+            scheduledTime = "08:00",
+            nextTriggerAt = nowMillis + 60_000,
+            repeatKey = weekly(1, 3, 5).key(),
+        )
+        val candidate = LocalDateTime.of(2026, 11, 6, 8, 0)
+            .atZone(zone).toInstant().toEpochMilli()
+
+        assertEquals(
+            candidate,
+            ReminderScheduler.resolveTrigger(
+                entry = entry,
+                planTime = "08:00",
+                candidate = candidate,
+                nowMillis = nowMillis,
+                handledToday = false,
+                repeatKey = weekly(1, 3).key(),
+            ),
+        )
+    }
+
+    @Test
+    fun `改了结束日期必须换掉已排的闹钟`() {
+        // ⚠️ **结束日不进 key 会有真后果**：用户把结束日期从 12-31 改成 11-30 →
+        // key 相同 → 认为「规则没变」→ 保留已排的闹钟 → **已过期的计划还在响**。
+        val oldRule = weekly(1, 3, 5).copy(endDate = "2026-12-31")
+        val newRule = weekly(1, 3, 5).copy(endDate = "2026-11-30")
+        val entry = AlarmStateEntry(
+            scheduledTime = "08:00",
+            nextTriggerAt = nowMillis + 60_000,
+            repeatKey = oldRule.key(),
+        )
+        val candidate = LocalDateTime.of(2026, 11, 30, 8, 0)
+            .atZone(zone).toInstant().toEpochMilli()
+
+        assertEquals(
+            candidate,
+            ReminderScheduler.resolveTrigger(
+                entry = entry,
+                planTime = "08:00",
+                candidate = candidate,
+                nowMillis = nowMillis,
+                handledToday = false,
+                repeatKey = newRule.key(),
+            ),
+        )
+    }
+
+    @Test
+    fun `规则没变就保持已排的闹钟 不往后推`() {
+        val rule = weekly(1, 3, 5)
+        val entry = AlarmStateEntry(
+            scheduledTime = "08:00",
+            nextTriggerAt = nowMillis + 60_000,
+            repeatKey = rule.key(),
+        )
+        assertEquals(
+            nowMillis + 60_000,
+            ReminderScheduler.resolveTrigger(
+                entry = entry,
+                planTime = "08:00",
+                candidate = nowMillis + 600_000,
+                nowMillis = nowMillis,
+                handledToday = false,
+                repeatKey = rule.key(),
+            ),
+        )
+    }
+
+    @Test
+    fun `升级前的老状态 没有指纹就重排一次`() {
+        // 老状态读出来 repeatKey = ""，与任何计划都不相等 → 判成「规则变了」→ 重排。
+        val entry = AlarmStateEntry(scheduledTime = "08:00", nextTriggerAt = nowMillis + 60_000)
+        assertEquals(
+            nowMillis + 600_000,
+            ReminderScheduler.resolveTrigger(
+                entry = entry,
+                planTime = "08:00",
+                candidate = nowMillis + 600_000,
+                nowMillis = nowMillis,
+                handledToday = false,
+                repeatKey = RepeatRule().key(),
+            ),
+        )
+    }
+
+    @Test
+    fun `指纹必须带上开始日与结束日`() {
+        // 漏了首尾日期：用户改了边界就看不出规则变了 → 已过期的计划还在响。
+        val base = weekly(1, 3, 5)
+        assertTrue(base.key() != base.copy(startDate = "2026-11-04").key())
+        assertTrue(base.key() != base.copy(endDate = "2026-12-05").key())
+    }
+
+    // ---------- 响完之后续排 ----------
+
+    private fun snapshot(repeat: RepeatRule = RepeatRule()) = PlanSnapshot(
+        localId = 1L,
+        title = "早间服药",
+        time = "08:00",
+        medicines = listOf("A类药物 × 1"),
+        repeat = repeat,
+    )
+
+    @Test
+    fun `响完之后排到下一个服药日`() {
+        val outcome = ReminderScheduler.computeHandled(
+            plan = snapshot(weekly(1, 3, 5)),
+            previous = null,
+            now = wednesday,
+        )
+
+        assertEquals(
+            LocalDateTime.of(2026, 11, 6, 8, 0),
+            java.time.Instant.ofEpochMilli(outcome.triggerAt!!).atZone(zone).toLocalDateTime(),
+        )
+    }
+
+    @Test
+    fun `响完之后状态里必须记住规则指纹`() {
+        // ⚠️ 漏了的话「绝不把已有闹钟往后推」的保护网对响过铃的计划**永久失效**：
+        // 每次重排都判成「规则变了」→ 直接返回 candidate。
+        val rule = weekly(1, 3, 5)
+        val outcome = ReminderScheduler.computeHandled(
+            plan = snapshot(rule),
+            previous = null,
+            now = wednesday,
+        )
+
+        assertEquals(rule.key(), outcome.entry.repeatKey)
+    }
+
+    @Test
+    fun `响完之后状态记下今天已处理`() {
+        val outcome = ReminderScheduler.computeHandled(
+            plan = snapshot(),
+            previous = null,
+            now = wednesday,
+        )
+
+        assertEquals("2026-11-04", outcome.entry.handledDate)
+    }
+
+    @Test
+    fun `规则过期后响完不再排`() {
+        // 结束日已过 → 没有下一次 → 不排（triggerAt 为 null）。
+        val outcome = ReminderScheduler.computeHandled(
+            plan = snapshot(RepeatRule(endDate = "2026-11-01")),
+            previous = null,
+            now = wednesday,
+        )
+
+        assertNull(outcome.triggerAt)
+    }
+
+    @Test
+    fun `规则过期后响完保留原来的时刻 不抹成 0`() {
+        val outcome = ReminderScheduler.computeHandled(
+            plan = snapshot(RepeatRule(endDate = "2026-11-01")),
+            previous = AlarmStateEntry(scheduledTime = "08:00", nextTriggerAt = nowMillis),
+            now = wednesday,
+        )
+
+        assertEquals(nowMillis, outcome.entry.nextTriggerAt)
+    }
+
+    @Test
+    fun `每天的续排还是明天`() {
+        val outcome = ReminderScheduler.computeHandled(
+            plan = snapshot(),
+            previous = null,
+            now = wednesday,
+        )
+
+        assertEquals(
+            LocalDateTime.of(2026, 11, 5, 8, 0),
+            java.time.Instant.ofEpochMilli(outcome.triggerAt!!).atZone(zone).toLocalDateTime(),
         )
     }
 }

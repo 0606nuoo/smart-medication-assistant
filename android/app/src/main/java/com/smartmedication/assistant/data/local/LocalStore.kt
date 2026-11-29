@@ -88,16 +88,7 @@ class LocalStore(context: Context) : LocalDbGateway {
      * 现在不需要了：本地库自己就是最新的。
      */
     suspend fun alarmSnapshots(): List<PlanSnapshot> =
-        snapshot().plans
-            .filter { it.syncState != PlanSyncState.PENDING_DELETE }
-            .map {
-                PlanSnapshot(
-                    localId = it.localId,
-                    title = it.title,
-                    time = it.time,
-                    medicines = it.medicines.map { m -> "${m.name} × ${m.count}" },
-                )
-            }
+        toAlarmSnapshots(snapshot().plans)
 
     /**
      * 解析本地库。
@@ -167,3 +158,25 @@ class LocalStore(context: Context) : LocalDbGateway {
         fun encode(db: LocalDb): String = json.encodeToString(db)
     }
 }
+
+/**
+ * 本地计划 → 排闹钟用的快照。
+ *
+ * 抽成顶层函数是为了**能在 JVM 单测里直接验**（`LocalStore` 底下要
+ * DataStore 与 Android Context，单测里起不来）。
+ *
+ * ⚠️ **重复规则必须带上**：排的是「下一个服药日」，不是固定明天。
+ * 漏了它，每周的计划会**天天响**。
+ */
+internal fun toAlarmSnapshots(plans: List<LocalPlanEntity>): List<PlanSnapshot> =
+    plans
+        .filter { it.syncState != PlanSyncState.PENDING_DELETE }
+        .map {
+            PlanSnapshot(
+                localId = it.localId,
+                title = it.title,
+                time = it.time,
+                medicines = it.medicines.map { m -> "${m.name} × ${m.count}" },
+                repeat = it.repeat,
+            )
+        }

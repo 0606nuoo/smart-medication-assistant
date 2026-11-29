@@ -8,6 +8,7 @@ import android.os.Build
 import com.smartmedication.assistant.data.prefs.AlarmStateEntry
 import com.smartmedication.assistant.data.prefs.SettingsStore
 import com.smartmedication.assistant.domain.TimeFormat
+import com.smartmedication.assistant.domain.model.RepeatRule
 import java.time.LocalDateTime
 import java.time.LocalTime
 import java.time.ZoneId
@@ -77,7 +78,12 @@ class ReminderScheduler(
         // 2) 逐个排。
         for (plan in plans) {
             val entry = state[plan.localId]
-            val candidate = computeNextTrigger(plan.time, entry?.handledDate, now)
+            val candidate = computeNextTrigger(
+                planTime = plan.time,
+                handledDate = entry?.handledDate,
+                now = now,
+                repeat = plan.repeat,
+            )
             if (candidate == null) {
                 // 时间不合法（排不了）：把可能残留的闹钟撤掉，别让它照响。
                 cancelDaily(plan.localId)
@@ -93,12 +99,14 @@ class ReminderScheduler(
                 candidate = candidate,
                 nowMillis = nowMillis,
                 handledToday = entry?.handledDate == now.toLocalDate().toString(),
+                repeatKey = plan.repeat.key(),
             )
             setAlarm(plan, triggerAt)
-            state[plan.localId] = AlarmStateEntry(
-                scheduledTime = plan.time,
+            state[plan.localId] = alarmStateEntry(
+                planTime = plan.time,
                 nextTriggerAt = triggerAt,
                 handledDate = entry?.handledDate,
+                repeat = plan.repeat,
             )
         }
 
@@ -108,28 +116,60 @@ class ReminderScheduler(
     /**
      * 标记"今天这一顿已经处理了"（响过铃，或用户已确认）。
      *
-     * 随后把每日闹钟挪到明天——**今天不再打扰**，但明天的提醒要留着。
+     * 随后把每日闹钟挪到**下一个服药日**——**今天不再打扰**，但后面的提醒要留着。
+     *
+     * ⚠️ **规则解不出来就不重排**（既不按「每天」排，也不撤掉现有的）：
+     * App 升级前排的闹钟 PendingIntent 仍然活着，extras 里没有重复规则 →
+     * 按「每天」续排会给**非服药日**排上闹钟。
+     *
+     * @param cancelPendingSnooze 是否撤掉待发的稍后提醒。默认 true：
+     *   **每日闹钟响了，就该撤掉待发的 snooze**——
+     *   否则「08:00 每日闹钟响 → 用户之前点过稍后提醒」的话，
+     *   08:05 的 snooze 还会再响一次 → **同一顿药两次通知**，
+     *   老人可能因此**吃两次药**。
+     *   排稍后提醒的流程传 false（它自己要排 snooze，见 [scheduleSnooze]）。
      */
-    suspend fun markHandledToday(plan: PlanSnapshot) {
+    suspend fun markHandledToday(plan: PlanSnapshot, cancelPendingSnooze: Boolean = true) {
         val state = store.alarmState().toMutableMap()
         val now = LocalDateTime.now()
-        val today = now.toLocalDate().toString()
-        val candidate = computeNextTrigger(plan.time, today, now)
+        val outcome = computeHandled(plan, state[plan.localId], now)
 
         cancelDaily(plan.localId)
-        if (candidate != null) {
-            setAlarm(plan, candidate)
+        if (cancelPendingSnooze) {
+            cancelSnooze(plan.localId)
         }
-        state[plan.localId] = AlarmStateEntry(
-            scheduledTime = plan.time,
-            nextTriggerAt = candidate ?: state[plan.localId]?.nextTriggerAt ?: 0L,
-            handledDate = today,
-        )
+        if (outcome.triggerAt != null) {
+            setAlarm(plan, outcome.triggerAt)
+        }
+        state[plan.localId] = outcome.entry
         store.saveAlarmState(state)
     }
 
-    /** 排一次性的"稍后提醒"。 */
-    fun scheduleSnooze(plan: PlanSnapshot, triggerAtMillis: Long) {
+    /**
+     * 排一次性的"稍后提醒"。
+     *
+     * ⚠️ **稍后提醒顶替这一顿的每日闹钟**：
+     *
+     * 不撤每日闹钟的话，用户 07:55 点「10 分钟后提醒」→ 08:00 每日闹钟响 →
+     * 08:05 snooze 又响 → **同一顿药两次通知**——老人可能因此**吃两次药**。
+     *
+     * 但**不能只是撤掉**：撤了就得有人把下一个服药日的闹钟排回来，
+     * 否则这条计划会静默到「下一次重排」为止——
+     * 而下一次重排可能永远不来（用户不再打开 App 的话）。
+     * [markHandledToday] 做的正是这件事：撤掉今天这一顿、排到下一个服药日。
+     *
+     * ⚠️ **撤每日闹钟与排稍后提醒互不干扰**：两个 PendingIntent 的
+     * requestCode 相同但 **action 不同**（见 [snoozePendingIntent] 的注释），
+     * 撤每日闹钟碰不到稍后提醒。
+     * 真正要当心的是 [markHandledToday] 里的 `cancelSnooze`——
+     * 它要是排在排稍后提醒**之后**，刚排好的 snooze 就被自己撤掉了。
+     * 所以这里显式传 `cancelPendingSnooze = false`，**不靠调用顺序兜底**。
+     */
+    suspend fun scheduleSnooze(plan: PlanSnapshot, triggerAtMillis: Long) {
+        // 稍后提醒**顶替**这一顿的每日闹钟：撤掉今天这一顿，
+        // 把下一个服药日的闹钟排回来（cancelPendingSnooze = false：
+        // 下面的 snooze 还没排，别把自己撤了）。
+        markHandledToday(plan, cancelPendingSnooze = false)
         setSnoozeAlarm(plan, triggerAtMillis)
     }
 
@@ -184,13 +224,20 @@ class ReminderScheduler(
     // 所以取消时不必再带上计划内容。
 
     private fun dailyPendingIntent(plan: PlanSnapshot): PendingIntent =
-        dailyPendingIntent(plan.localId, plan.title, plan.time, plan.medicines)
+        dailyPendingIntent(
+            planLocalId = plan.localId,
+            title = plan.title,
+            time = plan.time,
+            medicines = plan.medicines,
+            repeatKey = plan.repeat.key(),
+        )
 
     private fun dailyPendingIntent(
         planLocalId: Long,
         title: String = "",
         time: String = "",
         medicines: List<String> = emptyList(),
+        repeatKey: String = "",
     ): PendingIntent {
         val intent = Intent(appContext, ReminderReceiver::class.java).apply {
             action = ACTION_DAILY
@@ -198,6 +245,9 @@ class ReminderScheduler(
             putExtra(AlarmContracts.EXTRA_PLAN_TITLE, title)
             putExtra(AlarmContracts.EXTRA_PLAN_TIME, time)
             putExtra(AlarmContracts.EXTRA_PLAN_MEDICINES, medicines.toTypedArray())
+            // 重复规则跟着 PendingIntent 走：闹钟链路里**没有网络**，
+            // 响完要挪到「下一个服药日」全靠这个指纹。
+            putExtra(AlarmContracts.EXTRA_REPEAT_KEY, repeatKey)
         }
         return PendingIntent.getBroadcast(
             appContext,
@@ -208,13 +258,20 @@ class ReminderScheduler(
     }
 
     private fun snoozePendingIntent(plan: PlanSnapshot): PendingIntent =
-        snoozePendingIntent(plan.localId, plan.title, plan.time, plan.medicines)
+        snoozePendingIntent(
+            planLocalId = plan.localId,
+            title = plan.title,
+            time = plan.time,
+            medicines = plan.medicines,
+            repeatKey = plan.repeat.key(),
+        )
 
     private fun snoozePendingIntent(
         planLocalId: Long,
         title: String = "",
         time: String = "",
         medicines: List<String> = emptyList(),
+        repeatKey: String = "",
     ): PendingIntent {
         val intent = Intent(appContext, ReminderReceiver::class.java).apply {
             action = ACTION_SNOOZE
@@ -222,6 +279,7 @@ class ReminderScheduler(
             putExtra(AlarmContracts.EXTRA_PLAN_TITLE, title)
             putExtra(AlarmContracts.EXTRA_PLAN_TIME, time)
             putExtra(AlarmContracts.EXTRA_PLAN_MEDICINES, medicines.toTypedArray())
+            putExtra(AlarmContracts.EXTRA_REPEAT_KEY, repeatKey)
         }
         // 请求码与每日提醒**相同**：PendingIntent 的身份是
         // (requestCode, action, …)，action 不一样就是两个不同的 PendingIntent，
@@ -263,34 +321,139 @@ class ReminderScheduler(
         private const val INEXACT_WINDOW_MILLIS = 15 * 60 * 1000L
 
         /**
-         * 下一次触发时刻（epoch millis）。时间不合法时返回 null（排不了）。
+         * 造一条闹钟状态。
          *
-         * 规则与后端对齐：后端挑"下一顿"用的是 `row["time"] >= current_time`，
-         * **当前这一分钟仍算今天**。所以在 08:00:30 打开 App 时，
-         * 08:00 那一顿要排在本分钟内，而不是被推到明天——
-         * 否则界面显示"下一次服药 08:00"，用户却永远等不到通知。
+         * **两条写路径（[rescheduleAll] 与 [markHandledToday]）都走这里**：
+         * 写 `repeatKey` 的地方**一处都不能漏**——
+         * 漏了 [markHandledToday] 那处的话，只要闹钟响过一次，
+         * `entry.repeatKey` 就永远是 `""` → 每次重排都判成「规则变了」→
+         * 直接返回 candidate → 「绝不把已有闹钟往后推」这条保护网
+         * 对这条计划**永久失效**（而且两条路径的行为会不一致）。
+         */
+        fun alarmStateEntry(
+            planTime: String,
+            nextTriggerAt: Long,
+            handledDate: String?,
+            repeat: RepeatRule,
+        ): AlarmStateEntry = AlarmStateEntry(
+            scheduledTime = planTime,
+            nextTriggerAt = nextTriggerAt,
+            handledDate = handledDate,
+            repeatKey = repeat.key(),
+        )
+
+        /**
+         * 「今天这一顿处理过了」的续排结果。
+         *
+         * 抽成纯函数是为了**能在 JVM 单测里直接验**——
+         * 闹钟调度本身要 Android Context，单测里起不来；
+         * 但"响完之后要排到下一个服药日、状态里要记住规则指纹"
+         * 这两条正是最该被钉住的不变量。
+         */
+        data class HandledOutcome(
+            /** 要排到几点；null = 规则已过期，排不了（不该再排）。 */
+            val triggerAt: Long?,
+            /** 要写进闹钟状态表的那一条。 */
+            val entry: AlarmStateEntry,
+        )
+
+        /**
+         * 响完（或用户确认服用后）算出的续排结果。
+         *
+         * - 闹钟挪到**下一个服药日**（不是固定 +1 天）；
+         * - 规则已过期（`end_date` 过了）→ 没有下一次 → 不排；
+         * - 状态里**必须记住规则指纹**（[AlarmStateEntry.repeatKey]）。
+         */
+        fun computeHandled(
+            plan: PlanSnapshot,
+            previous: AlarmStateEntry?,
+            now: LocalDateTime,
+        ): HandledOutcome {
+            val today = now.toLocalDate().toString()
+            val candidate = computeNextTrigger(
+                planTime = plan.time,
+                handledDate = today,
+                now = now,
+                repeat = plan.repeat,
+            )
+            return HandledOutcome(
+                triggerAt = candidate,
+                entry = alarmStateEntry(
+                    planTime = plan.time,
+                    // 排不了下一次时保留原来那条的时刻，不把它抹成 0。
+                    nextTriggerAt = candidate ?: previous?.nextTriggerAt ?: 0L,
+                    handledDate = today,
+                    repeat = plan.repeat,
+                ),
+            )
+        }
+
+        /**
+         * 下一次触发时刻（epoch millis）。
+         *
+         * 排的是**下一个服药日**——按重复规则算，不是固定「明天」。
+         *
+         * ## 两条不变
+         *
+         * 1. **当前这一分钟仍算今天**（对齐后端的 `>=` 语义）。
+         *    08:00:30 打开 App，08:00 那一顿还是今天的——
+         *    否则界面显示"下一次服药 08:00"，用户却永远等不到通知。
+         * 2. **非法时间返回 null**（排不了）。
+         *
+         * ## ⚠️ 必须解析式地算，不能逐日扫
+         *
+         * 如果用「从起点逐日扫，最多 N 天」，扫不到就返回 null——
+         * 而 null 在 [rescheduleAll] 里的含义是「这条计划排不了闹钟」→
+         * **撤闹钟 + 删状态**。于是「`start_date` 在 N 天之外」的计划会被误判成过期，
+         * **而没有任何定时器会再把它排上**（重排只发生在：进程启动、计划改动、
+         * 设置开关、闹钟自己响）→ **这条计划永远不响**。
+         *
+         * [RepeatRule.nextDoseOnOrAfter] 已经是解析式的，直接用它。
+         * 它返回 null 只在「规则不可能再命中」时（结束日已过 / 每周没选星期 /
+         * 间隔不大于 0 / 结束日早于开始日）——
+         * **「还没到开始日」不是 null**（那时返回开始日本身）。
+         *
+         * @param planTime 计划时刻（`HH:mm`；不补零也认）。
+         * @param handledDate 今天这一顿是否已经处理过（`yyyy-MM-dd`）。
+         * @param now 当前时刻。
+         * @param repeat 重复规则；默认「每天」。
          */
         fun computeNextTrigger(
             planTime: String,
             handledDate: String?,
             now: LocalDateTime,
+            repeat: RepeatRule = RepeatRule(),
         ): Long? {
             val normalized = TimeFormat.normalize(planTime) ?: return null
             val time = LocalTime.parse(normalized)
             val today = now.toLocalDate()
             val todayAt = LocalDateTime.of(today, time)
 
-            val target = when {
-                // 今天这一顿已经处理过（响过或已确认）→ 明天
-                handledDate == today.toString() -> todayAt.plusDays(1)
-                // 还没到 → 今天
-                todayAt.isAfter(now) -> todayAt
-                // 落在当前这一分钟内 → 本分钟内（对齐后端的 >= 语义）
-                now.isBefore(todayAt.plusMinutes(1)) -> now.withSecond(0).plusMinutes(1)
-                // 已经过去 → 明天
-                else -> todayAt.plusDays(1)
+            // 今天这一顿已经处理过（响过 / 已确认 / 被稍后提醒顶替）→ 从明天往后找。
+            val from = if (handledDate == today.toString()) today.plusDays(1) else today
+
+            // null = **真过期**（规则不可能再命中），不是「还没到」。
+            var day = repeat.nextDoseOnOrAfter(from) ?: return null
+            var at = LocalDateTime.of(day, time)
+
+            if (day == today) {
+                // 还没到点 → 就是今天这一顿。
+                if (at.isAfter(now)) {
+                    return at.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+                }
+                // **当前这一分钟仍算今天**：08:00:30 时 08:00 那一顿排在本分钟内，
+                // 别推到明天。
+                if (now.isBefore(at.plusMinutes(1))) {
+                    return now.withSecond(0).plusMinutes(1)
+                        .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+                }
+                // 已经过去了（且不在当前这一分钟内）→ 找**下一个服药日**。
+                // ⚠️ 这一步不能省：省了就会排出一个**过去的时刻**，
+                // 系统收到一个过去的闹钟会立刻触发 → **今天这一顿又响一遍**。
+                day = repeat.nextDoseOnOrAfter(today.plusDays(1)) ?: return null
+                at = LocalDateTime.of(day, time)
             }
-            return target.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+            return at.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
         }
 
         /**
@@ -308,6 +471,12 @@ class ReminderScheduler(
          *
          * 所以：**每次都重新 set，但时刻取"已排时刻"与"新算时刻"里较早的那个。**
          * 重新 set 同一个时刻是无害的（幂等），而且能把丢失的闹钟补回来。
+         *
+         * @param repeatKey 当前计划的重复规则指纹（`RepeatRule.key()`）。
+         *   与已排的不一致 → 规则改过了 → 按新算的排（与「计划改了时间」同一待遇）。
+         *   不这样判的话，老规则排的闹钟会一直留着：
+         *   老规则排明天 08:00、新规则算出下周三 → `existing < candidate` →
+         *   保留旧的 → **明天照响，而那天根本不是服药日**。
          */
         fun resolveTrigger(
             entry: AlarmStateEntry?,
@@ -315,10 +484,15 @@ class ReminderScheduler(
             candidate: Long,
             nowMillis: Long,
             handledToday: Boolean,
+            repeatKey: String = "",
         ): Long {
             if (entry == null) return candidate
             // 计划改了时间：按新时间排。
             if (entry.scheduledTime != planTime) return candidate
+            // 重复规则改了：按新规则排。
+            // ⚠️ 老状态（升级前写的）的 repeatKey 是 ""，与任何计划都不相等 →
+            // 自然判成「规则变了」→ 重排一次。
+            if (entry.repeatKey != repeatKey) return candidate
             // 今天这一顿已经处理过：只排明天，别把今天又响一遍。
             if (handledToday) return candidate
             val existing = entry.nextTriggerAt
@@ -344,4 +518,15 @@ data class PlanSnapshot(
     val title: String,
     val time: String,
     val medicines: List<String>,
+    /**
+     * 重复规则：这条计划**不是每天都吃**。
+     *
+     * 必须跟着快照走——闹钟链路里**没有网络**，
+     * `ReminderReceiver` 只从 intent extras 还原快照，不问任何人。
+     * 响完要把闹钟挪到**下一个服药日**，而那取决于规则。
+     *
+     * 默认「每天」：老路径（升级前的 PendingIntent）解不出规则时，
+     * **不能回退成每天**——见 [ReminderReceiver] 里的处理。
+     */
+    val repeat: RepeatRule = RepeatRule(),
 )

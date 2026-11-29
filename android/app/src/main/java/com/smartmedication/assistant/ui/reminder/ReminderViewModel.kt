@@ -258,6 +258,11 @@ class ReminderViewModel(
         // 排闹钟用**本机时钟**：后端返回的 next_reminder_time 是服务端本地时间的
         // 裸字符串，按本机时区解释会差一个时区（后端 UTC + 手机 CST → 差 8 小时）。
         // 延迟是相对量，"本机 now + 延迟"最稳。
+        //
+        // ⚠️ **稍后提醒顶替这一顿的每日闹钟**：调度器在排稍后提醒时会撤掉每日闹钟，
+        // 并把下一个服药日的闹钟排回来。否则 07:55 点「10 分钟后提醒」→
+        // 08:00 每日闹钟响 → 08:05 snooze 又响 → **同一顿药两次通知**，
+        // 老人可能因此**吃两次药**。
         scheduler.scheduleSnooze(
             plan.toAlarmSnapshot(),
             System.currentTimeMillis() + minutes * 60_000L,

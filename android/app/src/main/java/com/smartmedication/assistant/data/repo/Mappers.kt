@@ -132,6 +132,12 @@ internal fun LocalPlan.toAlarmSnapshot(): PlanSnapshot = PlanSnapshot(
     title = title,
     time = time,
     medicines = medicines.map { "${it.name} × ${it.count}" },
+    // ⚠️ **必须带上 repeat**：`markHandledToday` 有**两个**调用方——
+    // `ReminderReceiver`（闹钟响了）与 `ui/verify/VerifyImageViewModel`
+    // （用户拍照核对确认服用）。两条路都走 `PlanSnapshot`，
+    // 漏了这条，**用户确认服用后的续排会按「每天」算**：
+    // 周一确认的每周计划会被排到周二。
+    repeat = repeat,
 )
 
 // ---------- 同步比对用的投影 ----------
