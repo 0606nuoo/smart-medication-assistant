@@ -18,12 +18,13 @@
 - `android/` — 原生 Android 客户端（Gradle 工程，单 module）
   - `app/src/main/java/com/smartmedication/assistant/`
     - `data/remote/` — `ApiClient`（手写 HTTP 客户端）、DTO
-    - `data/local/` — **本地库**（DataStore + JSON）：计划、记录、同步状态
+    - `data/local/` — **本地库**（DataStore + JSON）：计划（含重复规则）、记录、同步状态
     - `data/prefs/` — `SettingsStore`（闹钟状态、设置项）
     - `data/media/` — 照片压缩、参考照片仓库
     - `data/repo/` — 仓库层与 DTO→领域模型映射
     - `data/sync/` — **对账**（纯函数）+ **同步引擎**（推/拉）
-    - `domain/` — 领域模型（`domain/model/`）、状态枚举、`TimeFormat`、`TodayPlanner`（挑"下一顿"）
+    - `domain/` — 领域模型（`domain/model/`，含 `RepeatRule` 重复规则）、状态枚举、
+      `TimeFormat`、`TodayPlanner`（挑"下一顿"）
     - `alarm/` — 闹钟调度、通知、开机重建（**只读本地库，不碰网络**）
     - `ui/` — Compose 界面（每屏 = Screen + ViewModel）、Pixel 主题、共享组件、导航
     - `config/` — `ApiConfig`（后端地址与明文豁免名单）
@@ -136,6 +137,45 @@ cd android
     「服药计划不存在」）。同步引擎的顺序是「先推计划、再推记录」。
   - **`POST /plans` 不幂等**：崩溃窗口（服务端成功、remoteId 没写回）由
     `adoptMatchingRemote` 兜住——远端已有内容完全相同的计划就**认领**它，别再建一个。
+  - **`repeat` 不能进 `syncComparable()` 投影，但必须进 `sameContent`**：
+    投影（`data/repo/Mappers.kt` 的 `syncComparable()`）是给
+    「**只有本机有、远端镜像里没有**」的字段用的——比如 `photoPath`
+    （参考照片只在本机，远端压根不知道它长什么样）。
+    `repeat` 是**远端也有**的字段（后端 `plans` 表那 5 列），
+    所以它**不进投影**；但它**必须进 `sameContent`**——
+    不比它的话，**改了重复规则不会推 PUT**，远端永远不知道这条计划
+    改成每周一三五了，本地与远端从此各说各话。
+    投影与内容比对是**两件事**：投影管「哪些字段不参与比对」，
+    内容比对管「哪些字段参与漂移判定」。把远端**也有**的字段塞进投影，
+    同样会漏掉真实的改动。
+  - **认领（`adoptMatchingRemote`）不比 `repeat`，对账（`sameContent`）要比 `repeat`**：
+    这两件事语义不同，别混。
+    - **认领判的是「身份」**（标题 + 时间 + 药物清单），不是「内容」。
+      认领的用途是找回崩溃窗口里"其实已经 `POST` 成功"的那**同一条**计划。
+      把 `repeat` 拿去比 → 本地 `PENDING_CREATE` 的是「每周一三五」，
+      远端有一条标题/时间/药物完全相同但 repeat 是「每天」的 → 不认领 →
+      走 `POST` → **建出第二条同名计划** → **两条都排闹钟** →
+      **一天响两次** → 老人以为要吃两次药。
+    - **对账判的是「内容」**：内容不同就该推 `PUT` 覆盖远端，
+      repeat 变了当然算内容变了。
+    一句话：**认领不比 repeat，对账要比 repeat**。
+  - **远端 `repeat` 缺失 ≠ 每天**：老后端压根没有这个字段。
+    `RemotePlanSnapshot.repeat` 是**可空**的，null 的含义是「**不知道**」，
+    不是「每天」。`sameContent` 里 `remote.repeat == null` 时**不比**这一项——
+    把未知当成「每天」去比 → 恒判成「远端漂移」→ 转 `PENDING_UPDATE` →
+    **每 60 秒推一次 PUT，永远推不完**，「待同步」计数也永远挂着
+    （`appearance` 那个坑的同款）。
+  - **`syncComparable()` 必须统一 note/appearance 的 null 与空串**：
+    ⚠️ 这条是 2026-11-29 **修掉的既有 bug**，不是新加的规矩。
+    远端镜像里「没填」是**空串**（后端没有 null，`toCreateDto()` 推过去时
+    `appearance.orEmpty()`，回拉时远端就是 `''`），而**本地表单产出的是 null**
+    （`appearance.trim().ifBlank { null }`）。不统一的话，
+    **每一条没写外观描述的计划**都会判成漂移 → 每 60 秒推一次 PUT，
+    永远推不完，「待同步」计数永远挂着。
+    这就是 AGENTS.md 里记的「每 60 秒推一次 PUT」症状的**真正根因**——
+    上一轮补的是**映射**（远端快照要带上 `appearance`），**漏了比较**。
+    凡是把「本地可能是 null」与「远端恒是空串」的字段放在一起比，
+    都要在这层统一掉。
   - **本地库 JSON 坏了不许崩**：解析失败返回空库 + 一行日志；清库后第一次联网同步
     会把后端的计划导回来，这是镜像的天然自愈能力。
   - **`schemaVersion` 对不上也当空库**：`LocalStore.decode` 会检查版本，
@@ -178,6 +218,56 @@ cd android
     界面显示"下一次服药 08:00"，用户却永远等不到通知。
   - **绝不把已有闹钟往后推**。同一个 PendingIntent 重新 `set` 会改写触发时刻，
     等于主动取消今天还没触发的提醒。
+- **闹钟按重复规则排程，不是「每天 +1 天」**：一条计划可以不是每天都吃
+  （每周一三五 / 每 N 天），也可以有起止日期。
+  `computeNextTrigger` 排的是「**下一个服药日**」，由
+  `RepeatRule.nextDoseOnOrAfter` 算出来——**当前这一分钟仍算今天**那条规矩不变，
+  但"今天已处理"之后不再是"明天"，而是规则算出来的下一个服药日。
+  规则跟着 PendingIntent 走（`AlarmContracts.EXTRA_REPEAT_KEY`）：
+  **闹钟链路里没有网络**，`ReminderReceiver` 只从 intent extras 还原快照。
+  **解不出来时不能回退成「每天」**——那会给非服药日排上闹钟，
+  老人被无关的提醒吵醒。解不出来就**不重排**（既不按每天排，也不撤掉现有的）。
+- **`computeNextTrigger` 必须解析式算「下一个服药日」，不能逐日扫**：
+  逐日扫（"从今天起一天一天往后找，最多 N 天"）扫不到就返回 null——
+  而 null 在 `rescheduleAll` 里的含义是「**这条计划排不了闹钟**」→
+  **撤闹钟 + 删状态**。于是「`start_date` 在 N 天之外」的计划会被误判成过期，
+  **而没有任何定时器会再把它排上**（重排只发生在：进程启动、计划改动、
+  设置开关、闹钟自己响）→ **这条计划永远不响**。
+  `RepeatRule.nextDoseOnOrAfter` 是解析式的：DAILY 取下限本身、
+  WEEKLY 往后找最多 7 天、INTERVAL 用 `锚点 + ceil((下限 - 锚点) / N) * N`。
+  它返回 null 只在「规则不可能再命中」时（结束日已过 / 每周没选星期 /
+  间隔不大于 0 / 结束日早于开始日）——
+  **「还没到开始日」不是 null**（那时返回开始日本身）。
+  同理，**时刻已过时必须找下一个服药日**，否则会排出一个**过去的时刻**，
+  系统收到一个过去的闹钟会立刻触发 → **今天这一顿又响一遍**。
+- **闹钟状态要记 `repeatKey`（规则指纹，含 startDate/endDate）**：
+  `AlarmStateEntry.repeatKey` 是 `RepeatRule.key()`
+  （格式 `type|days|interval|start|end`，五段、`|` 分隔、空段 = null）。
+  它回答的是「已排的这个闹钟是按哪条规则排的」——
+  **规则改了 → 按新规则排**（与「计划改了时间」同一待遇）。
+  不这样的话：老规则排的是明天 08:00，新规则算出的是下周三 →
+  「已排的还在未来就保持它」这条保护网保留旧的 → **明天照响，
+  而那天根本不是服药日**。
+  - **指纹必须含起止日期**：漏了 endDate，用户把结束日期从 12-31 改成 11-30 →
+    指纹不变 → **已过期的计划还在响**。漏了 startDate 同理（相位变了却看不出来）。
+  - **`rescheduleAll` 与 `markHandledToday` 两处都要写**（都走
+    `ReminderScheduler.alarmStateEntry`）：漏了后者，「绝不把已有闹钟往后推」
+    这条保护网对**响过铃的计划永久失效**——只要响过一次，
+    `repeatKey` 就永远是 `""` → 每次重排都判成「规则变了」→
+    直接返回新算的时刻 → 已排好的闹钟被改写。
+  - **用 `String`，不要用 enum**：`SettingsStore` 的 Json 没开
+    `coerceInputValues`，未知枚举值会让**整张闹钟状态表** decode 失败 →
+    空表 → 所有闹钟当作「没排过」全量重排。
+- **老数据默认每天，`LocalDb.SCHEMA_VERSION` 不动**：重复规则是**带默认值的
+  新字段**（`RepeatRule()` 就是「每天」），老库读出来自然就是「每天」——
+  以前没有这个概念，语义本来就是每天。所以**不需要**涨版本号，也不需要迁移逻辑。
+  涨版本号会让 `LocalStore.decode` 把老库当坏数据丢掉
+  （那正是"读不懂结构时不能猜"那条规矩的代价）。
+- **`plan.copy(...)` 每一处都要带 repeat**：漏了就把规则**静默抹回「每天」**——
+  用户的「每周一三五」变成天天响，而且界面上看不出来（因为界面读的是同一条被抹过的数据）。
+  `RepeatRule` 的默认值是 `DAILY`，所以漏传是**编译期看不出来的静默降级**。
+  新增 `copy` 计划的地方（同步的对账、表单保存、导入远端计划、
+  `REMOTE_WINS` 的覆盖分支）都要把 repeat 带上。
 - **本地闹钟状态不是"系统里真有这个闹钟"的证据**——这条最容易踩。
   系统的闹钟表会被独立清空：重启、用户强制停止应用、应用更新、用户在系统设置里
   清掉闹钟；而 DataStore 里的 `AlarmState` 原封不动。所以**每次同步都必须重新
@@ -197,8 +287,32 @@ cd android
   排序，取第一个 `row["time"] >= current_time`；一个都没有时**回选最早的未完成计划**。
   两边都补零 → 字符串比较等价于时间比较。当前这一分钟仍算今天（08:00:30 时 08:00
   仍是"下一顿"）。
+- **`dosesOn` 两端必须逐条对齐**：客户端 `domain/model/RepeatRule.kt` 的
+  `RepeatRule.dosesOn` 与后端 `backend/main.py::doses_on` 是**同一套语义**
+  （ISO 星期 1..7、interval 按锚点算相位、过了 end_date 即过期、
+  interval_days <= 0 兜底不抛），**改一边就要改另一边**。
+  两边算得不一样，老人看到的界面就会和响的闹钟对不上——
+  界面说"今天该吃"，闹钟却排在明天；或者反过来，
+  **非服药日的早上照样响铃**，老人被无关的提醒吵醒。
+  现有的「逐条对齐后端 `get_today_plans`」是同一个道理：
+  客户端把"下一顿"算在了自己这边，两边的判定表就必须**逐条对得上**。
+  `RepeatRuleTest.kt` 里的那张表与后端 `backend/tests/test_api.py` 的重复规则用例
+  **是同一张表**——改一边就去改另一边。
 - **首页不再被网络卡住**：本地库读到即显示，网络失败只表现为「N 项待同步」的提示条，
   **不是**错误页。「没取到」≠「确实没有」的三态仍然成立（首帧是 `Loading`）。
+- **「今天不是服药日」≠「今天不用吃药」**：有重复规则的计划，
+  今天不是服药日时**今日列表里就没有它**——那是「**今天不用吃**」，
+  不是「没取到」，也不是「确实没有」。
+  所以首页不能只显示「今日无服药计划」，要**同时给出「下一次服药：周三 08:00」**
+  （`HomeData.nextDoseDate` / `nextDosePlan`）——
+  老人既要知道今天不用吃，也要知道下次是哪天。
+  只显示前半句的话，界面就在替老人断言「今天不用吃药」，
+  而这在「今天恰好是服药日但计划还没同步过来」时是一句**假事实**。
+  漏服判定同理：**今天不是服药日就不判漏服**
+  （`TodayPlanner.statusOf` 入口那道护栏 + `isMissed` 里的双保险——
+  `statusOf` 入口那道是必须的，提醒页**直接调它**，不经过 `todayEntries` 的过滤，
+  只在 `isMissed` 里加护栏的话，老人在提醒页打开一条「今天不用吃」的计划，
+  界面会显示「待确认」——那是在替老人断言"今天还没吃药"）。
 - **「待确认」（`DoseStatus.UNCONFIRMED`）是客户端本地派生的显示态**：
   过了计划时刻 + `TodayPlanner.MISSED_DOSE_GRACE_MINUTES`（60 分钟）仍没有
   「已完成」的记录 → 这一顿显示「待确认」（`unconfirmed` 在后端**仍然没有产生路径**）。
@@ -211,6 +325,18 @@ cd android
 - **稍后提醒的闹钟用本机时钟算**（`now + delayMinutes`），不要用后端返回的
   `next_reminder_time`：那是服务端本地时间的裸字符串，按本机时区解释会差一个时区
   （后端 UTC + 手机 CST → 差 8 小时）。
+- **稍后提醒是「顶替」这一顿的每日闹钟，不是「追加」一个**：
+  ⚠️ 2026-11-29 **修掉的既有 bug**：此前 07:55 点「10 分钟后提醒」→
+  08:00 每日闹钟响 → 08:05 的 snooze 又响 → **同一顿药两次通知** →
+  老人可能因此**吃两次药**。
+  - `scheduleSnooze` 现在先**撤掉今天这一顿**的每日闹钟，
+    **再把下一个服药日的闹钟排回来**——只撤不排的话，这条计划会静默到
+    "下一次重排"为止，而下一次重排可能永远不来（用户不再打开 App 的话）。
+  - 反过来，**每日闹钟响了要撤掉待发的 snooze**（`markHandledToday` 默认撤）。
+  - 两者靠 `markHandledToday(plan, cancelPendingSnooze = false)` 这个参数**显式区分**，
+    **不靠调用顺序兜底**——靠顺序的话，`markHandledToday` 里那句 `cancelSnooze`
+    排在排 snooze 之后，刚排好的 snooze 就被自己撤掉了。
+  - 两个 PendingIntent **同码、不同 action**，所以撤每日闹钟碰不到稍后提醒。
 - **通知权限没授予就发不出通知**：`NotificationHelper.showReminder` 会静默跳过，
   所以首次进入会申请 `POST_NOTIFICATIONS`，设置页里也能再开。
 - **`USE_EXACT_ALARM` 在 API 33+ 自动授予且不可撤销**，所以
@@ -335,6 +461,29 @@ cd android
   但客户端不再用 `GET /plans/today` 渲染首页（下一顿由客户端本地算），
   也不再把后端当唯一事实来源。改后端契约前先想清楚同步的对账规则
   （`data/sync/Reconciler.kt`）。
+- **2026-11-29 起契约变了**：计划多了 `repeat` 字段
+  （`type` / `days_of_week` / `interval_days` / `start_date` / `end_date`）。
+  上句「契约一个字没改」指的是**本地优先那次改造**，重复规则是后来加的——
+  客户端 DTO、契约文档与契约测试要**一起改**。
+  - **`plans` 表加了 5 列**（`repeat_type` / `repeat_days` / `repeat_interval_days` /
+    `repeat_start_date` / `repeat_end_date`）。老库靠 `PRAGMA table_info` +
+    `ALTER TABLE ADD COLUMN` 迁移：`CREATE TABLE IF NOT EXISTS` **不改已存在的表结构**，
+    缺列的话老库 `SELECT repeat_type` 直接 `sqlite3.OperationalError` → 500。
+    老行一律补成「每天」——以前没有重复规则，语义就是每天。
+  - **`repeat` 必须出现在 `GET /plans` 的每一项里**（不只是 `GET /plans/{id}`）：
+    客户端的远端快照是「列表 + 详情」合并出来的，而**详情可能取不到**（404）。
+    只有详情上有的话，客户端拿到的就是空的。
+  - **`/plans/today` 只返回今天该吃的**：`plans[]` / `unfinished_plans` / `next_plan`
+    必须用**同一份过滤后的列表**——否则 `next_plan` 会挑到一个非服药日的计划
+    （"今天不用吃药，但界面说下一顿是它"）。
+  - **校验放在 pydantic 这一层**（不合法回 422，不让它进库）：
+    星期 1..7（ISO，1=周一）、`weekly` 必须选、`interval` 的 N ≥ 2 且
+    **必须给 `start_date`**（没锚点算不出相位）、日期要格式对**且是真实存在的日期**
+    （2026-02-30 不是日期）、`end >= start`、`interval_days` 不能为 0
+    （否则取模抛 `ZeroDivisionError` → 500）。
+    星期服务端**去重并按升序**返回。
+  - **`doses_on` 是后端判定「某天要不要吃」的**唯一**入口，
+    必须与客户端 `RepeatRule.dosesOn` 逐条一致（见「客户端」那节）。
 - **首次导入或重新加载应用会触发 DB 初始化。** `main.py` 在模块顶层调用 `init_db()`，
   可创建数据库、执行迁移及回填旧记录。测试必须先用
   `unittest.mock.patch.object(database, "DB_PATH", ...)` 指向临时文件，再导入 `backend.main`；
@@ -559,6 +708,32 @@ AI 识别药物与药片核对（`POST /ai/identify` + `POST /verify-image`）�
     ——漏了映射就是每轮同步推一次 PUT 的无限循环；
     另有几条钉住「**本地有 `photoPath`、远端没有时不得判成内容不同**」
     （`syncComparable()` 投影的钉子）。
+- 重复规则这一轮（2026-11-29）新增的测试：
+  - 客户端 `domain/RepeatRuleTest.kt` — **重复规则的判定表**：
+    `dosesOn` 逐条对齐后端 `doses_on`（三种类型、起止日期、过期、
+    `interval_days <= 0` 兜底不抛）、`normalized()` 归一化、
+    `nextDoseOnOrAfter` 解析式求下一个服药日（**不逐日扫**）、
+    `key()` / `decode()` 的往返（**含起止日期**）与非法输入返回 null。
+    ⚠️ 这张表与后端 `backend/tests/test_api.py` 的重复规则用例
+    **是同一张表**——改一边就去改另一边。
+  - 客户端 `alarm/ReminderSchedulerTest.kt` — 闹钟按重复规则排程：
+    下一个服药日的计算、时刻已过时找下一个服药日（**不排过去的时刻**）、
+    `repeatKey` 变了按新规则排、`resolveTrigger` 的三条提前返回、
+    `computeHandled` 响完之后挪到下一个服药日并记住规则指纹、
+    **稍后提醒与每日闹钟不撞车**（`scheduleSnooze` 撤每日、
+    `markHandledToday` 撤 snooze）。
+  - 客户端 `data/prefs/AlarmStateCodecTest.kt` — 闹钟状态表的编解码：
+    **`repeatKey` 的往返**、老状态（`repeatKey` 为空）读出来不崩、
+    整张表的 decode 失败不牵连别的字段。
+  - 客户端 `ui/home/HomeViewModelTest.kt` — 补上**非服药日**的用例：
+    今天没有服药日时给出 `nextDoseDate` / `nextDosePlan`（下一次是哪天），
+    而不是只给一个空的今日列表。
+  - 客户端 `ui/plans/PlanFormViewModelTest.kt` — 补上重复规则的**校验**：
+    每周没选星期不让保存、间隔不在 2..365 不让保存、
+    保存时带上规则、回填已有规则。
+  - 后端 `backend/tests/test_api.py` — 重复规则的往返（三种类型）、
+    `/plans/today` 的过滤、`next_plan` 与 `plans[]` 同源、相位、过期、
+    422 各条、向后兼容（老客户端不带 `repeat`）、迁移幂等。
 - 仪器测试（`androidTest/`）需要模拟器，默认不在单元测试里跑。
 
 ## 修改前先看
@@ -566,11 +741,17 @@ AI 识别药物与药片核对（`POST /ai/identify` + `POST /verify-image`）�
 - 接口契约以 `docs/api_design.md` 为准；如果改动与之冲突，**先更新文档**，再改代码与测试。
 - **契约以实现为准**：`docs/api_design.md` 与 `backend/main.py` 现在是**对齐的**
   （2026-11-27 订正过一轮：422 的形状、`/records` 的分组结构、图片上限、
-  `delayed`/`unconfirmed` 的产生路径、鉴权与部署边界，都写进文档了）。
+  `delayed`/`unconfirmed` 的产生路径、鉴权与部署边界，都写进文档了；
+  2026-11-29 又加了重复规则 `repeat`）。
   客户端一律按实现建模。改动后端契约时，**客户端 DTO、契约文档与契约测试要一起改**。
-  两处结构性差异仍然存在，是**有意为之**，不是待修的错：
+  三处结构性差异仍然存在，是**有意为之**，不是待修的错：
   - `/plans/today` 的 `next_plan.medicines` **不带 `note`**（只有 `GET /plans/{id}` 带）；
   - `/records` **不带 `plan_id`**（客户端按名称快照反查本地计划）。
+  - `/plans/today` 的 `plans[]` **不带 `repeat`**（那里面列的全是今天该吃的，
+    重复规则对它们没有意义）；`repeat` 在 `GET /plans`、`GET /plans/{id}`
+    与 `/plans/today` 的 `next_plan` 上。
+- **改重复规则的语义时，记得两端一起改**：客户端 `RepeatRule.dosesOn` 与
+  后端 `doses_on` 是同一套判定（见「关键陷阱 → 客户端」那条）。
 - 简单新增字段：先检测 `PRAGMA table_info`，字段缺失时再 `ALTER TABLE ... ADD COLUMN`，
   不要为此复制替换整张表。修改外键等不能直接 ALTER 的结构时，才参考
   `migrate_records_for_plan_deletion`，在同一事务内复制数据、替换表、保留自增序号，

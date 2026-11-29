@@ -76,7 +76,7 @@ app/src/main/java/com/smartmedication/assistant/
 │   ├── remote/              ApiClient（手写 HTTP 客户端）与 DTO
 │   ├── repo/                仓库层与 DTO→领域模型映射
 │   └── sync/                对账（纯函数）+ 同步引擎（推/拉）
-├── domain/                  领域模型、状态枚举、TimeFormat、TodayPlanner
+├── domain/                  领域模型、状态枚举、TimeFormat、TodayPlanner、RepeatRule
 ├── di/                      手工依赖容器 AppContainer + ViewModel 工厂
 └── ui/
     ├── components/          共享组件（三态、分组卡片、大按钮、状态标签）
@@ -90,7 +90,7 @@ app/src/main/java/com/smartmedication/assistant/
 | 层 | 位置 | 不做什么 |
 |---|---|---|
 | 契约 `data/remote/` | HTTP、信封解包、DTO | 不知道界面的存在 |
-| 领域 `domain/` | 状态枚举、模型、时间、下一顿 | 不知道 HTTP 的存在 |
+| 领域 `domain/` | 状态枚举、模型、时间、下一顿、重复规则 | 不知道 HTTP 的存在 |
 | 本地库 `data/local/` | 计划与记录的**唯一事实来源** | 不碰网络 |
 | 同步 `data/sync/` | 对账（纯函数）+ 推/拉 | 不直接改界面状态 |
 | 界面 `ui/` | Screen + ViewModel | 不直接碰 HTTP 与本地文件 |
@@ -105,7 +105,8 @@ cd android
 
 JVM 单测覆盖：契约的全部失败路径（MockWebServer）、本地库 reducer 与编解码、
 对账与增量写回、"下一顿"的挑选规则、闹钟请求码与触发时刻、压缩策略、
-**同步引擎整轮跑起来**、对比度护栏。
+**同步引擎整轮跑起来**、对比度护栏、**重复规则**（判定表与后端逐条对齐、
+下一个服药日的解析式计算、闹钟按规则排程）。
 
 仪器测试覆盖：每屏的三态与交互（`ui/ScreensTest.kt`）、计划表单（`ui/plans/PlanFormScreenTest.kt`）。
 
@@ -135,3 +136,6 @@ JVM 单测覆盖：契约的全部失败路径（MockWebServer）、本地库 re
 - **日志里不许出现本地库的内容**：库里是服药计划与服药记录（健康数据）。
 - **一个存储一个主人**：`LocalStore` / `SettingsStore` 只在 `AppContainer` 里创建。
 - **闹钟是本地计划库的本地投影**：计划变了必须重排，否则"改了时间还按老时间响"。
+- **重复规则两端要逐条对齐**：客户端 `domain/model/RepeatRule.kt` 的 `dosesOn`
+  与后端 `backend/main.py::doses_on` 是同一套判定——改一边就要改另一边，
+  不然界面说的话和响的闹钟对不上。
