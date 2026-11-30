@@ -11,8 +11,19 @@
 cd <仓库根>
 python3 -m venv .venv
 .venv/bin/python -m pip install -r backend/requirements.txt
-.venv/bin/python -m uvicorn backend.main:app --reload     # http://127.0.0.1:8000
+./start-backend.sh                                       # http://127.0.0.1:8000
 ```
+
+> Windows 上用 `start-backend.cmd`（放在仓库根目录），等价于
+> `.\.venv\Scripts\python.exe -m uvicorn backend.main:app --reload`。
+>
+> 这两个脚本**只启动，不装环境**：`.venv` 或依赖缺失时，它们会把该敲的
+> 安装命令原样打出来再退出；端口已被占用时也会给一句人话，而不是裸的
+> `Address already in use`。
+
+> **模拟器/真机连本机后端**：用仓库根目录的 `./connect-device.sh`
+> （建 `adb reverse` 隧道 + 报告 APK 里烧的地址）。隧道**不跨模拟器
+> 重启存活**，每次重启模拟器后都要重跑它。
 
 > `backend/requirements.txt` 里的 **`python-multipart` 是硬依赖**——
 > 不只是 `UploadFile` 要它，`starlette.request.form()` 本身也要。

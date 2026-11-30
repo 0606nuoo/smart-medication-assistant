@@ -40,19 +40,33 @@ Compose 界面 ─ ViewModel ─ Repository ─┬─ LocalStore（DataStore） 
 # 1) 后端
 python3 -m venv .venv
 .venv/bin/python -m pip install -r backend/requirements.txt
-.venv/bin/python -m uvicorn backend.main:app --reload     # http://127.0.0.1:8000
+./start-backend.sh                                       # http://127.0.0.1:8000
+# Windows：start-backend.cmd
 
-# 2) 客户端
+# 2) 客户端（模拟器/真机）
 cd android
-./gradlew :app:assembleDebug
+./gradlew :app:assembleDebug -Psma.apiBaseUrl=http://127.0.0.1:8000
 adb install -r app/build/outputs/apk/debug/app-debug.apk
+
+# 3) 每次开完模拟器，接上后端
+./connect-device.sh
 ```
+
+> `start-backend.sh`（Windows 用 `start-backend.cmd`）是**一键拉起**：
+> 环境齐了就直接起后端，`.venv` 或依赖缺失时会把该敲的安装命令原样打出来。
+> 装完依赖后不必再记 uvicorn 命令，一条 `./start-backend.sh` 就够了。
 
 > `backend/requirements.txt` 里的 **`python-multipart` 是硬依赖**——
 > `starlette.request.form()` 本身也要它。漏装它，AI 的两个端点会直接 500。
 
-模拟器访问宿主后端用 `http://10.0.2.2:8000`（默认值）。真机用
-`adb reverse tcp:8000 tcp:8000` 并以 `-Psma.apiBaseUrl=http://127.0.0.1:8000` 构建。
+**模拟器/真机怎么连上后端**：后端地址是**构建期**烧进 APK 的，
+而 `adb reverse` 隧道**不跨模拟器重启存活**——所以每次重启模拟器后
+都要重跑一次 `./connect-device.sh`。装 APK 时用
+`-Psma.apiBaseUrl=http://127.0.0.1:8000`，让它指向隧道的另一端。
+
+> ⚠️ 默认的 `http://10.0.2.2:8000` 在**部分机器上 TCP 不通**
+> （本机就是：ufw 开着，模拟器直连宿主别名的 TCP 被静默丢弃，
+> 表现为 ICMP 正常但连接超时）。这种机器上必须走 `adb reverse`。
 
 详见 [`AGENTS.md`](AGENTS.md) 的「开发命令」与「本机环境注意事项」。
 

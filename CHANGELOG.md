@@ -8,6 +8,20 @@
 
 ### 新增
 
+- **一键拉起后端**（仓库根目录的 `start-backend.sh` / `start-backend.cmd`）：
+  一条命令把后端跑起来，不必再记 `uvicorn backend.main:app --reload`。
+  - 自己切到仓库根（`backend.main:app` 是包路径导入，cwd 不对就
+    `ModuleNotFoundError`），找 `.venv` 里的解释器；
+  - **只启动，不装环境**：`.venv` 或依赖（`fastapi` / `uvicorn` /
+    `python-multipart`）缺失时，把该敲的安装命令原样打出来再退出；
+  - 端口被占用时给一句人话，而不是裸的 `Address already in use`
+    （uvicorn 本身没有端口回退，端口被占时直接 `Errno 98` 退出）；
+  - 参数可临时覆盖：`./start-backend.sh --host 0.0.0.0 --port 9000`
+    （真机联调需要 `0.0.0.0`）。
+- **模拟器/真机连接脚本**（仓库根目录的 `connect-device.sh`）：
+  一条命令把设备接到本机后端——建 `adb reverse` 隧道，并报告 APK 里
+  烧的后端地址（构建期定的，隧道救不了旧包），不对时给出重装命令。
+  隧道**不跨模拟器重启存活**，每次重启模拟器后都要重跑。
 - **客户端会看有没有网**（`data/net/NetworkMonitor.kt`）：提醒页的「已服用」
   要靠它决定是进拍照核对页还是断网直接确认。
   判据用 `NET_CAPABILITY_INTERNET` 而不是 `VALIDATED`——

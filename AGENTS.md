@@ -67,8 +67,21 @@ starlette 的 `request.form()` 本身也要它，不只是 `UploadFile`。
 启动后端开发服务器：
 
 ```bash
-.venv/bin/python -m uvicorn backend.main:app --reload
+./start-backend.sh
 # 监听 http://127.0.0.1:8000，文档在 /docs
+```
+
+仓库根目录的 `start-backend.sh`（Windows 用 `start-backend.cmd`）是**一键拉起**：
+它自己切到仓库根（`backend.main:app` 是包路径导入，cwd 不对就
+`ModuleNotFoundError`），找 `.venv` 里的解释器，查依赖（`fastapi` /
+`uvicorn` / `python-multipart`，后者是硬依赖），预检端口占用，
+然后 `exec` uvicorn。**只启动，不装环境**——venv 或依赖缺失时它把该敲的
+安装命令原样打出来再退出。
+
+等价的原始命令（脚本内部就是这么调的）：
+
+```bash
+.venv/bin/python -m uvicorn backend.main:app --reload
 ```
 
 运行测试（现有测试使用标准库 `unittest`，继续使用该运行方式，不引入 pytest）：
@@ -77,7 +90,8 @@ starlette 的 `request.form()` 本身也要它，不只是 `UploadFile`。
 .venv/bin/python -m unittest backend.tests.test_api -v
 ```
 
-Windows PowerShell 下，如果使用已有 `.venv` 但尚未激活，可直接指定解释器，避免误用全局 Python：
+Windows PowerShell 下，如果使用已有 `.venv` 但尚未激活，可直接指定解释器，避免误用全局 Python
+（或者直接跑仓库根目录的 `start-backend.cmd`，它做的事与此相同）：
 
 ```powershell
 .\.venv\Scripts\python.exe -m uvicorn backend.main:app --reload
@@ -677,7 +691,12 @@ AI 识别药物与药片核对（`POST /ai/identify` + `POST /verify-image`）�
 
 - **模拟器到宿主机的 TCP 在本机是断的。** `10.0.2.2` 的 **ICMP 正常、TCP 被丢弃**
   （表现为 `SocketTimeoutException: failed to connect to /10.0.2.2 (port 8000)`）。
-  解法是走 `adb reverse` 隧道，完全绕开模拟器的网络栈：
+  **模拟器直连也一样断**——不只是真机。根因是本机 **ufw 是 active 的**，
+  模拟器直连宿主别名的 TCP 被静默丢弃（ufw 默认 DROP 而非 REJECT，
+  所以表现为超时而不是「连接被拒绝」）。
+  ⚠️ **这跟后端绑在哪个地址无关**：实测后端改绑 `0.0.0.0` 后，
+  模拟器连 `10.0.2.2:8000` 依然完全不通（连 SYN 都没建起来）。
+  解法是走 `adb reverse` 隧道——它走 adbd 通道，不受 ufw 的 INPUT 规则影响：
 
   ```bash
   ~/Android/Sdk/platform-tools/adb reverse tcp:8000 tcp:8000
@@ -685,6 +704,15 @@ AI 识别药物与药片核对（`POST /ai/identify` + `POST /verify-image`）�
   ```
 
   `127.0.0.1` 在明文豁免名单里，所以这条路径是被护栏测试允许的。
+  仓库根目录的 `./connect-device.sh` 把「建隧道 + 报告 APK 里烧的地址」打包了。
+- ⚠️ **`adb reverse` 隧道不跨模拟器重启存活**——每次重启模拟器后
+  `adb reverse --list` 就是空的，必须重跑 `adb reverse`（或 `./connect-device.sh`）。
+  调试时最容易踩的坑是「隧道建好了但忘了重装 APK」：
+  **后端地址是构建期烧进 APK 的**（`BuildConfig.API_BASE_URL`），
+  隧道只开在设备的 `127.0.0.1` 上，**救不了烧着 `10.0.2.2` 的旧包**。
+  排查顺序：先看 `adb reverse --list` 有没有隧道 → 再看
+  `dumpsys package com.smartmedication.assistant | grep lastUpdateTime`
+  与本地 APK 的构建时间对不对得上 → 最后才看 logcat。
 - **Android SDK 环境变量是空的**，`sdkmanager`/`adb`/`emulator` 都不在 PATH 上；
   必须用绝对路径（`~/Android/Sdk/platform-tools/adb`），或靠 `local.properties` 的 `sdk.dir`。
   **没有 cmdline-tools**，所以装不了新 SDK 包。已装：platform `android-36`、`android-37.0`
@@ -692,6 +720,8 @@ AI 识别药物与药片核对（`POST /ai/identify` + `POST /verify-image`）�
 - **模拟器**：`~/Android/Sdk/emulator/emulator -avd Medium_Phone_API_37.0 -no-window`
   （KVM 可用，`/dev/kvm` 存在）。真机联调用 `adb reverse` + `127.0.0.1`；
   后端要 `--host 0.0.0.0` 才能被 LAN 直连。
+  ⚠️ **模拟器进程会被后台任务回收**：用 `setsid nohup ... &` 拉起才能活过
+  会话结束，否则 `adb devices` 会突然变成空。
 - **`pip install` 在 PEP 668 系统上会被拒**（系统 Python 标记为
   `externally-managed-environment`），必须用虚拟环境（见「开发命令」）。
 - **`~/.gradle/caches` 可能是空的**，第一次构建要现下载全部 AGP/Kotlin/AndroidX 依赖，
