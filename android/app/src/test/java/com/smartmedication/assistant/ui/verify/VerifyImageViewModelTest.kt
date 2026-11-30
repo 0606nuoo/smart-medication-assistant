@@ -1,12 +1,12 @@
 package com.smartmedication.assistant.ui.verify
 
 import android.net.Uri
-import com.smartmedication.assistant.alarm.PlanSnapshot
 import com.smartmedication.assistant.data.media.CompressedImage
 import com.smartmedication.assistant.data.media.MedicinePhotoStore
 import com.smartmedication.assistant.data.media.PhotoBytesReader
 import com.smartmedication.assistant.data.remote.ApiClient
 import com.smartmedication.assistant.data.repo.VerifyRepository
+import com.smartmedication.assistant.data.repo.confirmDose
 import com.smartmedication.assistant.domain.model.DetectedMedicine
 import com.smartmedication.assistant.domain.model.LocalMedicine
 import com.smartmedication.assistant.domain.model.LocalPlan
@@ -140,8 +140,9 @@ class VerifyImageViewModelTest {
 
         assertEquals(1, completer.confirmCalls)
         assertTrue("核对过就该记成已核对", completer.lastVerified)
-        // 三件事必须一起做：写记录、撤稍后提醒、标记今天已处理。
-        // 漏了第三件 → 今天的这一顿没被标记处理 → 闹钟明天再响。
+        // 四件事必须一起做：写记录、撤通知、撤稍后提醒、标记今天已处理。
+        // 漏了标记已处理 → 今天的这一顿没被标记处理 → 闹钟明天再响。
+        assertEquals(1, completer.dismissCalls)
         assertEquals(1, completer.cancelSnoozeCalls)
         assertEquals(1, completer.markHandledCalls)
         assertTrue("写完了要发「完成」信号，界面才退回提醒页", vm.completed.value)
@@ -297,23 +298,27 @@ class VerifyImageViewModelTest {
 
     // ---------- 假实现 ----------
 
+    /**
+     * 假实现**照着生产的 `AppMedicationCompleter` 摆**：那边也是调 [confirmDose]，
+     * 这里照抄一遍，于是「核对通过 → 四步收尾都做了」这条断言仍然有效。
+     * 顺序本身由 `DoseConfirmationTest` 钉住。
+     */
     private class FakeMedicationCompleter : MedicationCompleter {
         var confirmCalls = 0
         var lastVerified: Boolean = false
+        var dismissCalls = 0
         var cancelSnoozeCalls = 0
         var markHandledCalls = 0
 
-        override suspend fun confirm(plan: LocalPlan, verified: Boolean) {
+        override suspend fun confirmTaken(plan: LocalPlan, verified: Boolean) {
             confirmCalls++
             lastVerified = verified
-        }
-
-        override fun cancelSnooze(planLocalId: Long) {
-            cancelSnoozeCalls++
-        }
-
-        override suspend fun markHandledToday(plan: PlanSnapshot) {
-            markHandledCalls++
+            confirmDose(
+                writeRecord = {},
+                dismissNotification = { dismissCalls++ },
+                cancelSnoozeAlarm = { cancelSnoozeCalls++ },
+                markHandledToday = { markHandledCalls++ },
+            )
         }
     }
 

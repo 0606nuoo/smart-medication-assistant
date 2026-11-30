@@ -4,14 +4,12 @@ import android.net.Uri
 import androidx.annotation.VisibleForTesting
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.smartmedication.assistant.alarm.PlanSnapshot
 import com.smartmedication.assistant.data.media.CompressedImage
 import com.smartmedication.assistant.data.media.ImageCompressor
 import com.smartmedication.assistant.data.media.MedicinePhotoStore
 import com.smartmedication.assistant.data.media.PhotoBytesReader
 import com.smartmedication.assistant.data.remote.ApiException
 import com.smartmedication.assistant.data.repo.VerifyRepository
-import com.smartmedication.assistant.data.repo.toAlarmSnapshot
 import com.smartmedication.assistant.domain.model.LocalPlan
 import com.smartmedication.assistant.domain.model.VerifyResult
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -45,24 +43,24 @@ sealed interface VerifyPhase {
 }
 
 /**
- * 「完成服用」要做的三件事。
+ * 「完成服用」要做的事——**一个**方法，顺序在里面定死。
  *
- * 抽成接口是为了能在 JVM 单测里换掉——真的那两个（记录仓库与闹钟调度器）
+ * 抽成接口是为了能在 JVM 单测里换掉——真的那个（记录仓库、闹钟调度器、通知）
  * 底下都要 Android Context，单测里起不来。
  *
- * ⚠️ **三件事必须一起做**：写记录、撤稍后提醒、标记今天已处理。
- * 漏了第三件 → 今天的这一顿没被标记处理 → **闹钟明天再响**，
+ * ⚠️ **顺序不能乱**：写记录 → 撤通知 → 撤稍后提醒 → 标记今天已处理。
+ * 顺序由 [com.smartmedication.assistant.data.repo.confirmDose] 统一执行，
+ * 提醒页的「已服用」与核对页的「完成服用」走的是同一套——
+ * 漏了标记已处理 → 今天的这一顿没被标记处理 → **闹钟明天再响**，
  * 已经吃过的药还会再提醒一遍。
  */
 interface MedicationCompleter {
-    /** 写服药记录。[verified] 如实记：核对过就是 true，走了例外入口就是 false。 */
-    suspend fun confirm(plan: LocalPlan, verified: Boolean)
-
-    /** 撤掉稍后提醒的闹钟。 */
-    fun cancelSnooze(planLocalId: Long)
-
-    /** 标记今天这一顿已处理（每日闹钟挪到明天）。 */
-    suspend fun markHandledToday(plan: PlanSnapshot)
+    /**
+     * 写服药记录 + 收尾。
+     *
+     * [verified] **如实记**：核对过就是 true，走了例外入口就是 false。
+     */
+    suspend fun confirmTaken(plan: LocalPlan, verified: Boolean)
 }
 
 /**
@@ -83,7 +81,7 @@ class VerifyImageViewModel(
     private val planProvider: suspend (Long) -> LocalPlan?,
     private val verifyRepository: VerifyRepository,
     private val photoReader: PhotoBytesReader,
-    /** 写记录 + 收尾闹钟。 */
+    /** 写记录 + 收尾（撤通知、撤稍后提醒、标记今天已处理）。 */
     private val completer: MedicationCompleter,
     /** 参考照片的文件仓库（只在本机）。 */
     private val photoStore: MedicinePhotoStore,
@@ -93,7 +91,7 @@ class VerifyImageViewModel(
      * ⚠️ **这是测试缝**：JVM 单测里 `android.graphics` 是桩，
      * 压图会抛 "not mocked"——断网链路根本走不到「上传」那一步，
      * 测的就不是断网而是桩了。测试注入一个「原样透传」的压缩器，
-     * 链路其余部分（上传、失败收敛、例外入口、收尾三步）**全都是真的**。
+     * 链路其余部分（上传、失败收敛、例外入口、收尾四步）**全都是真的**。
      */
     private val photoCompressor: suspend (ByteArray) -> CompressedImage =
         { bytes -> ImageCompressor.compress(bytes) },
@@ -286,18 +284,11 @@ class VerifyImageViewModel(
     /**
      * 写记录 + 收尾。
      *
-     * ⚠️ **三件事必须一起做**（原来它们在提醒页的「已服用」里）：
-     * 1. 写服药记录（`verified` 如实记）；
-     * 2. 撤掉稍后提醒的闹钟；
-     * 3. 标记今天这一顿已处理（每日闹钟挪到明天）。
-     *
-     * **漏了第 3 步会导致今天的这一顿没被标记处理 → 闹钟明天再响**——
-     * 已经吃过的药还会再提醒一遍。
+     * 四步的顺序在 [com.smartmedication.assistant.data.repo.confirmDose] 里定死，
+     * 这里**只管调**——别在这儿自己拼顺序（提醒页的「已服用」也走那一个函数）。
      */
     private suspend fun finish(plan: LocalPlan, verified: Boolean) {
-        completer.confirm(plan, verified)
-        completer.cancelSnooze(plan.localId)
-        completer.markHandledToday(plan.toAlarmSnapshot())
+        completer.confirmTaken(plan, verified)
         _completed.value = true
     }
 }

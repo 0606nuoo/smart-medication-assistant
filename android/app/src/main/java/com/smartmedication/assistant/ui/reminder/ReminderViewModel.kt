@@ -69,7 +69,7 @@ sealed interface ActionState {
  */
 class ReminderViewModel(
     private val planRepository: PlanFormRepository,
-    /** 写记录 + 动闹钟 + 撤通知：真实现要 Context，JVM 里换掉它。 */
+    /** 写记录 + 撤通知 + 动闹钟：真实现要 Context，JVM 里换掉它。 */
     private val doseActions: DoseActions,
     /** 现在有没有网：决定「已服用」是进核对页还是直接确认。 */
     private val networkMonitor: NetworkMonitor,

@@ -373,7 +373,12 @@ cd android
 - **通知要主动撤**：`setAutoCancel(true)` 只在**用户点了通知**时生效——
   从首页进提醒页、或直接确认了服用，通知还挂在通知栏里。
   确认服用（两条路都算）后要 `NotificationHelper.cancelReminder(context, planLocalId)`
-  把它撤掉；通知 id 就是 `planLocalId.toInt()`。
+  把它撤掉。
+- **「确认服用」的四步顺序只写一次**（`data/repo/DoseConfirmation.kt` 的 `confirmDose`）：
+  写记录 → 撤通知 → 撤稍后提醒 → 标记今天已处理。
+  提醒页（`DoseActions`）与拍照核对页（`MedicationCompleter`）走的是**同一个函数**——
+  两边各排各的顺序，早晚有一边会漏一步（少标记已处理 → 闹钟明天再响）。
+  顺序由 `DoseConfirmationTest` 钉住；「撤通知」是**必填参数**，忘了传就编译不过。
 - **`USE_EXACT_ALARM` 在 API 33+ 自动授予且不可撤销**，所以
   `canScheduleExactAlarms()` 恒为 true，设置页的"精确闹钟/去设置"入口实际走不到。
   保留它是因为服药提醒要准时；代价是**上架 Google Play 时受政策限制**

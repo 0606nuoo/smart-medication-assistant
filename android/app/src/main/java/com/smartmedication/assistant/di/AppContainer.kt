@@ -5,7 +5,6 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import com.smartmedication.assistant.alarm.ReminderScheduler
 import com.smartmedication.assistant.alarm.ReminderSync
-import com.smartmedication.assistant.alarm.PlanSnapshot
 import com.smartmedication.assistant.alarm.NotificationHelper
 import com.smartmedication.assistant.data.local.LocalStore
 import com.smartmedication.assistant.data.media.MedicinePhotoStore
@@ -22,6 +21,7 @@ import com.smartmedication.assistant.data.repo.IdentifyRepository
 import com.smartmedication.assistant.data.repo.RecordRepository
 import com.smartmedication.assistant.data.repo.RecordsRepository
 import com.smartmedication.assistant.data.repo.VerifyRepository
+import com.smartmedication.assistant.data.repo.confirmDose
 import com.smartmedication.assistant.data.repo.toAlarmSnapshot
 import com.smartmedication.assistant.data.sync.SyncEngine
 import com.smartmedication.assistant.ui.home.HomeViewModel
@@ -131,14 +131,24 @@ class AppContainer(context: Context) {
     /**
      * 服药动作（确认服用 / 稍后提醒）。
      *
-     * 写记录、动闹钟、撤通知——三件事必须**一起**做才对，
-     * 所以收在一个实现里，界面只管调 [DoseActions]。
+     * 写记录、撤通知、撤稍后提醒、标记今天已处理——四件事必须**一起**做才对，
+     * 顺序由 [confirmDose] 定死，所以收在一个实现里，界面只管调 [DoseActions]。
+     *
+     * 提醒页的 [DoseActions] 与拍照核对页的 [MedicationCompleter]
+     * 用的是**同一个实例**——两个接口的 `confirmTaken` 签名一样，
+     * 两条路径的收尾也就必然是同一套，不会各排各的顺序。
      */
-    val doseActions: DoseActions = AppDoseActions(
+    private val appDoseActions = AppDoseActions(
         records = recordRepository,
         scheduler = reminderScheduler,
         dismissReminder = { planLocalId -> dismissReminder(planLocalId) },
     )
+
+    /** 提醒页的服药动作。 */
+    val doseActions: DoseActions = appDoseActions
+
+    /** 拍照核对页的服药动作（与提醒页共用同一个实例）。 */
+    val medicationCompleter: MedicationCompleter = appDoseActions
 
     /** 撤掉通知栏里那条服药提醒（这一顿已经处理完了）。 */
     fun dismissReminder(planLocalId: Long) {
@@ -239,11 +249,7 @@ class SmaViewModelFactory(private val container: AppContainer) : ViewModelProvid
                 planProvider = container.planRepository::plan,
                 verifyRepository = container.verifyRepository,
                 photoReader = container.photoBytesReader,
-                completer = AppMedicationCompleter(
-                    container.recordRepository,
-                    container.reminderScheduler,
-                    dismissReminder = { planLocalId -> container.dismissReminder(planLocalId) },
-                ),
+                completer = container.medicationCompleter,
                 photoStore = container.medicinePhotoStore,
             )
 
@@ -252,53 +258,26 @@ class SmaViewModelFactory(private val container: AppContainer) : ViewModelProvid
 }
 
 /**
- * 把真的记录仓库与闹钟调度器适配成核对页要的那个窄接口。
+ * 真的记录仓库与闹钟调度器 → 界面要的那两个窄接口。
  *
- * **一个存储一个主人**：这两个对象都只在 [AppContainer] 里创建。
- */
-private class AppMedicationCompleter(
-    private val records: RecordRepository,
-    private val scheduler: ReminderScheduler,
-    /** 撤掉通知栏里那条提醒。 */
-    private val dismissReminder: (Long) -> Unit,
-) : MedicationCompleter {
-
-    override suspend fun confirm(
-        plan: LocalPlan,
-        verified: Boolean,
-    ) {
-        records.confirm(plan, verified = verified)
-        // 这一顿已经记上了 → 通知栏里那条提醒也该撤掉。
-        dismissReminder(plan.localId)
-    }
-
-    override fun cancelSnooze(planLocalId: Long) = scheduler.cancelSnooze(planLocalId)
-
-    override suspend fun markHandledToday(plan: PlanSnapshot) =
-        scheduler.markHandledToday(plan)
-}
-
-/**
- * 提醒页的 [DoseActions] 实现：写记录、动闹钟、撤通知。
+ * **一个存储一个主人**：这些对象都只在 [AppContainer] 里创建。
  *
- * ⚠️ **顺序不能乱**：先写记录（本地库是权威），再撤稍后提醒、
- * 再标记今天已处理、最后撤通知。
- * 反过来的话，先撤了通知但记录没写上——这一顿就成了"没人记过的服用"。
+ * 四步的顺序由 [confirmDose] 定死；提醒页（[DoseActions]）与
+ * 拍照核对页（[MedicationCompleter]）共用这一个实例，两条路径同一套收尾。
  */
 private class AppDoseActions(
     private val records: RecordRepository,
     private val scheduler: ReminderScheduler,
     private val dismissReminder: (Long) -> Unit,
-) : DoseActions {
+) : DoseActions, MedicationCompleter {
 
     override suspend fun confirmTaken(plan: LocalPlan, verified: Boolean) {
-        records.confirm(plan, verified = verified)
-        // 记录写上了，这一顿就处理完了 → 通知栏里那条也该撤。
-        // 放在写记录**之后**：这一顿确实吃了，通知再挂着就是白吓人。
-        // （闹钟的撤与重排放在后面：那两件做不成，下一次提醒还得响。）
-        dismissReminder(plan.localId)
-        scheduler.cancelSnooze(plan.localId)
-        scheduler.markHandledToday(plan.toAlarmSnapshot())
+        confirmDose(
+            writeRecord = { records.confirm(plan, verified = verified) },
+            dismissNotification = { dismissReminder(plan.localId) },
+            cancelSnoozeAlarm = { scheduler.cancelSnooze(plan.localId) },
+            markHandledToday = { scheduler.markHandledToday(plan.toAlarmSnapshot()) },
+        )
     }
 
     override suspend fun snooze(plan: LocalPlan, delayMinutes: Int, triggerAt: Long) {
