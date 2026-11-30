@@ -21,12 +21,12 @@ python3 -m venv .venv
 ## 跑测试
 
 ```bash
-.venv/bin/python -m unittest backend.tests.test_api -v    # 接口契约，99 个用例
+.venv/bin/python -m unittest backend.tests.test_api -v    # 接口契约，127 个用例
 .venv/bin/python -m unittest backend.tests.test_ai -v      # AI 模块纯函数，47 个用例
 ```
 
-> ⚠️ **接口测试里有 23 个用例依赖 `python-multipart`**（`/ai/identify` 与
-> `/verify-image` 的 multipart 用例），占全部用例的四分之一。
+> ⚠️ **接口测试里有 30 个用例依赖 `python-multipart`**（`/ai/identify` 与
+> `/verify-image` 的 multipart 用例），接近全部用例的四分之一。
 > **没装 `python-multipart` 时它们会静默跳过，而不是失败**——
 > 看到 `OK` 别以为 multipart 那条链路测过了。先装上：
 >
