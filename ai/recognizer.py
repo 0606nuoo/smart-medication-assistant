@@ -8,10 +8,10 @@
 
 切换规则（优先级固定）：
 1. SMA_AI_MOCK 非空 -> MockRecognizer(mode)（测试专用）；
-2. 否则 SMA_AI_API_KEY 非空 -> VlmRecognizer(config)；
+2. 否则地址/密钥/模型名三者齐全 -> VlmRecognizer(config)；
 3. 否则 -> UnavailableRecognizer，路由回业务失败「AI 识别服务未配置」。
 
-真实实现在 key 缺失时必须直接抛 AiUnavailableError，**绝不能退化成 mock**。
+真实实现在配置不齐时必须直接抛 AiUnavailableError，**绝不能退化成 mock**。
 """
 
 
@@ -76,6 +76,7 @@ def get_recognizer(config: Optional[AiConfig] = None) -> AiService:
     current = config if config is not None else load_config()
     if current.mock_mode:
         return MockRecognizer(current.mock_mode)
-    if current.api_key:
+    if current.configured:
+        # 唯一判据：地址、密钥、模型名三者齐全（见 AiConfig.configured）。
         return VlmRecognizer(current)
     return UnavailableRecognizer()

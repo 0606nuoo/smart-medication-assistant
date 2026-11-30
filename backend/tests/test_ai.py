@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
+import ai.config
 from ai.compare import LOW_CONFIDENCE_THRESHOLD, compare
 from ai.config import AiConfig, load_config
 from ai.errors import AiRequestError, AiResponseError, AiUnavailableError
@@ -31,6 +32,22 @@ from ai.vlm_recognizer import (
 
 
 LOW_CONFIDENCE_SENTENCE = "存在无法可靠识别的药片，请人工确认。"
+
+# 测试用的假地址与假模型名。example.invalid 是 RFC 2606 的保留域名，
+# 永远解析不到——测试不碰网络，用它当地址最安全。
+TEST_BASE_URL = "https://example.invalid/v1"
+TEST_MODEL = "Test-Model"
+
+
+def make_config(**overrides):
+    """造一份三项齐全的配置；测试要「缺某项」时用 overrides 置空。"""
+    values = {
+        "base_url": TEST_BASE_URL,
+        "api_key": "test-key",
+        "model": TEST_MODEL,
+    }
+    values.update(overrides)
+    return AiConfig(**values)
 
 
 def make_plan(*medicines):
@@ -323,42 +340,86 @@ class PromptTests(unittest.TestCase):
 
 
 class ConfigTests(unittest.TestCase):
-    def test_defaults(self):
+    def test_没有环境变量时没有任何默认值(self):
+        """地址、密钥、模型名三者都没配时，全是空串——仓库里不留默认值。"""
         config = load_config({})
-        self.assertEqual(config.base_url, "https://api.minimax.cn/v1")
-        self.assertEqual(config.model, "MiniMax-M3.1-Flash")
-        self.assertEqual(config.timeout_seconds, 45)
+        self.assertEqual(config.base_url, "")
+        self.assertEqual(config.model, "")
         self.assertEqual(config.api_key, "")
         self.assertEqual(config.mock_mode, "")
-        self.assertFalse(config.enabled)
+        self.assertEqual(config.timeout_seconds, 45)
+        self.assertFalse(config.configured)
+
+    def test_仓库里没有默认地址与默认模型(self):
+        """钉住兜底默认值已被删掉——防止有人再把厂商地址加回来。"""
+        self.assertFalse(hasattr(ai.config, "DEFAULT_BASE_URL"))
+        self.assertFalse(hasattr(ai.config, "DEFAULT_MODEL"))
 
     def test_environment_is_read(self):
         config = load_config({
-            "SMA_AI_BASE_URL": "https://example.invalid/v1",
+            "SMA_AI_BASE_URL": TEST_BASE_URL,
             "SMA_AI_API_KEY": "key-from-env",
             "SMA_AI_MODEL": "Some-Model",
             "SMA_AI_TIMEOUT_SECONDS": "12",
             "SMA_AI_MOCK": "echo",
         })
-        self.assertEqual(config.base_url, "https://example.invalid/v1")
+        self.assertEqual(config.base_url, TEST_BASE_URL)
         self.assertEqual(config.api_key, "key-from-env")
         self.assertEqual(config.model, "Some-Model")
         self.assertEqual(config.timeout_seconds, 12)
         self.assertEqual(config.mock_mode, "echo")
-        self.assertTrue(config.enabled)
+        self.assertTrue(config.configured)
 
     def test_invalid_timeout_falls_back_to_default(self):
         config = load_config({"SMA_AI_TIMEOUT_SECONDS": "not-a-number"})
         self.assertEqual(config.timeout_seconds, 45)
 
+    def test_缺地址时算未配置(self):
+        config = load_config({"SMA_AI_API_KEY": "k", "SMA_AI_MODEL": "m"})
+        self.assertFalse(config.configured)
+
+    def test_缺密钥时算未配置(self):
+        config = load_config({"SMA_AI_BASE_URL": TEST_BASE_URL, "SMA_AI_MODEL": "m"})
+        self.assertFalse(config.configured)
+
+    def test_缺模型名时算未配置(self):
+        config = load_config({"SMA_AI_BASE_URL": TEST_BASE_URL, "SMA_AI_API_KEY": "k"})
+        self.assertFalse(config.configured)
+
+    def test_只配一个变量也算未配置(self):
+        cases = {
+            "只有地址": {"SMA_AI_BASE_URL": TEST_BASE_URL},
+            "只有密钥": {"SMA_AI_API_KEY": "k"},
+            "只有模型名": {"SMA_AI_MODEL": "m"},
+        }
+        for label, env in cases.items():
+            with self.subTest(label):
+                self.assertFalse(load_config(env).configured)
+
+    def test_空白值按没配算(self):
+        """纯空白的值 strip 后是空串，等同于没配。"""
+        config = load_config({
+            "SMA_AI_BASE_URL": "   ",
+            "SMA_AI_API_KEY": "k",
+            "SMA_AI_MODEL": "m",
+        })
+        self.assertEqual(config.base_url, "")
+        self.assertFalse(config.configured)
+
 
 class RecognizerFactoryTests(unittest.TestCase):
     def test_mock_mode_wins(self):
+        """mock 优先于「三者齐不齐全」——它是测试专用的开关。"""
         with patch.dict(os.environ, {"SMA_AI_MOCK": "echo", "SMA_AI_API_KEY": "x"}):
             self.assertIsInstance(get_recognizer(), MockRecognizer)
 
-    def test_api_key_uses_real_recognizer(self):
-        with patch.dict(os.environ, {"SMA_AI_MOCK": "", "SMA_AI_API_KEY": "not-a-real-key"}):
+    def test_三者齐全才用真实识别器(self):
+        with patch.dict(os.environ, {
+            "SMA_AI_MOCK": "",
+            "SMA_AI_BASE_URL": TEST_BASE_URL,
+            "SMA_AI_API_KEY": "not-a-real-key",
+            "SMA_AI_MODEL": TEST_MODEL,
+        }):
             recognizer = get_recognizer()
         self.assertIsInstance(recognizer, VlmRecognizer)
 
@@ -371,9 +432,31 @@ class RecognizerFactoryTests(unittest.TestCase):
         with self.assertRaises(AiUnavailableError):
             recognizer.judge(b"photo", [], make_plan(PlanMedicine("A类药物", 1)))
 
-    def test_real_recognizer_never_falls_back_to_mock(self):
-        with self.assertRaises(AiUnavailableError):
-            VlmRecognizer(AiConfig(api_key=""))
+    def test_只配密钥时不可用(self):
+        """配了密钥却不配地址/模型名 → 未配置。
+
+        旧版本会静默打到厂商的默认地址；现在一律当未配置。
+        """
+        with patch.dict(os.environ, {
+            "SMA_AI_MOCK": "",
+            "SMA_AI_BASE_URL": "",
+            "SMA_AI_API_KEY": "k",
+            "SMA_AI_MODEL": "",
+        }):
+            recognizer = get_recognizer()
+        self.assertIsInstance(recognizer, UnavailableRecognizer)
+
+    def test_真实实现配置不齐时直接报错(self):
+        """三种缺项都要直接报错——**绝不能退化成 mock**。"""
+        cases = {
+            "缺地址": AiConfig(api_key="k", model=TEST_MODEL),
+            "缺密钥": AiConfig(base_url=TEST_BASE_URL, model=TEST_MODEL),
+            "缺模型名": AiConfig(base_url=TEST_BASE_URL, api_key="k"),
+        }
+        for label, config in cases.items():
+            with self.subTest(label):
+                with self.assertRaises(AiUnavailableError):
+                    VlmRecognizer(config)
 
 
 class MockRecognizerTests(unittest.TestCase):
@@ -469,15 +552,15 @@ class VlmRecognizerTests(unittest.TestCase):
                 "confidence": "0.96",
             }, ensure_ascii=False),
         })
-        recognizer = VlmRecognizer(AiConfig(api_key="test-key"), transport)
+        recognizer = VlmRecognizer(make_config(), transport)
 
         result = recognizer.identify(b"photo")
 
         url, headers, body, timeout = self.requests[0]
-        self.assertEqual(url, "https://api.minimax.cn/v1/responses")
+        self.assertEqual(url, TEST_BASE_URL + "/responses")
         self.assertEqual(headers["Authorization"], "Bearer test-key")
         payload = json.loads(body.decode("utf-8"))
-        self.assertEqual(payload["model"], "MiniMax-M3.1-Flash")
+        self.assertEqual(payload["model"], TEST_MODEL)
         # reasoning.effort 必须锁 low。
         self.assertEqual(payload["reasoning"], {"effort": "low"})
         content = payload["input"][0]["content"]
@@ -502,7 +585,7 @@ class VlmRecognizerTests(unittest.TestCase):
                 "extra_name": "",
             }, ensure_ascii=False),
         })
-        recognizer = VlmRecognizer(AiConfig(api_key="test-key"), transport)
+        recognizer = VlmRecognizer(make_config(), transport)
 
         result = recognizer.judge(
             b"current", [(0, b"ref0"), (1, b"ref1")], self.plan
@@ -528,7 +611,7 @@ class VlmRecognizerTests(unittest.TestCase):
             "```"
         )
         transport = self.transport({"output_text": fenced})
-        recognizer = VlmRecognizer(AiConfig(api_key="test-key"), transport)
+        recognizer = VlmRecognizer(make_config(), transport)
 
         result = recognizer.judge(b"current", [(0, b"ref0")], self.plan)
 
@@ -539,7 +622,7 @@ class VlmRecognizerTests(unittest.TestCase):
         transport = self.transport({
             "output_text": json.dumps({"items": [{"index": 0}]}, ensure_ascii=False),
         })
-        recognizer = VlmRecognizer(AiConfig(api_key="test-key"), transport)
+        recognizer = VlmRecognizer(make_config(), transport)
 
         result = recognizer.judge(b"current", [(0, b"ref0")], self.plan)
 
@@ -561,7 +644,7 @@ class VlmRecognizerTests(unittest.TestCase):
                 # **故意不给** has_extra_medicine。
             }, ensure_ascii=False),
         })
-        recognizer = VlmRecognizer(AiConfig(api_key="test-key"), transport)
+        recognizer = VlmRecognizer(make_config(), transport)
 
         result = recognizer.judge(b"current", [(0, b"ref0")], self.plan)
 
@@ -583,7 +666,7 @@ class VlmRecognizerTests(unittest.TestCase):
             transport = self.transport({
                 "output_text": json.dumps(payload, ensure_ascii=False),
             })
-            recognizer = VlmRecognizer(AiConfig(api_key="test-key"), transport)
+            recognizer = VlmRecognizer(make_config(), transport)
             return recognizer.judge(b"current", [(0, b"ref0")], self.plan)
 
         self.assertIs(parse(True).has_extra_medicine, True)
@@ -599,13 +682,13 @@ class VlmRecognizerTests(unittest.TestCase):
         self.assertIsNone(parse(0).has_extra_medicine)
 
     def test_解析失败抛异常(self):
-        recognizer = VlmRecognizer(AiConfig(api_key="test-key"),
+        recognizer = VlmRecognizer(make_config(),
                                    self.transport({"output_text": "不是 JSON"}))
         with self.assertRaises(AiResponseError):
             recognizer.judge(b"current", [(0, b"ref0")], self.plan)
 
     def test_缺输出抛异常(self):
-        recognizer = VlmRecognizer(AiConfig(api_key="test-key"),
+        recognizer = VlmRecognizer(make_config(),
                                    self.transport({"nothing": "here"}))
         with self.assertRaises(AiResponseError):
             recognizer.identify(b"photo")
@@ -620,7 +703,7 @@ class VlmRecognizerTests(unittest.TestCase):
         self.assertEqual("image/jpeg", _image_media_type(b"not-an-image"))
 
     def test_空图片被拒(self):
-        recognizer = VlmRecognizer(AiConfig(api_key="test-key"),
+        recognizer = VlmRecognizer(make_config(),
                                    self.transport({"output_text": "{}"}))
         with self.assertRaises(AiRequestError):
             recognizer.identify(b"")
@@ -635,7 +718,7 @@ class VlmRecognizerTests(unittest.TestCase):
         """
         transport = self.transport({"output_text": "{}"})
         recognizer = VlmRecognizer(
-            AiConfig(api_key="test-key", timeout_seconds=12.5), transport
+            make_config(timeout_seconds=12.5), transport
         )
 
         recognizer.identify(b"photo")
@@ -644,7 +727,9 @@ class VlmRecognizerTests(unittest.TestCase):
 
     def test_环境变量里的超时会传到传输层(self):
         with patch.dict(os.environ, {
+            "SMA_AI_BASE_URL": TEST_BASE_URL,
             "SMA_AI_API_KEY": "test-key",
+            "SMA_AI_MODEL": TEST_MODEL,
             "SMA_AI_MOCK": "",
             "SMA_AI_TIMEOUT_SECONDS": "9",
         }):
@@ -662,7 +747,7 @@ class VlmRecognizerTests(unittest.TestCase):
         只报状态码，**不报响应体**：响应体里可能有识别结果（健康数据）。
         """
         error = HTTPError(
-            "https://api.minimax.cn/v1/responses", 503, "Service Unavailable",
+            TEST_BASE_URL + "/responses", 503, "Service Unavailable",
             {}, None,
         )
         with patch("ai.vlm_recognizer.urlopen", side_effect=error):
@@ -679,7 +764,7 @@ class VlmRecognizerTests(unittest.TestCase):
     def test_传输层的错误消息里没有key(self):
         """异常消息会一路带到日志与接口回显里——不许带 key。"""
         error = HTTPError(
-            "https://api.minimax.cn/v1/responses", 401, "Unauthorized",
+            TEST_BASE_URL + "/responses", 401, "Unauthorized",
             {}, None,
         )
         with patch("ai.vlm_recognizer.urlopen", side_effect=error):

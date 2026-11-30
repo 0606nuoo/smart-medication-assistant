@@ -1220,7 +1220,7 @@ class ApiTests(unittest.TestCase):
         request = StarletteRequest(scope)
         return asyncio.run(handler(request))
 
-    def ai_env(self, mock="", api_key=""):
+    def ai_env(self, mock="", api_key="", base_url="", model=""):
         """局部翻转 AI 相关环境变量。
 
         get_recognizer() 每次请求都重新读环境变量，所以要精确设置成空值，
@@ -1229,8 +1229,8 @@ class ApiTests(unittest.TestCase):
         return patch.dict(os.environ, {
             "SMA_AI_MOCK": mock,
             "SMA_AI_API_KEY": api_key,
-            "SMA_AI_BASE_URL": "",
-            "SMA_AI_MODEL": "",
+            "SMA_AI_BASE_URL": base_url,
+            "SMA_AI_MODEL": model,
             "SMA_AI_TIMEOUT_SECONDS": "",
         })
 
@@ -1374,7 +1374,14 @@ class ApiTests(unittest.TestCase):
                 "output_text": json.dumps(payload, ensure_ascii=False),
             }).encode("utf-8")
 
-        recognizer = VlmRecognizer(AiConfig(api_key="test-key"), transport)
+        recognizer = VlmRecognizer(
+            AiConfig(
+                base_url="https://example.invalid/v1",
+                api_key="test-key",
+                model="Test-Model",
+            ),
+            transport,
+        )
         with patch.object(self.main, "get_recognizer", return_value=recognizer):
             result = self.post_multipart("/verify-image", {
                 "plan_json": self.sample_plan_json(),
@@ -1476,6 +1483,32 @@ class ApiTests(unittest.TestCase):
             result = self.post_multipart("/verify-image", {
                 "plan_json": self.sample_plan_json(),
             }, {"image": (PNG_1X1, "photo.png")})
+        self.assertFalse(result["success"])
+        self.assertEqual(result["message"], "AI 识别服务未配置")
+        self.assertIsNone(result["data"])
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_verify_image_without_base_url_fails(self):
+        """地址、密钥、模型名三者缺任一都算未配置。
+
+        旧版本只把「缺密钥」当未配置——配了密钥却不配地址时，
+        会静默打到仓库里的默认厂商地址。
+        """
+        with self.ai_env(api_key="k", model="Test-Model"):
+            result = self.post_multipart("/verify-image", {
+                "plan_json": self.sample_plan_json(),
+            }, {"image": (PNG_1X1, "photo.png")})
+        self.assertFalse(result["success"])
+        self.assertEqual(result["message"], "AI 识别服务未配置")
+        self.assertIsNone(result["data"])
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_identify_without_model_fails(self):
+        """模型名缺失同样算未配置。"""
+        with self.ai_env(api_key="k", base_url="https://example.invalid/v1"):
+            result = self.post_multipart("/ai/identify", {}, {
+                "image": (PNG_1X1, "photo.png"),
+            })
         self.assertFalse(result["success"])
         self.assertEqual(result["message"], "AI 识别服务未配置")
         self.assertIsNone(result["data"])

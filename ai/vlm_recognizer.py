@@ -188,8 +188,9 @@ class VlmRecognizer:
     """调用云端多模态模型。"""
 
     def __init__(self, config: AiConfig, transport: Optional[Transport] = None):
-        if not config.api_key:
-            # 真实实现在 key 缺失时必须直接报错，绝不能退化成 mock。
+        if not config.configured:
+            # 真实实现在配置不齐时必须直接报错，绝不能退化成 mock。
+            # 判据与工厂是同一个（AiConfig.configured），免得两处说法走样。
             raise AiUnavailableError("AI 识别服务未配置")
         self._config = config
         self._transport = transport or urllib_transport
