@@ -143,7 +143,6 @@ fun SmaApp(
                     val viewModel: SettingsViewModel = viewModel(factory = factory)
                     SettingsScreen(
                         viewModel = viewModel,
-                        onOpenPlans = { navController.navigate(ROUTE_PLANS) },
                         onRemindersToggled = { enabled ->
                             // 开关一变，闹钟就得重排：关掉要把已排的撤掉，
                             // 打开要把它们排回来。

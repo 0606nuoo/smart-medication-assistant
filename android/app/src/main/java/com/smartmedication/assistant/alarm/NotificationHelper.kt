@@ -94,6 +94,20 @@ object NotificationHelper {
         }
     }
 
+    /**
+     * 撤掉某条计划的服药通知。
+     *
+     * 通知 id 就是 `planLocalId.toInt()`（见 [showReminder]），
+     * 所以「这条计划的通知」与「这条计划的闹钟」用的是同一个 id，对得上。
+     *
+     * `setAutoCancel(true)` 只在**用户点了通知**时生效——
+     * 从首页进提醒页、或者直接确认了服用，通知还挂在通知栏里。
+     * 「这一顿已经处理完了」就该把它撤掉。
+     */
+    fun cancelReminder(context: Context, planLocalId: Long) {
+        NotificationManagerCompat.from(context).cancel(planLocalId.toInt())
+    }
+
     fun areNotificationsEnabled(context: Context): Boolean =
         NotificationManagerCompat.from(context).areNotificationsEnabled()
 }

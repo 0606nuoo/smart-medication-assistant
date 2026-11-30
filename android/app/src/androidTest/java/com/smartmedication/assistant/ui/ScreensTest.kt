@@ -236,25 +236,26 @@ class ScreensTest {
                     snoozeMinutes = 10,
                     busy = false,
                     onSnooze = {},
-                    onOpenVerify = {},
+                    onTakeDose = {},
                 )
             }
         }
 
-        composeRule.onNode(hasText("拍照核对并确认服用") and hasClickAction())
+        composeRule.onNode(hasText("已服用") and hasClickAction())
             .assertHeightIsAtLeast(64.dp)
         composeRule.onNode(hasText("10分钟后提醒") and hasClickAction())
             .assertHeightIsAtLeast(64.dp)
     }
 
     /**
-     * 提醒页**只有两个**操作：「拍照核对并确认服用」+「N分钟后提醒」。
+     * 提醒页**只有两个**操作：「已服用」+「N分钟后提醒」。
      *
-     * 「已服用」和单独的「拍照核对」**不再存在**——
-     * 「拍照核对并确认服用」是唯一能记录已服用的入口。
+     * 「拍照核对」**不再是提醒页上的按钮**——老人只认「已服用」，
+     * 有网时由它自动进拍照核对页（见 `ReminderViewModel.takeDose`），
+     * 断网时由它直接确认。提醒页上再摆一个「拍照核对」只会让人犹豫。
      */
     @Test
-    fun 提醒页只有两个按钮_不再有已服用与拍照核对() {
+    fun 提醒页只有两个按钮_已服用与稍后提醒() {
         composeRule.setContent {
             SmaTheme {
                 ReminderContent(
@@ -268,15 +269,15 @@ class ScreensTest {
                     snoozeMinutes = 10,
                     busy = false,
                     onSnooze = {},
-                    onOpenVerify = {},
+                    onTakeDose = {},
                 )
             }
         }
 
-        composeRule.onNodeWithText("拍照核对并确认服用").assertIsDisplayed()
+        composeRule.onNodeWithText("已服用").assertIsDisplayed()
         composeRule.onNodeWithText("10分钟后提醒").assertIsDisplayed()
-        composeRule.onNodeWithText("已服用").assertDoesNotExist()
         composeRule.onNodeWithText("拍照核对").assertDoesNotExist()
+        composeRule.onNodeWithText("拍照核对并确认服用").assertDoesNotExist()
     }
 
     /**
@@ -375,14 +376,14 @@ class ScreensTest {
                         snoozeMinutes = 10,
                         busy = false,
                         onSnooze = {},
-                        onOpenVerify = {},
+                        onTakeDose = {},
                     )
                 }
             }
         }
 
-        // 两个按钮都能滚到可见——「拍照核对并确认服用」是本页唯一的核药入口。
-        composeRule.onNodeWithText("拍照核对并确认服用").performScrollTo().assertIsDisplayed()
+        // 两个按钮都能滚到可见——「已服用」是本页唯一能记录服用的入口。
+        composeRule.onNodeWithText("已服用").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("10分钟后提醒").performScrollTo().assertIsDisplayed()
     }
 

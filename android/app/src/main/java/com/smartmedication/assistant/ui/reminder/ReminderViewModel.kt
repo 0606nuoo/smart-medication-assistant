@@ -2,11 +2,9 @@ package com.smartmedication.assistant.ui.reminder
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.smartmedication.assistant.alarm.ReminderScheduler
-import com.smartmedication.assistant.data.prefs.SettingsStore
-import com.smartmedication.assistant.data.repo.PlanRepository
-import com.smartmedication.assistant.data.repo.RecordRepository
-import com.smartmedication.assistant.data.repo.toAlarmSnapshot
+import com.smartmedication.assistant.data.net.NetworkMonitor
+import com.smartmedication.assistant.data.repo.DoseActions
+import com.smartmedication.assistant.data.repo.PlanFormRepository
 import com.smartmedication.assistant.domain.DoseStatus
 import com.smartmedication.assistant.domain.TodayPlanner
 import com.smartmedication.assistant.domain.model.LocalDoseRecord
@@ -33,6 +31,10 @@ import java.time.LocalDateTime
 sealed interface ActionState {
     data object Idle : ActionState
     data object Working : ActionState
+
+    /** 点「已服用」而且**有网** → 该进拍照核对页了。 */
+    data object OpenVerify : ActionState
+
     data class Done(val message: String) : ActionState
     data class Failed(val message: String) : ActionState
 }
@@ -55,16 +57,24 @@ sealed interface ActionState {
  *    状态算出来还是「待完成」——同样是假终态。
  *    所以 `retry()` 除了清错误，还得 bump 一下 [reload] 让它重新订阅。
  *
- * ⚠️ **这一页没有「直接标记已服用」**：
- * 「拍照核对并确认服用」是**唯一**能记录已服用的入口——
- * 核对在核对页做，写记录也在那里做（见 [com.smartmedication.assistant.ui.verify.VerifyImageViewModel]）。
- * 留在这一页的只有「稍后提醒」。
+ * ⚠️ **「已服用」按有没有网分两条路**：
+ * - **有网** → 进拍照核对页，核对通过才写记录（照片是防误服最可靠的一道闸）；
+ * - **断网** → **直接确认**（记成「未核对」）并提示用户。
+ *   断网不能把老人卡在「吃不了药」上——本地库是权威，
+ *   记录先落本地，等有网了再同步上去。
+ *
+ * 这一页只负责**发起**；核对与写记录在核对页做（见
+ * [com.smartmedication.assistant.ui.verify.VerifyImageViewModel]），
+ * 断网那条路则由 [DoseActions] 直接写本地库。
  */
 class ReminderViewModel(
-    private val planRepository: PlanRepository,
-    private val recordRepository: RecordRepository,
-    private val scheduler: ReminderScheduler,
-    private val store: SettingsStore,
+    private val planRepository: PlanFormRepository,
+    /** 写记录 + 动闹钟 + 撤通知：真实现要 Context，JVM 里换掉它。 */
+    private val doseActions: DoseActions,
+    /** 现在有没有网：决定「已服用」是进核对页还是直接确认。 */
+    private val networkMonitor: NetworkMonitor,
+    /** 稍后提醒的时长（分钟）——设置页可改。 */
+    private val snoozeMinutesProvider: suspend () -> Int,
     /** 本地库里的服药记录：算这条计划今天的状态用。 */
     records: Flow<List<LocalDoseRecord>>,
 ) : ViewModel() {
@@ -154,7 +164,7 @@ class ReminderViewModel(
 
     init {
         viewModelScope.launch {
-            _snoozeMinutes.value = store.snoozeMinutes()
+            _snoozeMinutes.value = snoozeMinutesProvider()
         }
         viewModelScope.launch {
             // **collectLatest 而不是 collect**：reload 一变就取消上一次订阅、
@@ -244,6 +254,40 @@ class ReminderViewModel(
     }
 
     /**
+     * 点「已服用」。
+     *
+     * **有网** → [ActionState.OpenVerify]：进拍照核对页，
+     * 核对通过才写记录——照片是防误服最可靠的一道闸，有网就没理由跳过。
+     *
+     * **断网** → 直接确认（`verified = false`，如实记成「未核对」），
+     * 并给一句提示。断网不能把老人卡在「吃不了药」上：
+     * 本地库是权威，记录先落本地，有网了再同步上去。
+     */
+    fun takeDose() {
+        if (_action.value == ActionState.Working) return
+        val plan = currentPlan
+        if (plan == null) {
+            // 没加载到计划就不猜：宁可让用户点重试，也不能记到错的计划头上。
+            _action.value = ActionState.Failed("还没加载好，请稍后再试")
+            return
+        }
+        if (networkMonitor.isOnline()) {
+            _action.value = ActionState.OpenVerify
+            return
+        }
+        runAction {
+            // 临写之前**再读一次**计划：它可能刚被删掉了。
+            // 给一条不存在的计划记「已服用」，那条记录会永远卡在「待同步」里
+            // ——后端按 plan_id 认计划，会回「服药计划不存在」。
+            val fresh = planRepository.plan(currentPlanLocalId)
+                ?: error("这条服药计划已经不在了")
+            doseActions.confirmTaken(fresh, verified = false)
+            // 这句会原样显示给老人：说清楚"记下了，但这次没有照片核对"。
+            "已记录；当前无网络，未拍照核对"
+        }
+    }
+
+    /**
      * 稍后提醒。
      *
      * 状态保持"待完成"（"稍后提醒"不是"延迟完成"），
@@ -254,18 +298,18 @@ class ReminderViewModel(
         // 别写"还没有加载到计划"那种给开发者看的话。
         val plan = currentPlan ?: error("还没加载好，请稍后再试")
         val minutes = _snoozeMinutes.value
-        recordRepository.snooze(plan, minutes)
         // 排闹钟用**本机时钟**：后端返回的 next_reminder_time 是服务端本地时间的
         // 裸字符串，按本机时区解释会差一个时区（后端 UTC + 手机 CST → 差 8 小时）。
         // 延迟是相对量，"本机 now + 延迟"最稳。
         //
-        // ⚠️ **稍后提醒顶替这一顿的每日闹钟**：调度器在排稍后提醒时会撤掉每日闹钟，
-        // 并把下一个服药日的闹钟排回来。否则 07:55 点「10 分钟后提醒」→
-        // 08:00 每日闹钟响 → 08:05 snooze 又响 → **同一顿药两次通知**，
-        // 老人可能因此**吃两次药**。
-        scheduler.scheduleSnooze(
-            plan.toAlarmSnapshot(),
-            System.currentTimeMillis() + minutes * 60_000L,
+        // ⚠️ **稍后提醒顶替这一顿的每日闹钟**（实现在 [DoseActions.snooze] 里）：
+        // 排 snooze 时会撤掉每日闹钟，并把下一个服药日的闹钟排回来。
+        // 否则 07:55 点「10 分钟后提醒」→ 08:00 每日闹钟响 → 08:05 snooze 又响 →
+        // **同一顿药两次通知**，老人可能因此**吃两次药**。
+        doseActions.snooze(
+            plan = plan,
+            delayMinutes = minutes,
+            triggerAt = System.currentTimeMillis() + minutes * 60_000L,
         )
         "将在 $minutes 分钟后再次提醒"
     }

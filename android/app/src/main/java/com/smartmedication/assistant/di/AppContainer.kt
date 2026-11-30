@@ -6,18 +6,23 @@ import androidx.lifecycle.ViewModelProvider
 import com.smartmedication.assistant.alarm.ReminderScheduler
 import com.smartmedication.assistant.alarm.ReminderSync
 import com.smartmedication.assistant.alarm.PlanSnapshot
+import com.smartmedication.assistant.alarm.NotificationHelper
 import com.smartmedication.assistant.data.local.LocalStore
 import com.smartmedication.assistant.data.media.MedicinePhotoStore
 import com.smartmedication.assistant.data.media.ContentResolverPhotoBytesReader
 import com.smartmedication.assistant.data.media.PhotoBytesReader
+import com.smartmedication.assistant.data.net.AndroidNetworkMonitor
+import com.smartmedication.assistant.data.net.NetworkMonitor
 import com.smartmedication.assistant.data.prefs.SettingsStore
 import com.smartmedication.assistant.data.remote.ApiClient
+import com.smartmedication.assistant.data.repo.DoseActions
 import com.smartmedication.assistant.data.repo.PlanRepository
 import com.smartmedication.assistant.data.repo.ApiIdentifyRepository
 import com.smartmedication.assistant.data.repo.IdentifyRepository
 import com.smartmedication.assistant.data.repo.RecordRepository
 import com.smartmedication.assistant.data.repo.RecordsRepository
 import com.smartmedication.assistant.data.repo.VerifyRepository
+import com.smartmedication.assistant.data.repo.toAlarmSnapshot
 import com.smartmedication.assistant.data.sync.SyncEngine
 import com.smartmedication.assistant.ui.home.HomeViewModel
 import com.smartmedication.assistant.ui.plans.PlanFormViewModel
@@ -116,6 +121,31 @@ class AppContainer(context: Context) {
     val identifyRepository: IdentifyRepository = ApiIdentifyRepository(apiClient)
 
     /**
+     * 现在有没有网。
+     *
+     * 提醒页的「已服用」靠它决定：进拍照核对页，还是断网直接确认。
+     * **只在容器里创建**——界面不许自己 new 一个（那就把"谁持有 Context"搞乱了）。
+     */
+    val networkMonitor: NetworkMonitor = AndroidNetworkMonitor(appContext)
+
+    /**
+     * 服药动作（确认服用 / 稍后提醒）。
+     *
+     * 写记录、动闹钟、撤通知——三件事必须**一起**做才对，
+     * 所以收在一个实现里，界面只管调 [DoseActions]。
+     */
+    val doseActions: DoseActions = AppDoseActions(
+        records = recordRepository,
+        scheduler = reminderScheduler,
+        dismissReminder = { planLocalId -> dismissReminder(planLocalId) },
+    )
+
+    /** 撤掉通知栏里那条服药提醒（这一顿已经处理完了）。 */
+    fun dismissReminder(planLocalId: Long) {
+        NotificationHelper.cancelReminder(appContext, planLocalId)
+    }
+
+    /**
      * 应用级提示条的消息通道。
      *
      * 提示条要挂在**最外层** Scaffold 上：页面一被 pop 掉，它自己身上的
@@ -189,9 +219,10 @@ class SmaViewModelFactory(private val container: AppContainer) : ViewModelProvid
         modelClass.isAssignableFrom(ReminderViewModel::class.java) ->
             ReminderViewModel(
                 planRepository = container.planRepository,
-                recordRepository = container.recordRepository,
-                scheduler = container.reminderScheduler,
-                store = container.settingsStore,
+                doseActions = container.doseActions,
+                networkMonitor = container.networkMonitor,
+                // 设置里的「稍后提醒时长」：用窄接口问，界面不直接碰 SettingsStore。
+                snoozeMinutesProvider = { container.settingsStore.snoozeMinutes() },
                 records = container.localStore.records,
             )
 
@@ -211,6 +242,7 @@ class SmaViewModelFactory(private val container: AppContainer) : ViewModelProvid
                 completer = AppMedicationCompleter(
                     container.recordRepository,
                     container.reminderScheduler,
+                    dismissReminder = { planLocalId -> container.dismissReminder(planLocalId) },
                 ),
                 photoStore = container.medicinePhotoStore,
             )
@@ -227,6 +259,8 @@ class SmaViewModelFactory(private val container: AppContainer) : ViewModelProvid
 private class AppMedicationCompleter(
     private val records: RecordRepository,
     private val scheduler: ReminderScheduler,
+    /** 撤掉通知栏里那条提醒。 */
+    private val dismissReminder: (Long) -> Unit,
 ) : MedicationCompleter {
 
     override suspend fun confirm(
@@ -234,10 +268,40 @@ private class AppMedicationCompleter(
         verified: Boolean,
     ) {
         records.confirm(plan, verified = verified)
+        // 这一顿已经记上了 → 通知栏里那条提醒也该撤掉。
+        dismissReminder(plan.localId)
     }
 
     override fun cancelSnooze(planLocalId: Long) = scheduler.cancelSnooze(planLocalId)
 
     override suspend fun markHandledToday(plan: PlanSnapshot) =
         scheduler.markHandledToday(plan)
+}
+
+/**
+ * 提醒页的 [DoseActions] 实现：写记录、动闹钟、撤通知。
+ *
+ * ⚠️ **顺序不能乱**：先写记录（本地库是权威），再撤稍后提醒、
+ * 再标记今天已处理、最后撤通知。
+ * 反过来的话，先撤了通知但记录没写上——这一顿就成了"没人记过的服用"。
+ */
+private class AppDoseActions(
+    private val records: RecordRepository,
+    private val scheduler: ReminderScheduler,
+    private val dismissReminder: (Long) -> Unit,
+) : DoseActions {
+
+    override suspend fun confirmTaken(plan: LocalPlan, verified: Boolean) {
+        records.confirm(plan, verified = verified)
+        scheduler.cancelSnooze(plan.localId)
+        scheduler.markHandledToday(plan.toAlarmSnapshot())
+        dismissReminder(plan.localId)
+    }
+
+    override suspend fun snooze(plan: LocalPlan, delayMinutes: Int, triggerAt: Long) {
+        records.snooze(plan, delayMinutes)
+        // ⚠️ **顶替，不是追加**：scheduleSnooze 内部会撤掉这一顿的每日闹钟，
+        // 再把下一个服药日的闹钟排回来——否则同一顿药会响两次。
+        scheduler.scheduleSnooze(plan.toAlarmSnapshot(), triggerAt)
+    }
 }

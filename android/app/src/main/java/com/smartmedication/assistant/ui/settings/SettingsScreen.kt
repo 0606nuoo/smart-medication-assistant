@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Alarm
-import androidx.compose.material.icons.outlined.EditCalendar
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.HourglassEmpty
 import androidx.compose.material.icons.outlined.Info
@@ -74,7 +73,6 @@ private val SNOOZE_OPTIONS = listOf(10, 20, 30)
 @Composable
 fun SettingsScreen(
     viewModel: SettingsViewModel,
-    onOpenPlans: () -> Unit,
     onRemindersToggled: suspend (Boolean) -> Unit,
     onBack: () -> Unit,
     onNotify: (String) -> Unit,
@@ -125,20 +123,6 @@ fun SettingsScreen(
             contentPadding = PaddingValues(Dimens.ScreenPadding),
             verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(Dimens.SpaceMd),
         ) {
-            item {
-                SmaGroupCard {
-                    SmaSettingsRow(
-                        title = "服药计划",
-                        subtitle = "查看与编辑服药计划",
-                        icon = Icons.Outlined.EditCalendar,
-                        palette = IconPalette.PLAN_LIGHT,
-                        divider = false,
-                        onClick = onOpenPlans,
-                        trailing = { SmaChevron() },
-                    )
-                }
-            }
-
             item {
                 SmaGroupCard(header = "提醒") {
                     SmaSettingsRow(

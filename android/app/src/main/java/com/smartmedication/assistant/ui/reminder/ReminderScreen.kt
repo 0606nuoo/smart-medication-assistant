@@ -38,7 +38,8 @@ import java.time.LocalDate
  * 服药提醒页。
  *
  * **只有两个操作**：
- * - 「拍照核对并确认服用」——**唯一**能记录已服用的入口（核对在核对页做）；
+ * - 「已服用」——记录这次服用。**有网**就进拍照核对页（核对通过才算服了），
+ *   **断网**就直接确认并提示「未拍照核对」（别把老人卡在吃不了药上）；
  * - 「N分钟后提醒」。
  *
  * 内容必须**可滚动**：小屏（320×568）上标题 + 药物清单 + 按钮会溢出。
@@ -85,6 +86,14 @@ fun ReminderScreen(
                 viewModel.consumeAction()
             }
 
+            // 有网：这一步该去拍照核对页了。
+            // 「已服用」是给老人看的说法，核对是背后的那道闸——
+            // 不用让他先理解"拍照核对"这套词才敢点。
+            ActionState.OpenVerify -> {
+                viewModel.consumeAction()
+                onOpenVerify()
+            }
+
             else -> Unit
         }
     }
@@ -118,7 +127,7 @@ fun ReminderScreen(
                 snoozeMinutes = snoozeMinutes,
                 busy = action == ActionState.Working,
                 onSnooze = { viewModel.snooze() },
-                onOpenVerify = onOpenVerify,
+                onTakeDose = { viewModel.takeDose() },
                 modifier = Modifier.padding(padding),
             )
         }
@@ -132,7 +141,7 @@ internal fun ReminderContent(
     snoozeMinutes: Int,
     busy: Boolean,
     onSnooze: () -> Unit,
-    onOpenVerify: () -> Unit,
+    onTakeDose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -176,7 +185,7 @@ internal fun ReminderContent(
             )
         }
 
-        // 已经吃过了就别再让人点「拍照核对」——那是在骗老人。
+        // 已经吃过了就别再让人点「已服用」——那是在骗老人。
         if (status.isCompleted) {
             Spacer(Modifier.height(Dimens.SpaceLg))
             StatusLabel(status)
@@ -192,13 +201,14 @@ internal fun ReminderContent(
 
         Spacer(Modifier.height(Dimens.SpaceXl))
 
-        // **唯一**能记录已服用的入口：先核对，才谈得上确认。
+        // **主动作只有一个**：老人只认「已服用」这一个说法。
+        // 有网还是断网由 ViewModel 判：有网进拍照核对页，断网直接确认。
         SmaButton(
-            onClick = onOpenVerify,
+            onClick = onTakeDose,
             enabled = !busy,
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Text("拍照核对并确认服用")
+            Text("已服用")
         }
         Spacer(Modifier.height(Dimens.SpaceMd))
         SmaOutlinedButton(
