@@ -5,9 +5,9 @@
 联网时把本地改动同步回后端；后端是**远端镜像**，契约一个字没改。
 `ai/`（AI 识别模块）是 Python 包，内含 mock 与云端两种识别实现。
 
-> 2026-11 起前端已从 Flutter 换成原生 Kotlin。旧的 Flutter 工程完整归档在
-> `legacy/flutter-app/`（`git mv` 过去的，历史保留，仍可运行），**不再是主线**。
-> 它的测试与设计文档仍是原生端的对照参考。
+> 2026-11 起前端已从 Flutter 换成原生 Kotlin。旧的 Flutter 工程已从仓库移除
+> （历史仍留在 git log 里，需要对照时去 `git log -- legacy/` 找），
+> 它验证过的设计决定都保留在原生端与文档里。
 >
 > 2026-11-15 起界面换成 **Pixel 风格**（浅灰底 + 白色圆角分组卡片 + 圆形彩色图标片），
 > 导航收敛为**首页 + 设置**两屏（**取消底部导航栏**），服药记录降级成首页右上角
@@ -40,7 +40,6 @@
 - `docs/` — `README.md`（**文档索引，先看它**）、`api_design.md`（接口契约）、
   `page_design.md`（页面设计）、`android_client_design.md`（原生端设计）、
   `archive/`（归档的历史文档）
-- `legacy/flutter-app/` — 归档的 Flutter 客户端（对照参考，非主线）
 - `ai/` — AI 识别模块（Python 包：mock 与云端两种识别实现）
 
 ## 开发命令
@@ -356,6 +355,25 @@ cd android
   - 两个 PendingIntent **同码、不同 action**，所以撤每日闹钟碰不到稍后提醒。
 - **通知权限没授予就发不出通知**：`NotificationHelper.showReminder` 会静默跳过，
   所以首次进入会申请 `POST_NOTIFICATIONS`，设置页里也能再开。
+- **提醒页的主动作只有「已服用」，后续按有没有网分路**：
+  ⚠️ 2026-11-30 起的老规矩改掉了：以前提醒页只有「拍照核对并确认服用」，
+  「已服用」是个**说给老人听都听不懂**的说法（他不知道"拍照核对"是什么，
+  于是不敢点——**功能存在但等于不存在**）。现在按钮就叫「已服用」，
+  后续由系统决定：
+  - **有网** → 进拍照核对页（照片是防误服最可靠的一道闸，有网就没理由跳过）；
+  - **断网** → **直接确认**（`verified = false`，如实记成「未核对」），
+    并提示「已记录；当前无网络，未拍照核对」。
+  - 断网不能把老人卡在"吃不了药"上——本地库是权威，记录先落本地，
+    有网了再同步上去。
+  - ⚠️ **断网那次的 `verified` 必须是 false**：没核对过就如实记，
+    记成 true 是给后端记一个"核对过"的假账。
+  - 网络判据用 `NET_CAPABILITY_INTERNET`（**不是** `VALIDATED`）：
+    判太严会把"连着 Wi-Fi 但没网"当成离线 → 跳过拍照核对 → 防误服那道闸白没了。
+    真断了核对页会失败，核对页的例外入口「无法核对，直接标记已服用」兜底。
+- **通知要主动撤**：`setAutoCancel(true)` 只在**用户点了通知**时生效——
+  从首页进提醒页、或直接确认了服用，通知还挂在通知栏里。
+  确认服用（两条路都算）后要 `NotificationHelper.cancelReminder(context, planLocalId)`
+  把它撤掉；通知 id 就是 `planLocalId.toInt()`。
 - **`USE_EXACT_ALARM` 在 API 33+ 自动授予且不可撤销**，所以
   `canScheduleExactAlarms()` 恒为 true，设置页的"精确闹钟/去设置"入口实际走不到。
   保留它是因为服药提醒要准时；代价是**上架 Google Play 时受政策限制**
@@ -398,7 +416,7 @@ cd android
   改这个正则要同步改 `docs/api_design.md` 的 2.3 节。
 - **AGP 9 的内置 Kotlin 迁移**：当前用的是经典 DSL + 显式 `org.jetbrains.kotlin.android`
   插件（`gradle.properties` 里 `android.newDsl=false`、`android.builtInKotlin=false`），
-  与 `legacy/flutter-app/android` 相同的已验证组合。AGP 会提示可以迁移到内置 Kotlin，
+  这套组合已经验证过。AGP 会提示可以迁移到内置 Kotlin，
   那次迁移会连带改 DSL 风格，别顺手改。
 
 拍照核对（`POST /ai/identify` + `POST /verify-image`）这一条链路，客户端这边还有这些坑：
@@ -552,6 +570,15 @@ AI 识别药物与药片核对（`POST /ai/identify` + `POST /verify-image`）�
   **测试专用**，
   非空时强制走假实现）。
   **API key 绝不进仓库**，异常消息里也不许带 key。
+- **模型服务地址由部署方给的那个端口决定，默认值只是兜底**：
+  客户端只连部署方给的后端端口，**AI 由后端去调部署方给的模型服务**
+  （客户端压根不直连模型）。表里的默认值只在「环境变量一个都没配」时用得上，
+  而那时 key 也是空的、识别器压根不可用。
+  本机开发走 **magpie 网关**：`SMA_AI_BASE_URL=http://127.0.0.1:3425/v1`、
+  `SMA_AI_MODEL=auto/minimax-m3.1-flash`（**路由组**：某个厂商额度用尽时
+  magpie 自动切别的 provider，不会整条 AI 链路跟着挂）、
+  `SMA_AI_API_KEY=<magpie 客户端令牌>`。
+  magpie 讲的也是 **Responses API**（`{base_url}/responses`），线格式与直连一致。
 - **调模型用标准库 `urllib.request`**，不引入 httpx/requests——仓库的依赖清单里本来就没有它们。
 - **低置信度不许硬判**：置信度低于阈值（0.60）时，
   `matched` 必须为 false、`needs_manual_confirmation` 必须为 true、

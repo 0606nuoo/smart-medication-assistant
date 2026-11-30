@@ -59,6 +59,30 @@
 
 **API key 绝不进仓库**，异常消息里也不许带 key。
 
+### 模型服务地址由部署方提供（默认只是兜底）
+
+上面的默认值**只是兜底**——真正的地址是**部署方给的那个端口**：
+后端自己部署在哪台机器上，就让它去调那台机器能访问到的模型服务。
+表里的默认值只在「环境变量一个都没配」时才会被用上，而那时
+`SMA_AI_API_KEY` 也是空的，识别器压根不可用。
+
+本机开发走 **magpie 网关**（它同时也是 Responses API 的兼容层，
+`{base_url}/responses` 原样可用）：
+
+```bash
+SMA_AI_BASE_URL=http://127.0.0.1:3425/v1 \
+SMA_AI_API_KEY=<magpie 客户端令牌> \
+SMA_AI_MODEL=auto/minimax-m3.1-flash \
+.venv/bin/python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+```
+
+- `SMA_AI_MODEL` 用 **magpie 的路由组** `auto/minimax-m3.1-flash`：
+  某个厂商额度用尽时，magpie 会自动切到别的 provider
+  （例如 MiniMax 中国区 429 时切 OpenRouter），**不会整条 AI 链路跟着挂**。
+- 令牌取 magpie 的客户端令牌（codex 的 `~/.codex/config.toml` 里
+  `experimental_bearer_token` 就是它）。**不要写进仓库**。
+- 其它可用的模型 id 用 `magpie models` 看（形如 `provider/model`）。
+
 ## 测试
 
 ```bash
