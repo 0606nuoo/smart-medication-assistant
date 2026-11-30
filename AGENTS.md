@@ -6,7 +6,9 @@
 `ai/`（AI 识别模块）是 Python 包，内含 mock 与云端两种识别实现。
 
 > 2026-11 起前端已从 Flutter 换成原生 Kotlin。旧的 Flutter 工程已从仓库移除
-> （历史仍留在 git log 里，需要对照时去 `git log -- legacy/` 找），
+> （历史仍留在 git log 里，需要对照时去
+> `git log --follow -- legacy/flutter-app/<文件>` 找；
+> `git log -- legacy/` 只有 5 条且不跟随重命名，查单个文件的历史会漏掉一大半），
 > 它验证过的设计决定都保留在原生端与文档里。
 >
 > 2026-11-15 起界面换成 **Pixel 风格**（浅灰底 + 白色圆角分组卡片 + 圆形彩色图标片），
@@ -407,7 +409,7 @@ cd android
   `SettingsRow.kt`（`SmaSettingsRow`）。
   分组行最小高度 **72dp**（触控目标），图标 `contentDescription = null`
   （行标题已承载语义），独立的悬浮按钮才给描述。
-- **按钮最小高度 64dp 是对老人的承诺**，不是随手定的数（归档的 Flutter 版钉过并有测试断言）。
+- **按钮最小高度 64dp 是对老人的承诺**，不是随手定的数（Flutter 时代的客户端钉过并有测试断言）。
   用 `ui/components/BigButtons.kt` 的四个包装（`SmaButton` / `SmaOutlinedButton` /
   `SmaTonalButton` / `SmaTextButton`），**别再每处写 `.height(64.dp)`**——写十遍就漏一遍。
   对话框里的按钮不套（64dp 高的弹窗按钮会变成怪物）。

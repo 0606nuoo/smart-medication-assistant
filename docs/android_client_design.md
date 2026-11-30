@@ -266,7 +266,8 @@ localPlanId → {
 - 点击通知 → `MainActivity`（`singleTop`）→ 收到 `EXTRA_OPEN_PLAN_LOCAL_ID` → 跳对应提醒页。
 - **确认服用后要主动撤通知**（`NotificationHelper.cancelReminder`）：
   `setAutoCancel(true)` 只在**用户点了通知**时生效——从首页进提醒页、
-  或直接确认了服用，通知还挂在通知栏里。通知 id 就是 `planLocalId.toInt()`。
+  或直接确认了服用，通知还挂在通知栏里。通知 id = `reminderSlotId(planLocalId)`——
+  与闹钟请求码同一套换算，越界当场报错，不静默截断。
 
 ### 4.3.1 提醒页的「已服用」：按有没有网分路
 
@@ -483,7 +484,7 @@ JVM 单测（`ui/components/StatusVisualsTest.kt`）直接断言
 状态的原始值在 `ui/theme/StatusPalette.kt`（纯 Kotlin，不引 Compose），
 **对比度由 `StatusContrastTest` 钉住**：作为正文颜色压在**卡片底色**上时
 必须 ≥ 4.5:1（WCAG AA），浅色底与深色底各测一遍。
-这条是归档的 Flutter 版有、原生版丢掉的承诺（Flutter 版当时也用对比度测试钉住了）。
+这条是 Flutter 时代的客户端有、原生版丢掉的承诺（Flutter 版当时也用对比度测试钉住了）。
 
 #### 「已结束」是**计划状态**，不是服药状态
 
@@ -530,7 +531,7 @@ JVM 单测（`ui/components/StatusVisualsTest.kt`）直接断言
 
 ### 6.3 按钮的 64dp 承诺
 
-**64×64dp 是本项目对老年用户的承诺**，不是随手定的数：归档的 Flutter 版把
+**64×64dp 是本项目对老年用户的承诺**，不是随手定的数：Flutter 时代的客户端把
 `FilledButton` / `OutlinedButton` / `TextButton` 的 `minimumSize` 全部钉在 64×64，
 还写了测试断言。
 

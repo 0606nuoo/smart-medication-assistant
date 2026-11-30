@@ -6,7 +6,7 @@ import org.junit.Test
 /**
  * 状态色的**对比度守卫**。
  *
- * 归档的 Flutter 版在 `contrast_test.dart` 里就把 WCAG AA 的 4.5:1 钉住了
+ * Flutter 时代的客户端在 `contrast_test.dart` 里就把 WCAG AA 的 4.5:1 钉住了
  * （正文对比度，实测相机预览区 13.26:1 / 9.57:1），原生版却一个对比度断言都没有。
  * 这一条补回来——状态色是老人扫一眼就要读的字，**看不清就等于没有**。
  *

@@ -16,7 +16,7 @@ import androidx.compose.ui.unit.dp
  * 页面级按钮的最小高度。
  *
  * **64dp 是本项目对老年用户的承诺**，不是随手定的数：
- * 归档的 Flutter 版把 `FilledButton` / `OutlinedButton` / `TextButton` 的
+ * Flutter 时代的客户端把 `FilledButton` / `OutlinedButton` / `TextButton` 的
  * `minimumSize` 全部钉在 64×64，还写了测试断言它。
  * 迁移到 Compose 后这条规则丢了一半——只有提醒页那几个按钮是 64dp，
  * 首页「查看提醒」、加载失败的「重试」都还是 M3 默认的 40dp。

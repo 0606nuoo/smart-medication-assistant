@@ -17,7 +17,7 @@ import java.util.concurrent.TimeUnit
 /**
  * `ApiClient` 的契约测试。
  *
- * 逐条对应归档的 Flutter 版（500 行用例）里的失败路径——
+ * 逐条对应 Flutter 时代的客户端（500 行用例）里的失败路径——
  * 那套用例已经把后端契约的坑踩了个遍，移植过来才敢让 Kotlin 版上线。
  */
 class ApiClientTest {
