@@ -49,6 +49,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -256,7 +257,6 @@ fun PlanFormScreen(
                 draft = identifyDraft,
                 editing = identifyTargetIndex != null,
                 onNameChange = viewModel::onIdentifyNameChange,
-                onAppearanceChange = viewModel::onIdentifyAppearanceChange,
                 onCountChange = viewModel::onIdentifyCountChange,
                 onTakePhoto = {
                     val file = PhotoCapture.newCaptureFile(context)
@@ -290,10 +290,9 @@ fun PlanFormScreen(
 }
 
 /**
- * 药物列表里的一行：缩略图 + 药名 + 数量 + 备注 + 外观描述（小字）。
+ * 药物列表里的一行：缩略图 + 药名 + 数量 + 备注。
  *
- * **外观描述不在这里编辑**——它是 AI 回填的，在「识别药物」子流程里改。
- * 这里只作小字展示，让人看得见这味药长什么样。
+ * **外观描述不在这里展示**——它仍保留在数据里用于同步和核对，但不在界面上显示。
  */
 @Composable
 private fun MedicineRow(
@@ -358,18 +357,21 @@ private fun MedicineRow(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
-            if (medicine.appearance.isNotBlank()) {
-                Spacer(Modifier.height(Dimens.SpaceXs))
-                Text(
-                    text = medicine.appearance,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
             SmaTextButton(onClick = onIdentify) {
                 Icon(Icons.Outlined.PhotoCamera, contentDescription = null)
                 Spacer(Modifier.width(Dimens.SpaceSm))
                 Text(if (medicine.photoPath == null) "拍照识别" else "重新识别")
+            }
+            // ⚠️ **改了药名但没重拍照片** → 照片上读到的名字与现在的药名对不上。
+            // 保存时会被拦住（见 PlanFormViewModel.save），但**当场就要说**——
+            // 否则老人一路填完，点「保存计划」才被拦，得回头找是哪一味药。
+            val mismatch = drugNameMismatch(medicine.name, medicine.readName)
+            if (mismatch != null) {
+                Text(
+                    text = mismatch,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.error,
+                )
             }
         }
     }
@@ -420,6 +422,11 @@ private fun PhotoThumbnail(
  *
  * 四种状态必须分得开：「还没选图」「正在识别」「有结果」「失败」。
  * **失败时照片还在**——用户可以「手动填写」照样把这一味药加进计划。
+ *
+ * ⚠️ **药名输入框在所有状态下都在**（在状态分发**之前**）：
+ * 药名是**用户手输**的 —— 老人照着药盒先把名字打上，再拍照让 AI 验证。
+ * 要是把药名框藏在「有结果」态里，老人就得**先拍照**才能填名字 ——
+ * 顺序反了：他手上有药盒，药名就在眼前，为什么要等 AI 拍完才能写。
  */
 @Composable
 private fun IdentifySheet(
@@ -427,7 +434,6 @@ private fun IdentifySheet(
     draft: IdentifyDraft,
     editing: Boolean,
     onNameChange: (String) -> Unit,
-    onAppearanceChange: (String) -> Unit,
     onCountChange: (String) -> Unit,
     onTakePhoto: () -> Unit,
     onPickPhoto: () -> Unit,
@@ -450,6 +456,13 @@ private fun IdentifySheet(
         )
         Spacer(Modifier.height(Dimens.SpaceMd))
 
+        // ⚠️ **药名框常驻**：药名是用户手输的，随时都能改。
+        IdentifyNameField(
+            draft = draft,
+            onNameChange = onNameChange,
+        )
+        Spacer(Modifier.height(Dimens.SpaceMd))
+
         if (photoBytes != null) {
             PhotoThumbnail(bytes = photoBytes, hasPhoto = true, onClick = onTakePhoto)
             Spacer(Modifier.height(Dimens.SpaceMd))
@@ -458,8 +471,14 @@ private fun IdentifySheet(
         when (phase) {
             is IdentifyPhase.Idle -> {
                 Text(
-                    text = "把药盒或药片拍清楚，系统帮你把药名填好",
+                    text = "把药盒或药板拍清楚，让显示药名的部分露出来",
                     style = MaterialTheme.typography.bodyLarge,
+                )
+                Spacer(Modifier.height(Dimens.SpaceSm))
+                Text(
+                    text = "这样系统才能认准药名",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Spacer(Modifier.height(Dimens.SpaceLg))
                 SmaButton(
@@ -507,10 +526,10 @@ private fun IdentifySheet(
             }
 
             is IdentifyPhase.Done -> {
-                IdentifyFields(
+                ReadNameHint(draft = draft)
+                Spacer(Modifier.height(Dimens.SpaceSm))
+                CountField(
                     draft = draft,
-                    onNameChange = onNameChange,
-                    onAppearanceChange = onAppearanceChange,
                     onCountChange = onCountChange,
                 )
                 Spacer(Modifier.height(Dimens.SpaceLg))
@@ -539,16 +558,16 @@ private fun IdentifySheet(
                 Spacer(Modifier.height(Dimens.SpaceSm))
                 if (draft.photoPath != null) {
                     // **照片没丢**：用户可以自己打药名，一样能把这一味药加进计划。
+                    // ⚠️ 识别失败 → 没读到药名 → **不比对**（readName 是 null），
+                    // 「手动填写并加入计划」这条路仍然通。
                     Text(
                         text = "照片已经存好了，可以直接手写药名",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Spacer(Modifier.height(Dimens.SpaceSm))
-                    IdentifyFields(
+                    CountField(
                         draft = draft,
-                        onNameChange = onNameChange,
-                        onAppearanceChange = onAppearanceChange,
                         onCountChange = onCountChange,
                     )
                     Spacer(Modifier.height(Dimens.SpaceLg))
@@ -571,33 +590,35 @@ private fun IdentifySheet(
     }
 }
 
-/** 识别结果里可编辑的字段：药名、外观描述、数量、置信度提示。 */
+/**
+ * 药名输入框（**常驻**在识别弹层里）。
+ *
+ * ⚠️ **药名是用户手输的** —— AI 不再回填它。
+ * 老人照着药盒把名字打上，AI 从照片上读出的名字只用来**比对**。
+ */
 @Composable
-private fun IdentifyFields(
+private fun IdentifyNameField(
     draft: IdentifyDraft,
     onNameChange: (String) -> Unit,
-    onAppearanceChange: (String) -> Unit,
-    onCountChange: (String) -> Unit,
 ) {
     OutlinedTextField(
         value = draft.name,
         onValueChange = onNameChange,
         label = { Text("药物名称") },
-        // AI 认错了要能改——照片才是核对的基准。
-        supportingText = { Text("AI 认错了可以直接改") },
+        // 药名不是 AI 给的 —— 提示要说清**从哪儿抄**：
+        // 药盒或药板上印着的名字。
+        supportingText = { Text("请填写药盒或药板上写的药名") },
         singleLine = true,
         modifier = Modifier.fillMaxWidth(),
     )
-    Spacer(Modifier.height(Dimens.SpaceSm))
-    OutlinedTextField(
-        value = draft.appearance,
-        onValueChange = onAppearanceChange,
-        label = { Text("外观描述") },
-        supportingText = { Text("颜色、形状、刻字；例如：白色圆形片") },
-        singleLine = true,
-        modifier = Modifier.fillMaxWidth(),
-    )
-    Spacer(Modifier.height(Dimens.SpaceSm))
+}
+
+/** 数量。 */
+@Composable
+private fun CountField(
+    draft: IdentifyDraft,
+    onCountChange: (String) -> Unit,
+) {
     OutlinedTextField(
         value = draft.count,
         onValueChange = onCountChange,
@@ -606,14 +627,40 @@ private fun IdentifyFields(
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
         modifier = Modifier.width(96.dp),
     )
-    if (draft.confidence > 0.0) {
-        Spacer(Modifier.height(Dimens.SpaceXs))
-        Text(
-            text = "识别置信度 ${(draft.confidence * 100).toInt()}%",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+}
+
+/**
+ * AI 从照片上读到的药名，以及它与手输值是否对得上。
+ *
+ * ⚠️ **只显示读到的名字，不显示置信度** —— 老人看不懂那个百分比，
+ * 看了反而慌。「对不对得上」才是他能行动的信息。
+ */
+@Composable
+private fun ReadNameHint(draft: IdentifyDraft, modifier: Modifier = Modifier) {
+    val read = draft.readName
+    // 没跑识别 → 没什么可显示的。
+    if (read == null) return
+
+    val mismatch = drugNameMismatch(draft.name, read)
+    val text: String
+    val color: Color
+    when {
+        mismatch != null -> {
+            text = mismatch
+            color = MaterialTheme.colorScheme.error
+        }
+
+        else -> {
+            text = "照片上的药名是「$read」，与您填的一致"
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        }
     }
+    Text(
+        text = text,
+        style = MaterialTheme.typography.bodyMedium,
+        color = color,
+        modifier = modifier.fillMaxWidth(),
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

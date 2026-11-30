@@ -369,6 +369,10 @@ class ApiClient(
                 throw ApiException(
                     if (!message.isNullOrEmpty()) message else MESSAGE_REQUEST_FAILED,
                     code,
+                    // 机器可读的失败类别（如「药名对不上」）。
+                    // 页面要按失败原因给不同的出路时靠它 ——
+                    // 「重新拍照」与「同图重试」不能混。
+                    errorCode = envelope?.stringField("error_code"),
                 )
             }
 

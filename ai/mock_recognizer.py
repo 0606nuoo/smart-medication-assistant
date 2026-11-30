@@ -26,7 +26,8 @@ class MockRecognizer:
     * extra：判定全部是同一种药，但**明确说**照片里有计划外的药
       （→ differences 里的 extra）；
     * short：判定少给最后一项（那味药缺判定 → 人工确认）；
-    * unknown：识别给不出药名；判定全部「说不准」且置信度低。
+    * unknown：识别给不出药名；判定全部「说不准」且置信度低；
+    * wrongname：图对图判定认为同一种药，但读到的药名与计划不一致。
 
     ⚠️ unknown 模式的 is_same_drug 必须**真的**是 None（三态里的「说不准」）。
     写成 False 就把「没把握」误报成「确定不是同一种药」——那是事实错误，
@@ -49,7 +50,7 @@ class MockRecognizer:
 
         if self.mode == "unknown":
             return IdentifiedMedicine(
-                name="unknown",
+                name="",
                 appearance="",
                 description="",
                 count=1,
@@ -88,6 +89,7 @@ class MockRecognizer:
                         count=0,
                         confidence=0.4,
                         note="说不准",
+                        read_name=None,
                     )
                     for index in indices
                 ),
@@ -106,6 +108,7 @@ class MockRecognizer:
                         count=0,
                         confidence=0.9,
                         note="照片里没有这种药",
+                        read_name=self._expected_name(plan, index),
                     )
                     for index in indices
                 ),
@@ -123,6 +126,7 @@ class MockRecognizer:
                         count=self._expected_count(plan, index) + 1,
                         confidence=0.9,
                         note="多了一片",
+                        read_name=self._expected_name(plan, index),
                     )
                     for index in indices
                 ),
@@ -140,6 +144,7 @@ class MockRecognizer:
                         count=self._expected_count(plan, index),
                         confidence=0.95,
                         note="包装一致",
+                        read_name=self._expected_name(plan, index),
                     )
                     for index in indices
                 ),
@@ -159,8 +164,28 @@ class MockRecognizer:
                         count=self._expected_count(plan, index),
                         confidence=0.95,
                         note="包装一致",
+                        read_name=self._expected_name(plan, index),
                     )
                     for index in trimmed
+                ),
+                reference_indices=indices,
+                has_extra_medicine=False,
+            )
+
+        if self.mode == "wrongname":
+            # 图对图认为同一种药，但照片上读到的药名与计划不一致。
+            # 这条模式专门覆盖「药名不符 → 整次核对直接失败」。
+            return VerifyJudgement(
+                verdicts=tuple(
+                    MedicineVerdict(
+                        index=index,
+                        is_same_drug=True,
+                        count=self._expected_count(plan, index),
+                        confidence=0.95,
+                        note="包装一致",
+                        read_name=self._wrong_name(plan, index),
+                    )
+                    for index in indices
                 ),
                 reference_indices=indices,
                 has_extra_medicine=False,
@@ -174,6 +199,7 @@ class MockRecognizer:
                     count=self._expected_count(plan, index),
                     confidence=0.95,
                     note="包装一致",
+                    read_name=self._expected_name(plan, index),
                 )
                 for index in indices
             ),
@@ -181,6 +207,18 @@ class MockRecognizer:
             # **明确**没有计划外的药。
             has_extra_medicine=False,
         )
+
+    @staticmethod
+    def _expected_name(plan: PlanSnapshot, index: int) -> str:
+        if 0 <= index < len(plan.medicines):
+            return plan.medicines[index].name
+        return ""
+
+    @staticmethod
+    def _wrong_name(plan: PlanSnapshot, index: int) -> str:
+        expected = MockRecognizer._expected_name(plan, index)
+        wrong = "完全不同的药名"
+        return wrong if wrong != expected else "另一种药片"
 
     @staticmethod
     def _expected_count(plan: PlanSnapshot, index: int) -> int:

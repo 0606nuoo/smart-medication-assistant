@@ -141,6 +141,19 @@ def _as_optional_text(value) -> Optional[str]:
     return text or None
 
 
+def _as_read_name(value) -> Optional[str]:
+    """解析本次照片上读到的药名，保留三态。
+
+    None 是模型没说；空字符串是照片上确实没有药名；非空字符串是实际读数。
+    不能把空串折叠成 None，否则「没药名」会被误当成「说不准」。
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        return None
+    return value.strip()
+
+
 def _as_tristate(value) -> Optional[bool]:
     """三态：True / False / None（说不准）。
 
@@ -247,6 +260,7 @@ class VlmRecognizer:
                 confidence=_as_float(item.get("confidence")),
                 note=_as_optional_text(item.get("note")) or "",
                 appearance=_as_optional_text(item.get("appearance")),
+                read_name=_as_read_name(item.get("read_name")),
             ))
 
         return VerifyJudgement(

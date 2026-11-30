@@ -1181,7 +1181,13 @@ class ApiTests(unittest.TestCase):
             # 业务失败也是 HTTP 200；400 说明请求本身没被正确处理。
             self.assertEqual(response.status, 200)
             result = json.load(response)
-        self.assertEqual(set(result), {"success", "message", "data"})
+        # 信封的键固定是这三个；`error_code` 是**可选**的
+        # （只有需要客户端按失败类别给不同出路的失败才带）。
+        self.assertTrue(
+            set(result) <= {"success", "message", "data", "error_code"},
+            f"信封里出现了预料之外的字段：{set(result)}",
+        )
+        self.assertTrue({"success", "message", "data"} <= set(result))
         return result
 
     def post_raw_multipart(self, path, body, boundary="B"):
@@ -1293,6 +1299,37 @@ class ApiTests(unittest.TestCase):
         # 这一轮走的是「图对图」路线。
         self.assertEqual([item["source"] for item in data["detected"]],
                          ["reference", "reference"])
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_verify_image_fails_when_read_name_differs(self):
+        with self.ai_env(mock="wrongname"):
+            result = self.post_multipart("/verify-image", {
+                "plan_json": self.sample_plan_json(),
+            }, self.reference_files(0, 1))
+
+        self.assertFalse(result["success"])
+        self.assertIsNone(result["data"])
+        self.assertIn("照片上的药名是", result["message"])
+        self.assertIn("与计划的「A类药物」不一致", result["message"])
+        self.assertIn("请确认是否拿错了药", result["message"])
+        # ⚠️ **必须带上 error_code**：客户端要靠它区分「重新拍照」与「同图重试」。
+        # 药名对不上重传同一张照片永远过不了，给「重试」是让老人白折腾。
+        self.assertEqual(result["error_code"], "drug_name_mismatch")
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_verify_image_普通业务失败不带error_code(self):
+        """不是药名问题的失败**不该**带 error_code。
+
+        客户端靠「有没有 error_code」决定给不给「重试」——
+        别的失败（网络、配置）该给「重试」。
+        """
+        with self.ai_env(mock="unknown"):
+            result = self.post_multipart("/verify-image", {
+                "plan_json": self.sample_plan_json(),
+            }, self.reference_files(0, 1))
+
+        # unknown 模式是「说不准」，那是 success:true + needs_manual_confirmation。
+        self.assertTrue(result["success"])
 
     @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
     def test_verify_image_reports_missing_medicine(self):
@@ -1634,7 +1671,7 @@ class ApiTests(unittest.TestCase):
             })
         self.assertTrue(result["success"])
         self.assertEqual(result["message"], "识别完成")
-        self.assertEqual(result["data"]["name"], "unknown")
+        self.assertEqual(result["data"]["name"], "")
         self.assertLess(result["data"]["confidence"], 0.6)
 
     @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")

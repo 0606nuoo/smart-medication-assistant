@@ -15,7 +15,6 @@ import androidx.compose.material.icons.outlined.EditCalendar
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Medication
 import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
@@ -32,6 +31,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.smartmedication.assistant.data.sync.SyncStatus
+import com.smartmedication.assistant.domain.DoseWindow
+import com.smartmedication.assistant.domain.DoseWindowState
 import com.smartmedication.assistant.domain.TimeFormat
 import com.smartmedication.assistant.domain.model.LocalPlan
 import com.smartmedication.assistant.ui.components.LoadErrorView
@@ -41,7 +42,6 @@ import com.smartmedication.assistant.ui.components.SmaGroupCard
 import com.smartmedication.assistant.ui.components.SmaGroupRow
 import com.smartmedication.assistant.ui.components.SmaSettingsRow
 import com.smartmedication.assistant.ui.components.SmaTextButton
-import com.smartmedication.assistant.ui.components.SmaTonalButton
 import com.smartmedication.assistant.ui.components.StatusLabel
 import com.smartmedication.assistant.ui.components.UiState
 import com.smartmedication.assistant.ui.records.RecordsSheet
@@ -49,6 +49,7 @@ import com.smartmedication.assistant.ui.records.RecordsViewModel
 import com.smartmedication.assistant.ui.theme.Dimens
 import com.smartmedication.assistant.ui.theme.IconPalette
 import java.time.LocalDate
+import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
 import java.util.Locale
@@ -85,12 +86,15 @@ internal object HomeGroupTags {
 fun HomeScreen(
     viewModel: HomeViewModel,
     recordsViewModel: RecordsViewModel,
-    onOpenReminder: (LocalPlan) -> Unit,
+    onOpenReminder: (Long) -> Unit,
     onOpenPlans: () -> Unit,
     onOpenSettings: () -> Unit,
+    onNotify: (String) -> Unit,
     onSyncNow: () -> Unit = {},
     /** 回到前台时的节流同步（引擎内部会限流，不是每次都打后端）。 */
     onAutoSync: () -> Unit = {},
+    /** 点击那一刻的当前时刻。注入是为了仪器测试能固定时间。 */
+    now: () -> LocalDateTime = { LocalDateTime.now() },
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val syncStatus by viewModel.syncStatus.collectAsStateWithLifecycle()
@@ -115,7 +119,9 @@ fun HomeScreen(
         onOpenPlans = onOpenPlans,
         onOpenSettings = onOpenSettings,
         onOpenRecords = { showRecords = true },
+        onNotify = onNotify,
         onSyncNow = onSyncNow,
+        now = now,
         modifier = Modifier.fillMaxSize(),
     )
 
@@ -138,14 +144,18 @@ fun HomeScreen(
 internal fun HomeContent(
     state: UiState<HomeData>,
     onRetry: () -> Unit,
-    onOpenReminder: (LocalPlan) -> Unit,
+    onOpenReminder: (Long) -> Unit,
     onOpenPlans: () -> Unit = {},
     onOpenSettings: () -> Unit = {},
     /** 打开服药记录底部弹层。默认空实现：仪器测试喂状态时不需要它。 */
     onOpenRecords: () -> Unit = {},
+    /** 提示条：走全局那一个（见 SmaApp），首页自己不要挂 SnackbarHost。 */
+    onNotify: (String) -> Unit = {},
     onSyncNow: () -> Unit = {},
     modifier: Modifier = Modifier,
     syncStatus: SyncStatus = SyncStatus(),
+    /** 点击那一刻的当前时刻。注入是为了仪器测试能固定时间。 */
+    now: () -> LocalDateTime = { LocalDateTime.now() },
 ) {
     when (val current = state) {
         is UiState.Loading -> LoadingView(modifier.fillMaxSize())
@@ -163,7 +173,9 @@ internal fun HomeContent(
             onOpenPlans = onOpenPlans,
             onOpenSettings = onOpenSettings,
             onOpenRecords = onOpenRecords,
+            onNotify = onNotify,
             onSyncNow = onSyncNow,
+            now = now,
             modifier = modifier,
         )
     }
@@ -173,13 +185,22 @@ internal fun HomeContent(
 private fun TodayContent(
     today: HomeData,
     syncStatus: SyncStatus,
-    onOpenReminder: (LocalPlan) -> Unit,
+    onOpenReminder: (Long) -> Unit,
     onOpenPlans: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenRecords: () -> Unit,
+    onNotify: (String) -> Unit,
     onSyncNow: () -> Unit,
+    now: () -> LocalDateTime,
     modifier: Modifier = Modifier,
 ) {
+    // 列表这一行属于**哪一天**——时间闸门要锚到它，不能锚到「点击时的今天」。
+    // 前台跨零点没重算时，列表还是昨天的（date = 昨天），这时点昨天 23:50 那行
+    // 才判得对。详见 DoseWindow 的类注释。
+    val listDate = remember(today.date) {
+        runCatching { LocalDate.parse(today.date) }.getOrElse { now().toLocalDate() }
+    }
+
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(Dimens.ScreenPadding),
@@ -204,7 +225,6 @@ private fun TodayContent(
                 next = today.nextPlan,
                 nextDate = today.nextDoseDate,
                 nextDosePlan = today.nextDosePlan,
-                onOpenReminder = onOpenReminder,
             )
         }
 
@@ -229,8 +249,34 @@ private fun TodayContent(
                             iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
                             divider = index != today.entries.lastIndex,
                             testTag = "plan-row-${entry.planLocalId}",
+                            // 点计划行 = 进这一条的服药提醒页。
+                            // 但只在**这一顿的时间窗口内**才进得去
+                            // （提前 30 分钟 ~ 晚 60 分钟，见 DoseWindow）。
+                            // 窗外点了不动，只弹一句提示——
+                            // 老人早到/晚到都不该被挡在「该吃药」这件事之外。
+                            onClick = {
+                                when (DoseWindow.stateOf(entry.time, listDate, now())) {
+                                    DoseWindowState.WITHIN -> onOpenReminder(entry.planLocalId)
+
+                                    DoseWindowState.TOO_EARLY ->
+                                        onNotify("还没到 ${entry.time} 的服药时间")
+
+                                    // ⚠️ 「已经过了」容易被读成「今天不用吃了」——
+                                    // 那是一句假事实。这一顿照样能吃，
+                                    // 所以把路指出来：通知栏里那条提醒还在。
+                                    DoseWindowState.TOO_LATE ->
+                                        onNotify("已经过了 ${entry.time} 的服药时间，请打开通知栏里的提醒")
+
+                                    // 列表停在昨天（App 停在前台跨了零点）。
+                                    // 放进去的话，昨天那顿会被记到今天。
+                                    DoseWindowState.EXPIRED ->
+                                        onNotify("这一顿已经过期了，请重新打开首页")
+                                }
+                            },
                             trailing = {
                                 StatusLabel(entry.status)
+                                // 「›」告诉老人这行能点进去。
+                                SmaChevron()
                             },
                         )
                     }
@@ -317,13 +363,16 @@ private fun SyncStrip(syncStatus: SyncStatus, onSyncNow: () -> Unit) {
  *
  * `next == null` 只有一种含义：**本地库说今天确实没有要吃的药**。
  * 「还没取到」由外层的三态处理，绝不会走到这里。
+ *
+ * ⚠️ **这张卡整体不可点**：以前它里面嵌着一颗「查看提醒」按钮，
+ * 按钮和卡片两层，老人得点对地方。现在入口统一到「今日服药计划」的行
+ * （那里有时间闸门），这张卡只负责**显示**下一顿。
  */
 @Composable
 private fun NextDoseCard(
     next: LocalPlan?,
     nextDate: LocalDate?,
     nextDosePlan: LocalPlan?,
-    onOpenReminder: (LocalPlan) -> Unit,
 ) {
     val displayedPlan = next ?: nextDosePlan
     if (displayedPlan == null) {
@@ -389,17 +438,7 @@ private fun NextDoseCard(
                     modifier = Modifier.padding(vertical = Dimens.SpaceXs),
                 )
             }
-            Spacer(Modifier.height(Dimens.SpaceMd))
-            // 白底蓝字：M3 默认的淡紫按钮压在浅蓝卡片上发灰，看不清。
-            SmaTonalButton(
-                onClick = { onOpenReminder(displayedPlan) },
-                colors = ButtonDefaults.filledTonalButtonColors(
-                    containerColor = MaterialTheme.colorScheme.surface,
-                    contentColor = MaterialTheme.colorScheme.primary,
-                ),
-            ) {
-                Text("查看提醒")
-            }
+            // 这里**没有**按钮：入口在下面的「今日服药计划」的行上。
         }
     }
 }

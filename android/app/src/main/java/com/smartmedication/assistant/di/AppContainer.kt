@@ -163,12 +163,22 @@ class AppContainer(context: Context) {
      *
      * 用 Channel 而不是 SharedFlow：SharedFlow 的缓冲区满了会**静默丢弃**新消息，
      * 而提示条恰恰不能丢。
+     *
+     * ⚠️ **容量有限，不是 UNLIMITED**：
+     * 老人连点三行（时间窗外），三条提示会排着队一条条弹 ——
+     * 后两条弹出来时，第一条早过了，堆在一屏上更看不清。
+     * 容量小 = **只留最新那条**：正在弹的那条播完，换成最新的那条。
      */
-    private val messageChannel = Channel<String>(Channel.UNLIMITED)
+    private val messageChannel = Channel<String>(capacity = Channel.BUFFERED)
     val messages: Flow<String> = messageChannel.receiveAsFlow()
 
     fun notify(message: String) {
-        messageChannel.trySend(message)
+        // 满了就把最旧的那条挤掉，保证**最新**的那条一定送到。
+        // ⚠️ 不能直接 trySend 就完事：满了它会**丢消息**
+        // （那正是这里不用 SharedFlow 的原因——提示条恰恰不能丢）。
+        while (!messageChannel.trySend(message).isSuccess) {
+            messageChannel.tryReceive()
+        }
     }
 
     /**

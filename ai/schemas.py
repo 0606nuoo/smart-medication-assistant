@@ -71,6 +71,15 @@ class MedicineVerdict:
     confidence: float = 0.0
     note: str = ""
     appearance: Optional[str] = None
+    read_name: Optional[str] = None
+    """本次照片（第一张）上读到的药名。
+
+    三态必须真正区分开：
+
+    - None：模型没说（说不准），转人工确认；
+    - ""：模型读了，但照片上没有药名，核对直接失败；
+    - 非空字符串：实际读到的药名，必须与计划里的药名一致。
+    """
 
 
 @dataclass(frozen=True)
@@ -132,3 +141,5 @@ class CompareResult:
     differences: Tuple[Difference, ...]
     result_message: str
     needs_manual_confirmation: bool
+    fatal_error: Optional[str] = None
+    """药名前提失败的硬错误；它不是「说不准」，也不是差异条目。"""

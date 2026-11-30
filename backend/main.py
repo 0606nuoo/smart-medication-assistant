@@ -83,6 +83,13 @@ MAX_REFERENCE_IMAGES = 10
 # 核对请求的总大小上限：多张照片一起来，比单图请求大得多。
 MAX_VERIFY_REQUEST_BYTES = 32_000_000
 
+# 业务失败的机器可读类别。
+# ⚠️ **药名对不上要给客户端一个信号**：那次的出路是「重新拍照」，
+# 而网络错误的出路是「重试」（拿同一张照片重传）。
+# 只给一句中文的话，客户端分不出两者，就会给错按钮 ——
+# 对着同一张错照片重传一万次，永远过不了。
+ERROR_CODE_NAME_MISMATCH = "drug_name_mismatch"
+
 
 class MedicineCreate(BaseModel):
     name: str
@@ -301,13 +308,26 @@ def repeat_payload(row) -> dict:
     }
 
 
-def business_failure(message):
-    """业务失败的统一响应体。HTTP 仍是 200，与现有接口保持一致。"""
-    return {
+def business_failure(message, error_code=None):
+    """业务失败的统一响应体。HTTP 仍是 200，与现有接口保持一致。
+
+    [error_code] 可选：给客户端一个**机器可读**的失败类别。
+    页面要按失败原因给不同的出路时用 —— 比如「药名对不上」要给
+    「重新拍照」，而网络错误要给「重试」（同一张照片重传）。
+    只给一句中文的话，客户端分不出这两者，
+    就会给错按钮（对着同一张错照片重传一万次）。
+
+    ⚠️ **没给就不出现这个字段**（不是给 null）：
+    契约里多一个恒为 null 的字段没意义，还会让客户端到处判空。
+    """
+    body = {
         "success": False,
         "message": message,
         "data": None,
     }
+    if error_code is not None:
+        body["error_code"] = error_code
+    return body
 
 
 def load_plan_snapshot(plan_id):
@@ -1100,6 +1120,11 @@ async def verify_image(request: Request):
         return business_failure("识别结果无法解析，请重新拍照")
 
     outcome = compare(plan, judgement)
+    if outcome.fatal_error is not None:
+        # 药名前提失败是硬错误：不是「说不准」，也不是数量差异。
+        # ⚠️ **带上 error_code**：客户端要靠它区分「重新拍照」与「同图重试」——
+        # 药名对不上重传同一张照片，永远过不了。
+        return business_failure(outcome.fatal_error, error_code=ERROR_CODE_NAME_MISMATCH)
 
     return {
         "success": True,

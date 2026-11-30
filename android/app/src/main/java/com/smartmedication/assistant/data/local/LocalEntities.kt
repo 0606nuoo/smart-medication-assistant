@@ -58,7 +58,12 @@ data class LocalMedicineEntity(
     val count: Int,
     val note: String? = null,
     /**
-     * 外观描述（可选）：散装药片拍照读不出药名，只能靠这段人工标注对上。
+     * 外观描述（可选）：AI 识别时自动回填的颜色、形状、刻字等描述。
+     *
+     * ⚠️ **它不参与身份认定，也不再展示给用户**：
+     * 身份认定靠**图对图** + **照片上的药名**。
+     * 字段留着是因为**后端 `medicines.appearance` 是真实列**，
+     * 同步对账要比它 —— 删了会让本地与远端镜像漂移。
      *
      * 纯增量字段：旧 JSON 缺这个 key 时解码成 null，**不需要迁移**，
      * 所以本地的 `schemaVersion` 保持 1 不变。

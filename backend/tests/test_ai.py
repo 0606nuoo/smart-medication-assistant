@@ -59,7 +59,8 @@ def make_plan(*medicines):
     )
 
 
-def verdict(index, is_same_drug, count=1, confidence=0.95, note="", appearance=None):
+def verdict(index, is_same_drug, count=1, confidence=0.95, note="",
+            appearance=None, read_name=None):
     """造一条判定。is_same_drug 是三态：True / False / None（说不准）。"""
     return MedicineVerdict(
         index=index,
@@ -68,6 +69,7 @@ def verdict(index, is_same_drug, count=1, confidence=0.95, note="", appearance=N
         confidence=confidence,
         note=note,
         appearance=appearance,
+        read_name=read_name,
     )
 
 
@@ -95,8 +97,8 @@ class CompareTests(unittest.TestCase):
             PlanMedicine("维生素C片", 2),
         )
         result = compare(plan, judgement(
-            verdict(0, True, count=1),
-            verdict(1, True, count=2),
+            verdict(0, True, count=1, read_name="阿司匹林肠溶片"),
+            verdict(1, True, count=2, read_name="维生素C片"),
         ))
 
         self.assertTrue(result.matched)
@@ -114,7 +116,8 @@ class CompareTests(unittest.TestCase):
         """
         plan = make_plan(PlanMedicine("阿司匹林肠溶片", 1, "白色圆形片"))
         result = compare(plan, judgement(
-            verdict(0, True, count=1, note="颜色形状一致"),
+            verdict(0, True, count=1, note="颜色形状一致",
+                    read_name="阿司匹林肠溶片"),
         ))
 
         self.assertTrue(result.matched)
@@ -123,7 +126,9 @@ class CompareTests(unittest.TestCase):
 
     def test_数量不符时给数量不一致(self):
         plan = make_plan(PlanMedicine("A类药物", 2))
-        result = compare(plan, judgement(verdict(0, True, count=1)))
+        result = compare(plan, judgement(verdict(
+            0, True, count=1, read_name="A类药物"
+        )))
 
         self.assertFalse(result.matched)
         self.assertEqual(len(result.differences), 1)
@@ -139,7 +144,9 @@ class CompareTests(unittest.TestCase):
 
     def test_不是同一种药时算没拍到(self):
         plan = make_plan(PlanMedicine("A类药物", 1))
-        result = compare(plan, judgement(verdict(0, False, count=0)))
+        result = compare(plan, judgement(verdict(
+            0, False, count=0, read_name="A类药物"
+        )))
 
         self.assertFalse(result.matched)
         self.assertEqual(len(result.differences), 1)
@@ -152,7 +159,9 @@ class CompareTests(unittest.TestCase):
 
     def test_说不准时只提示人工确认(self):
         plan = make_plan(PlanMedicine("A类药物", 1))
-        result = compare(plan, judgement(verdict(0, None, count=0, confidence=0.9)))
+        result = compare(plan, judgement(verdict(
+            0, None, count=0, confidence=0.9, read_name="A类药物"
+        )))
 
         self.assertFalse(result.matched)
         self.assertTrue(result.needs_manual_confirmation)
@@ -165,7 +174,8 @@ class CompareTests(unittest.TestCase):
     def test_置信度不够时不硬判(self):
         plan = make_plan(PlanMedicine("A类药物", 1))
         result = compare(plan, judgement(
-            verdict(0, True, count=1, confidence=LOW_CONFIDENCE_THRESHOLD - 0.01),
+            verdict(0, True, count=1, confidence=LOW_CONFIDENCE_THRESHOLD - 0.01,
+                    read_name="A类药物"),
         ))
 
         self.assertFalse(result.matched)
@@ -177,7 +187,7 @@ class CompareTests(unittest.TestCase):
     def test_低置信度且不是同一种药时也不下不一致的结论(self):
         plan = make_plan(PlanMedicine("A类药物", 1))
         result = compare(plan, judgement(
-            verdict(0, False, count=0, confidence=0.3),
+            verdict(0, False, count=0, confidence=0.3, read_name="A类药物"),
         ))
 
         self.assertFalse(result.matched)
@@ -192,7 +202,7 @@ class CompareTests(unittest.TestCase):
         )
         # 只有第 0 味有参考照片。
         result = compare(plan, judgement(
-            verdict(0, True, count=1),
+            verdict(0, True, count=1, read_name="A类药物"),
             references=(0,),
         ))
 
@@ -210,7 +220,7 @@ class CompareTests(unittest.TestCase):
             PlanMedicine("B类药物", 1),
         )
         result = compare(plan, judgement(
-            verdict(0, True, count=1),
+            verdict(0, True, count=1, read_name="A类药物"),
             references=(0, 1),
         ))
 
@@ -222,7 +232,7 @@ class CompareTests(unittest.TestCase):
     def test_照片里有计划外的药(self):
         plan = make_plan(PlanMedicine("A类药物", 1))
         result = compare(plan, judgement(
-            verdict(0, True, count=1),
+            verdict(0, True, count=1, read_name="A类药物"),
             has_extra=True,
             extra_name="益生菌",
         ))
@@ -238,7 +248,7 @@ class CompareTests(unittest.TestCase):
     def test_没有计划外的药名时用兜底名字(self):
         plan = make_plan(PlanMedicine("A类药物", 1))
         result = compare(plan, judgement(
-            verdict(0, True, count=1),
+            verdict(0, True, count=1, read_name="A类药物"),
             has_extra=True,
         ))
 
@@ -254,7 +264,7 @@ class CompareTests(unittest.TestCase):
         """
         plan = make_plan(PlanMedicine("A类药物", 1))
         result = compare(plan, judgement(
-            verdict(0, True, count=1),
+            verdict(0, True, count=1, read_name="A类药物"),
             has_extra=None,
         ))
 
@@ -268,7 +278,7 @@ class CompareTests(unittest.TestCase):
     def test_明确没有计划外的药时不算差异(self):
         plan = make_plan(PlanMedicine("A类药物", 1))
         result = compare(plan, judgement(
-            verdict(0, True, count=1),
+            verdict(0, True, count=1, read_name="A类药物"),
             has_extra=False,
         ))
 
@@ -279,7 +289,7 @@ class CompareTests(unittest.TestCase):
     def test_明确有计划外的药时给多余差异(self):
         plan = make_plan(PlanMedicine("A类药物", 1))
         result = compare(plan, judgement(
-            verdict(0, True, count=1),
+            verdict(0, True, count=1, read_name="A类药物"),
             has_extra=True,
             extra_name="益生菌",
         ))
@@ -289,12 +299,99 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(result.differences[0].reason, "extra")
         self.assertEqual(result.differences[0].name, "益生菌")
 
+    def test_药名不一致时整次核对直接失败(self):
+        plan = make_plan(PlanMedicine("阿司匹林肠溶片", 1))
+        result = compare(plan, judgement(verdict(
+            0, True, count=1, read_name="布洛芬缓释胶囊"
+        )))
+
+        self.assertFalse(result.matched)
+        self.assertFalse(result.needs_manual_confirmation)
+        self.assertEqual(result.differences, ())
+        self.assertIsNotNone(result.fatal_error)
+        self.assertIn("照片上的药名是「布洛芬缓释胶囊」", result.fatal_error)
+        self.assertIn("与计划的「阿司匹林肠溶片」不一致", result.fatal_error)
+        self.assertEqual(result.result_message, result.fatal_error)
+
+    def test_照片上没有药名时整次核对直接失败(self):
+        plan = make_plan(PlanMedicine("阿司匹林肠溶片", 1))
+        result = compare(plan, judgement(verdict(
+            0, True, count=1, read_name=""
+        )))
+
+        self.assertFalse(result.matched)
+        self.assertFalse(result.needs_manual_confirmation)
+        self.assertEqual(result.differences, ())
+        self.assertIsNotNone(result.fatal_error)
+        self.assertIn("照片上看不清药名", result.fatal_error)
+
+    def test_模型没说药名时转人工确认(self):
+        plan = make_plan(PlanMedicine("阿司匹林肠溶片", 1))
+        result = compare(plan, judgement(verdict(
+            0, True, count=1, read_name=None
+        )))
+
+        self.assertFalse(result.matched)
+        self.assertTrue(result.needs_manual_confirmation)
+        self.assertIsNone(result.fatal_error)
+        self.assertEqual(result.differences, ())
+        self.assertIn("请人工确认", result.result_message)
+
     def test_detected_里是计划里的药名(self):
         plan = make_plan(PlanMedicine("A类药物", 1))
-        result = compare(plan, judgement(verdict(0, True, count=1)))
+        result = compare(plan, judgement(verdict(
+            0, True, count=1, read_name="A类药物"
+        )))
 
         self.assertEqual(result.detected[0].name, "A类药物")
         self.assertEqual(result.detected[0].source, "reference")
+
+    def test_没有参考照片的药不被药名硬失败误伤(self):
+        """没参考照片的药**压根没有判定**（judge 不返回它的 verdict）。
+
+        它本来就要转人工确认（「没有参考照片，无法核对」），
+        药名前提不该把它变成「硬失败」——那两件事的严重程度不一样：
+        硬失败说的是「这不是那味药」，而没有参考照片只是「核不了」。
+        """
+        plan = make_plan(
+            PlanMedicine("阿司匹林肠溶片", 1),
+            PlanMedicine("维生素C片", 2),
+        )
+        # 只有第 0 味有参考照片（第 1 味没有）。
+        result = compare(plan, judgement(
+            verdict(0, True, count=1, read_name="阿司匹林肠溶片"),
+            references=(0,),
+        ))
+
+        self.assertIsNone(result.fatal_error, "没有参考照片不该变成硬失败")
+        self.assertTrue("没参考照片那味该转人工确认", result.needs_manual_confirmation)
+        self.assertIn("没有参考照片", result.result_message)
+
+    def test_模型多返回无参考照片的下标时也不判硬失败(self):
+        """模型要是多返回了一个**没有参考照片**的下标 ——
+
+        那一味药本来就该「没有参考照片，无法核对，请人工确认」。
+        拿它去判「药名硬不符」是把「核不了」说成了「不是这味药」，
+        两件事的严重程度不一样。
+        """
+        plan = make_plan(
+            PlanMedicine("阿司匹林肠溶片", 1),
+            PlanMedicine("维生素C片", 2),
+        )
+        # 第 1 味**没有**参考照片（references 里只有 0），
+        # 但模型却返回了它的判定，而且药名还对不上。
+        result = compare(plan, judgement(
+            verdict(0, True, count=1, read_name="阿司匹林肠溶片"),
+            verdict(1, True, count=2, read_name="完全不同的药名"),
+            references=(0,),
+        ))
+
+        self.assertIsNone(
+            result.fatal_error,
+            "没有参考照片的药不该被判成药名硬不符",
+        )
+        self.assertTrue(result.needs_manual_confirmation)
+        self.assertIn("没有参考照片", result.result_message)
 
 
 class PromptTests(unittest.TestCase):
@@ -312,6 +409,9 @@ class PromptTests(unittest.TestCase):
         self.assertIn("第 2 张参考照片", prompt)
         self.assertIn("null", prompt)
         self.assertIn("is_same_drug", prompt)
+        self.assertIn("read_name", prompt)
+        self.assertIn("不要抄计划里的药名", prompt)
+        self.assertIn("照片上实际印着的字", prompt)
 
     def test_识别提示词要求只输出json(self):
         prompt = build_identify_prompt()
@@ -321,6 +421,20 @@ class PromptTests(unittest.TestCase):
         self.assertIn("description", prompt)
         self.assertIn("count", prompt)
         self.assertIn("confidence", prompt)
+
+    def test_识别提示词要求读不出药名时留空(self):
+        """**不许用描述短语冒充药名**。
+
+        新语义下「没认出药名」= `name` 是空串，客户端据此提示重拍。
+        要是模型填了「白色圆形片」这种描述短语，客户端会把它当成
+        「读到了一个叫白色圆形片的药」，跟用户手输的药名一比
+        就报「不一致」——把「没认出来」说成了「认错了」，路就堵死了。
+        """
+        prompt = build_identify_prompt()
+
+        self.assertIn("name 留空字符串", prompt)
+        self.assertIn("不要用", prompt)
+        self.assertIn("白色圆形片", prompt)
 
     def test_缺参考照片时编号按实际发送的算(self):
         """第 0 味药没有参考照片时，第 1 张参考照片其实是第 1 味药的。
@@ -513,6 +627,38 @@ class MockRecognizerTests(unittest.TestCase):
 
         self.assertIs(result.has_extra_medicine, False)
 
+    def test_unknown_mode_read_name_is_unsure(self):
+        result = MockRecognizer("unknown").judge(
+            b"photo", [(0, b"a")], self.plan
+        )
+
+        self.assertIsNone(result.verdicts[0].read_name)
+
+    def test_wrongname_mode_reads_a_different_name(self):
+        result = MockRecognizer("wrongname").judge(
+            b"photo", [(0, b"a")], self.plan
+        )
+
+        verdict = result.verdicts[0]
+        self.assertTrue(verdict.is_same_drug)
+        self.assertGreaterEqual(verdict.confidence, LOW_CONFIDENCE_THRESHOLD)
+        self.assertNotEqual(verdict.read_name, self.plan.medicines[0].name)
+
+    def test_echo_mode_reads_the_plan_name(self):
+        result = MockRecognizer("echo").judge(
+            b"photo", [(0, b"a"), (1, b"b")], self.plan
+        )
+
+        self.assertEqual(
+            [v.read_name for v in result.verdicts],
+            ["A类药物", "B类药物"],
+        )
+
+    def test_unknown_identify_name_is_empty(self):
+        identified = MockRecognizer("unknown").identify(b"photo")
+
+        self.assertEqual(identified.name, "")
+
     def test_identify_returns_something_editable(self):
         identified = MockRecognizer("echo").identify(b"photo")
 
@@ -602,6 +748,29 @@ class VlmRecognizerTests(unittest.TestCase):
         self.assertIs(result.verdicts[0].is_same_drug, True)
         # **null 必须保留成 None**，不能当成 False。
         self.assertIsNone(result.verdicts[1].is_same_drug)
+
+    def test_判定结果保留药名三态(self):
+        transport = self.transport({
+            "output_text": json.dumps({
+                "items": [
+                    {"index": 0, "is_same_drug": True, "read_name": "阿司匹林肠溶片",
+                     "count": 1, "confidence": 0.96},
+                    {"index": 1, "is_same_drug": True, "read_name": "",
+                     "count": 1, "confidence": 0.96},
+                    {"index": 2, "is_same_drug": True, "read_name": None,
+                     "count": 1, "confidence": 0.96},
+                ],
+            }, ensure_ascii=False),
+        })
+        recognizer = VlmRecognizer(make_config(), transport)
+
+        result = recognizer.judge(
+            b"current", [(0, b"ref0"), (1, b"ref1"), (2, b"ref2")], self.plan
+        )
+
+        self.assertEqual(result.verdicts[0].read_name, "阿司匹林肠溶片")
+        self.assertEqual(result.verdicts[1].read_name, "")
+        self.assertIsNone(result.verdicts[2].read_name)
 
     def test_代码围栏被剥掉(self):
         fenced = (

@@ -9,6 +9,7 @@ import com.smartmedication.assistant.data.media.ImageCompressor
 import com.smartmedication.assistant.data.media.MedicinePhotoStore
 import com.smartmedication.assistant.data.media.PhotoBytesReader
 import com.smartmedication.assistant.data.remote.ApiException
+import com.smartmedication.assistant.data.remote.ERROR_CODE_NAME_MISMATCH
 import com.smartmedication.assistant.data.repo.VerifyRepository
 import com.smartmedication.assistant.domain.model.LocalPlan
 import com.smartmedication.assistant.domain.model.VerifyResult
@@ -38,8 +39,15 @@ sealed interface VerifyPhase {
     /** 有结果了。 */
     data class Done(val result: VerifyResult) : VerifyPhase
 
-    /** 失败：网络、没配 AI、图片太大、识别失败……用后端给的原文。 */
-    data class Failed(val message: String) : VerifyPhase
+    /**
+     * 失败：网络、没配 AI、图片太大、识别失败……用后端给的原文。
+     *
+     * [retryable] = **拿同一张照片重传有没有可能成功**。
+     * 网络抖一下、图片太大 → 有（照片还在，重传就行）；
+     * **药名对不上 → 没有**（同一张照片重传一万次也过不了，
+     * 那时该给的是「重新拍照」）。
+     */
+    data class Failed(val message: String, val retryable: Boolean = true) : VerifyPhase
 }
 
 /**
@@ -233,7 +241,12 @@ class VerifyImageViewModel(
             VerifyPhase.Done(verifyRepository.verify(plan, compressed, loadReferences(plan)))
         } catch (e: ApiException) {
             // 失败提示用后端返回的中文原文，不要自己编。
-            VerifyPhase.Failed(e.message)
+            // ⚠️ **药名对不上时不可重试**：同一张照片重传永远过不了，
+            // 那时该给「重新拍照」。后端用 error_code 告诉我们是哪一种。
+            VerifyPhase.Failed(
+                message = e.message,
+                retryable = e.errorCode != ERROR_CODE_NAME_MISMATCH,
+            )
         } catch (e: Exception) {
             VerifyPhase.Failed(e.message ?: "识别失败，请稍后重试")
         }

@@ -32,8 +32,13 @@ data class LocalMedicine(
     val count: Int,
     val note: String? = null,
     /**
-     * 外观描述（可选）：散装药片拍照读不出药名，只能靠它把药片和计划对上。
+     * 外观描述（可选）：AI 识别时自动回填的颜色、形状、刻字等描述。
      * null = 没填。
+     *
+     * ⚠️ **它不参与身份认定，也不再展示给用户**：
+     * 身份认定靠**图对图** + **照片上的药名**（见 `ai/compare.py`）。
+     * 字段留着是因为**后端 `medicines.appearance` 是真实列**，
+     * 同步对账要比它 —— 删了会让本地与远端镜像漂移。
      */
     val appearance: String? = null,
     /**

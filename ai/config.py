@@ -24,7 +24,8 @@ class AiConfig:
     model: str = ""
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     # 非空时强制走假实现，仅供测试使用；
-    # 取值 echo / different / mismatch / extra / short / unknown（见 ai/mock_recognizer.py）。
+    # 取值 echo / different / mismatch / extra / short / unknown / wrongname
+    # （见 ai/mock_recognizer.py）。
     mock_mode: str = ""
 
     @property

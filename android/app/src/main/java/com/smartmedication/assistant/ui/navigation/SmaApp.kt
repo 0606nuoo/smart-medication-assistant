@@ -127,11 +127,16 @@ fun SmaApp(
                     HomeScreen(
                         viewModel = homeViewModel,
                         recordsViewModel = recordsViewModel,
-                        onOpenReminder = { plan ->
-                            navController.navigate("reminder/${plan.localId}")
+                        // 首页的入口是「今日服药计划」的**行**（带时间闸门），
+                        // 这里只负责把本地 id 换成路由。
+                        onOpenReminder = { planLocalId ->
+                            navController.navigate("reminder/$planLocalId")
                         },
                         onOpenPlans = { navController.navigate(ROUTE_PLANS) },
                         onOpenSettings = { navController.navigate(ROUTE_SETTINGS) },
+                        // 提示条走**全局那一个**（见上面的 SnackbarHost）——
+                        // 首页不要自己再挂一个。
+                        onNotify = container::notify,
                         onSyncNow = {
                             scope.launch { container.syncEngine.syncOnce() }
                         },
