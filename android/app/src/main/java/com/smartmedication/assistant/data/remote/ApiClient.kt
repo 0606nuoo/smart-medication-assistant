@@ -44,8 +44,8 @@ import java.util.logging.Logger
  * 3. 再解业务信封，`success != true` → 失败（后端 `message` 原样带出）。
  * 4. 最后解析 payload；字段缺失或类型漂移 → 收敛成"数据格式不正确"。
  *
- * 这套顺序与 Flutter 版（`legacy/flutter-app/lib/data/api_client.dart`）逐条对应，
- * 那边的注释解释了每一步的坑。
+ * 这套顺序逐条对应归档的 Flutter 版，那边的注释解释了每一步的坑；
+ * Flutter 工程已随仓库整理移除，顺序本身照旧保留——**不能改**。
  */
 class ApiClient(
     private val httpClient: OkHttpClient = defaultHttpClient(),

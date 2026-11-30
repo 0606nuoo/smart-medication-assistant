@@ -71,4 +71,3 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | 上手指引：环境、测试、提交与分支规范 |
 | [`CHANGELOG.md`](CHANGELOG.md) | 更新日志 |
 | [`AGENTS.md`](AGENTS.md) | **仓库的"给 agent 的说明书"**：开发命令、**关键陷阱**、本机环境注意事项 |
-| [`legacy/flutter-app/`](legacy/flutter-app/) | 归档的 Flutter 客户端（历史版本，非主线） |

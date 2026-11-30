@@ -13,7 +13,7 @@ import org.w3c.dom.Element
 /**
  * Android 静态配置的护栏测试。
  *
- * 对应 Flutter 版（`legacy/flutter-app/test/android_config_test.dart`）里那几条护栏：
+ * 沿用归档的 Flutter 版里那几条护栏：
  * 明文豁免名单不能被随手放宽，`INTERNET` 必须真在 main manifest 里，
  * baseUrl 的主机必须落在豁免名单里。改这些配置而不改测试，等于悄悄拆掉了防线。
  */
