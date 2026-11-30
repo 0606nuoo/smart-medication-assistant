@@ -36,6 +36,7 @@
   - `database.py` — SQLite 连接、DDL、内联迁移
   - `tests/test_api.py` — 接口契约测试
   - `tests/test_ai.py` — AI 模块的纯函数测试
+  - `tests/test_repeat.py` — 重复规则判定表（与客户端那张表镜像）
 - `docs/` — `README.md`（**文档索引，先看它**）、`api_design.md`（接口契约）、
   `page_design.md`（页面设计）、`android_client_design.md`（原生端设计）、
   `archive/`（归档的历史文档）
@@ -307,8 +308,13 @@ cd android
   **非服药日的早上照样响铃**，老人被无关的提醒吵醒。
   现有的「逐条对齐后端 `get_today_plans`」是同一个道理：
   客户端把"下一顿"算在了自己这边，两边的判定表就必须**逐条对得上**。
-  `RepeatRuleTest.kt` 里的那张表与后端 `backend/tests/test_api.py` 的重复规则用例
+  `RepeatRuleTest.kt` 里的那张表与后端 `backend/tests/test_repeat.py`
   **是同一张表**——改一边就去改另一边。
+  ⚠️ 2026-11-30 之前后端那份表**缺了 6 行**（周日 ISO 7、只选周四、
+  锚点之前、开始日当天、无锚点、interval < 1、非法日期兜底），
+  「是同一张表」这句话当时是**假的**；后端那份纯函数测试补上后才真的对齐。
+  写路径（API 层）拒掉了那些造不出「无锚点」「间隔 < 1」「非法日期」的规则，
+  所以这些兜底分支**只能靠纯函数测试**盖住——别以为 HTTP 用例能覆盖它们。
 - **首页不再被网络卡住**：本地库读到即显示，网络失败只表现为「N 项待同步」的提示条，
   **不是**错误页。「没取到」≠「确实没有」的三态仍然成立（首帧是 `Loading`）。
 - **「今天不是服药日」≠「今天不用吃药」**：有重复规则的计划，
@@ -493,6 +499,11 @@ cd android
     （2026-02-30 不是日期）、`end >= start`、`interval_days` 不能为 0
     （否则取模抛 `ZeroDivisionError` → 500）。
     星期服务端**去重并按升序**返回。
+  - **「唯一形态」必须由服务端也保证**：写路径（`RepeatIn`）要按 `type` 归一化——
+    `daily`/`weekly` 的 `interval_days` 恒为 1、`daily`/`interval` 的 `days_of_week`
+    恒为空。只靠客户端归一化的话，第三个客户端（或哪天客户端漏了归一化）
+    就能把 `daily + interval_days=5` 存进库里，与契约文档「其它类型恒为 1」矛盾。
+    客户端另有一份同样的归一化（`RepeatRule.normalized()`），**两边都要有**。
   - **`doses_on` 是后端判定「某天要不要吃」的**唯一**入口，
     必须与客户端 `RepeatRule.dosesOn` 逐条一致（见「客户端」那节）。
 - **首次导入或重新加载应用会触发 DB 初始化。** `main.py` 在模块顶层调用 `init_db()`，
@@ -725,8 +736,17 @@ AI 识别药物与药片核对（`POST /ai/identify` + `POST /verify-image`）�
     `interval_days <= 0` 兜底不抛）、`normalized()` 归一化、
     `nextDoseOnOrAfter` 解析式求下一个服药日（**不逐日扫**）、
     `key()` / `decode()` 的往返（**含起止日期**）与非法输入返回 null。
-    ⚠️ 这张表与后端 `backend/tests/test_api.py` 的重复规则用例
+    ⚠️ 这张表与后端 `backend/tests/test_repeat.py` 的判定表
     **是同一张表**——改一边就去改另一边。
+  - 后端 `backend/tests/test_repeat.py` — 后端那张**镜像**判定表：
+    `doses_on` 的纯函数用例（三种类型、起止日期、ISO 星期 7=周日、
+    锚点之前、开始日当天、**无锚点 / interval < 1 / 非法日期三条兜底**），
+    以及 `RepeatIn` 的**归一化**（daily/weekly 的 interval_days 恒 1、
+    daily/interval 的 days_of_week 恒空、星期去重升序）。
+    纯函数，不启服务器、不连库；**要 patch `database.DB_PATH` 再 import
+    `backend.main`**（模块顶层会 `init_db()`）。
+    ⚠️ 它在 CI 的后端 job 里也要跑——`.github/workflows/ci.yml` 的
+    `python -m unittest` 那行**列了三个模块**，新增测试文件要一并加进去。
   - 客户端 `alarm/ReminderSchedulerTest.kt` — 闹钟按重复规则排程：
     下一个服药日的计算、时刻已过时找下一个服药日（**不排过去的时刻**）、
     `repeatKey` 变了按新规则排、`resolveTrigger` 的三条提前返回、
