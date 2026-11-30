@@ -71,12 +71,18 @@ starlette 的 `request.form()` 本身也要它，不只是 `UploadFile`。
 # 监听 http://127.0.0.1:8000，文档在 /docs
 ```
 
-仓库根目录的 `start-backend.sh`（Windows 用 `start-backend.cmd`）是**一键拉起**：
+仓库根目录的 `start-backend.sh` 是**一键拉起**：
 它自己切到仓库根（`backend.main:app` 是包路径导入，cwd 不对就
 `ModuleNotFoundError`），找 `.venv` 里的解释器，查依赖（`fastapi` /
 `uvicorn` / `python-multipart`，后者是硬依赖），预检端口占用，
 然后 `exec` uvicorn。**只启动，不装环境**——venv 或依赖缺失时它把该敲的
 安装命令原样打出来再退出。
+
+**AI 未配好时它会引导输入**（地址、密钥、模型名）：只在**交互式**运行
+（`[ -t 0 ]`）且**有缺失**时才引导——非交互（管道、CI、`nohup`）时跳过，
+否则会卡在等输入上。密钥用 `read -rs` **不回显**。填的值**只 export
+进本次进程，不落盘**——脚本退出即失效，**不新建 `.env` 约定**。
+引导完只报「配没配」，绝不回显输入的值。
 
 等价的原始命令（脚本内部就是这么调的）：
 
@@ -90,8 +96,7 @@ starlette 的 `request.form()` 本身也要它，不只是 `UploadFile`。
 .venv/bin/python -m unittest backend.tests.test_api -v
 ```
 
-Windows PowerShell 下，如果使用已有 `.venv` 但尚未激活，可直接指定解释器，避免误用全局 Python
-（或者直接跑仓库根目录的 `start-backend.cmd`，它做的事与此相同）：
+Windows PowerShell 下，如果使用已有 `.venv` 但尚未激活，可直接指定解释器，避免误用全局 Python：
 
 ```powershell
 .\.venv\Scripts\python.exe -m uvicorn backend.main:app --reload
@@ -595,18 +600,24 @@ AI 识别药物与药片核对（`POST /ai/identify` + `POST /verify-image`）�
   **而 `async def` 里的阻塞调用会卡死整个事件循环**——模型调用（十几秒）会让同进程
   其它请求全排队。所以模型调用与 sqlite 读取都要用 `run_in_threadpool` 包住。
 - **AI 服务的配置只从环境变量读**（仓库里没有任何 `.env` 约定，别新建）：
-  `SMA_AI_BASE_URL`（默认 `https://api.minimax.cn/v1`）、`SMA_AI_API_KEY`（**空 = 未配置**，
-  此时返回业务失败「AI 识别服务未配置」，**绝不能退化成 mock**）、`SMA_AI_MODEL`
-  （默认 `MiniMax-M3.1-Flash`）、`SMA_AI_TIMEOUT_SECONDS`（默认 45）、
-  `SMA_AI_MOCK`（`echo`/`different`/`mismatch`/`extra`/`short`/`unknown`，
+  `SMA_AI_BASE_URL`、`SMA_AI_API_KEY`、`SMA_AI_MODEL`
+  **三者全部必填，仓库里不留任何默认地址或默认模型名**——
+  **缺任何一个都算未配置**，此时两个 AI 端点返回业务失败
+  「AI 识别服务未配置」，**绝不能退化成 mock**。
+  另有 `SMA_AI_TIMEOUT_SECONDS`（默认 45）、`SMA_AI_MOCK`
+  （`echo`/`different`/`mismatch`/`extra`/`short`/`unknown`，
   **测试专用**，
   非空时强制走假实现）。
+  判据只有一处：`AiConfig.configured`（`ai/config.py`）——
+  识别器工厂与 `VlmRecognizer` 的护栏都只看它，**别再写第二套**。
   **API key 绝不进仓库**，异常消息里也不许带 key。
-- **模型服务地址由部署方给的那个端口决定，默认值只是兜底**：
+- **模型服务地址由部署方给的那个端口决定**：
   客户端只连部署方给的后端端口，**AI 由后端去调部署方给的模型服务**
-  （客户端压根不直连模型）。表里的默认值只在「环境变量一个都没配」时用得上，
-  而那时 key 也是空的、识别器压根不可用。
-  本机开发走 **magpie 网关**：`SMA_AI_BASE_URL=http://127.0.0.1:3425/v1`、
+  （客户端压根不直连模型）。仓库里没有兜底值——
+  配了密钥却忘了配地址，**不会**静默打到某个默认地址，
+  而是当成未配置。老老实实报「AI 识别服务未配置」。
+  本机开发走 **magpie 网关**（**示例，按你自己的部署改**）：
+  `SMA_AI_BASE_URL=http://127.0.0.1:3425/v1`、
   `SMA_AI_MODEL=auto/minimax-m3.1-flash`（**路由组**：某个厂商额度用尽时
   magpie 自动切别的 provider，不会整条 AI 链路跟着挂）、
   `SMA_AI_API_KEY=<magpie 客户端令牌>`。

@@ -41,7 +41,6 @@ Compose 界面 ─ ViewModel ─ Repository ─┬─ LocalStore（DataStore） 
 python3 -m venv .venv
 .venv/bin/python -m pip install -r backend/requirements.txt
 ./start-backend.sh                                       # http://127.0.0.1:8000
-# Windows：start-backend.cmd
 
 # 2) 客户端（模拟器/真机）
 cd android
@@ -52,12 +51,31 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 ./connect-device.sh
 ```
 
-> `start-backend.sh`（Windows 用 `start-backend.cmd`）是**一键拉起**：
+> `start-backend.sh` 是**一键拉起**：
 > 环境齐了就直接起后端，`.venv` 或依赖缺失时会把该敲的安装命令原样打出来。
 > 装完依赖后不必再记 uvicorn 命令，一条 `./start-backend.sh` 就够了。
+> AI 没配好时它还会**引导你填**（见下）。
 
 > `backend/requirements.txt` 里的 **`python-multipart` 是硬依赖**——
 > `starlette.request.form()` 本身也要它。漏装它，AI 的两个端点会直接 500。
+
+**AI 功能要三个环境变量**（拍照识别与拍照核对用）：
+
+```bash
+export SMA_AI_BASE_URL=<模型服务地址>
+export SMA_AI_API_KEY=<密钥>
+export SMA_AI_MODEL=<模型名>
+```
+
+三者**全部必填**，仓库里没有默认值。**缺任何一个**，那两个 AI 端点返回
+「AI 识别服务未配置」；计划与记录接口照常可用。详见
+[`ai/README.md`](ai/README.md)。
+
+> **启动时会引导你填**：`./start-backend.sh` 发现 AI 没配好，会在终端里
+> 逐项问你地址、密钥、模型名（**密钥输入不回显**）。
+> 填的值**只对本次运行有效**——不写文件、不进仓库，脚本退出即失效。
+> 三个都直接回车则跳过，继续起后端（AI 端点仍会报未配置）。
+> 已经在环境里配好、或用管道/CI 跑（非交互）时，不会弹这个引导。
 
 **模拟器/真机怎么连上后端**：后端地址是**构建期**烧进 APK 的，
 而 `adb reverse` 隧道**不跨模拟器重启存活**——所以每次重启模拟器后

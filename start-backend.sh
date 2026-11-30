@@ -8,6 +8,10 @@
 #
 # 只启动，不装环境：.venv 或依赖缺失时打印可照抄的安装命令后退出。
 # 仓库根的 .venv 解释器可用 SMA_PY 覆盖（特殊场景）。
+#
+# AI 未配置时会**引导输入**（地址、密钥、模型名），值只 export 进本次进程，
+# **不落盘、不写任何文件**——退出脚本即失效。非交互式运行（管道、CI、
+# nohup）时不引导，避免卡在等输入上。
 
 set -euo pipefail
 
@@ -96,9 +100,61 @@ echo "  手机访问  : adb reverse tcp:$PORT tcp:$PORT"
 echo "               然后用 -Psma.apiBaseUrl=http://127.0.0.1:$PORT 重新构建 APK"
 echo "  （模拟器直连 10.0.2.2 在部分机器上 TCP 不通，adb reverse 更可靠；"
 echo "    地址是构建期烧进 APK 的，隧道救不了已装的旧包。）"
-if [ -z "${SMA_AI_API_KEY:-}" ] && [ -z "${SMA_AI_MOCK:-}" ]; then
-    echo "  [提示] AI 未配置：拍照核对相关端点会返回业务失败「AI 识别服务未配置」。"
-    echo "         其余接口（计划/记录）照常可用。"
+# --- AI 配置 ---
+# 三个变量全部必填，缺任何一个都算未配置（见 ai/config.py）。
+# 仓库里不留任何默认地址或默认模型名——只报变量名，不报值。
+#
+# 交互式运行且有缺失时引导输入；输入的值只 export 进本进程，
+# **不落盘、不写任何文件**，脚本退出即失效。
+# 非交互式（管道、CI、nohup）不引导——否则会卡在等输入上。
+if [ -z "${SMA_AI_MOCK:-}" ]; then
+    _ai_missing=""
+    if [ -z "${SMA_AI_BASE_URL:-}" ]; then _ai_missing="$_ai_missing SMA_AI_BASE_URL"; fi
+    if [ -z "${SMA_AI_API_KEY:-}" ]; then _ai_missing="$_ai_missing SMA_AI_API_KEY"; fi
+    if [ -z "${SMA_AI_MODEL:-}" ]; then _ai_missing="$_ai_missing SMA_AI_MODEL"; fi
+
+    if [ -n "$_ai_missing" ] && [ -t 0 ]; then
+        echo ""
+        echo "AI 未配置（缺少${_ai_missing}）。"
+        echo "现在配置一下，三个都留空则跳过（只影响本次运行，不保存）。"
+        echo ""
+
+        printf "  模型服务地址（SMA_AI_BASE_URL）: "
+        read -r _ai_base_url || _ai_base_url=""
+        printf "  密钥（SMA_AI_API_KEY，输入不回显）: "
+        read -rs _ai_api_key || _ai_api_key=""
+        echo ""
+        printf "  模型名（SMA_AI_MODEL）: "
+        read -r _ai_model || _ai_model=""
+        echo ""
+
+        # 空白的输入按没填算——用户敲了空格不算数。
+        _ai_base_url="$(printf '%s' "${_ai_base_url:-}" | tr -d '[:space:]')"
+        _ai_api_key="$(printf '%s' "${_ai_api_key:-}" | tr -d '[:space:]')"
+        _ai_model="$(printf '%s' "${_ai_model:-}" | tr -d '[:space:]')"
+
+        if [ -n "$_ai_base_url" ]; then export SMA_AI_BASE_URL="$_ai_base_url"; fi
+        if [ -n "$_ai_api_key" ]; then export SMA_AI_API_KEY="$_ai_api_key"; fi
+        if [ -n "$_ai_model" ]; then export SMA_AI_MODEL="$_ai_model"; fi
+        unset _ai_base_url _ai_api_key _ai_model
+
+        # 只报「配没配」，绝不回显输入的值——密钥尤其不能出现在屏幕上。
+        _ai_still_missing=""
+        if [ -z "${SMA_AI_BASE_URL:-}" ]; then _ai_still_missing="$_ai_still_missing SMA_AI_BASE_URL"; fi
+        if [ -z "${SMA_AI_API_KEY:-}" ]; then _ai_still_missing="$_ai_still_missing SMA_AI_API_KEY"; fi
+        if [ -z "${SMA_AI_MODEL:-}" ]; then _ai_still_missing="$_ai_still_missing SMA_AI_MODEL"; fi
+        if [ -n "$_ai_still_missing" ]; then
+            echo "  AI 仍缺${_ai_still_missing}——拍照端点会返回业务失败「AI 识别服务未配置」。"
+        else
+            echo "  AI 已配置（仅本次运行有效，不保存）。"
+        fi
+        unset _ai_still_missing
+    elif [ -n "$_ai_missing" ]; then
+        echo "  [提示] AI 未配置：缺少环境变量${_ai_missing}。"
+        echo "         拍照识别与拍照核对端点会返回业务失败「AI 识别服务未配置」；"
+        echo "         其余接口（计划/记录）照常可用。"
+    fi
+    unset _ai_missing
 fi
 echo ""
 
