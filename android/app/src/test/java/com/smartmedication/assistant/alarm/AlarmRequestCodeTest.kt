@@ -45,7 +45,7 @@ class AlarmRequestCodeTest {
         // 请求码是 Int，超了就排不了闹钟——宁可报错也不要静默截断。
         var threw = false
         try {
-            ReminderScheduler.dailyRequestCode(ReminderScheduler.MAX_LOCAL_ID + 1)
+            ReminderScheduler.dailyRequestCode(MAX_PLAN_LOCAL_ID + 1)
         } catch (e: IllegalArgumentException) {
             threw = true
         }
@@ -56,7 +56,27 @@ class AlarmRequestCodeTest {
     fun `上界本身是合法的`() {
         assertEquals(
             Int.MAX_VALUE,
-            ReminderScheduler.dailyRequestCode(ReminderScheduler.MAX_LOCAL_ID),
+            ReminderScheduler.dailyRequestCode(MAX_PLAN_LOCAL_ID),
+        )
+    }
+
+    @Test
+    fun `通知槽位号拒绝越界的本地 id`() {
+        // 通知 id 也只能是 Int；静默截断会撤掉别的计划的通知。
+        var threw = false
+        try {
+            reminderSlotId(MAX_PLAN_LOCAL_ID + 1)
+        } catch (e: IllegalArgumentException) {
+            threw = true
+        }
+        assertTrue("越界的本地 id 必须被拦下来", threw)
+    }
+
+    @Test
+    fun `通知槽位号与每日请求码相同`() {
+        assertEquals(
+            ReminderScheduler.dailyRequestCode(7L),
+            reminderSlotId(7L),
         )
     }
 

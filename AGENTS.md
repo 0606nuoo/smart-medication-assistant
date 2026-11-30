@@ -379,6 +379,12 @@ cd android
   提醒页（`DoseActions`）与拍照核对页（`MedicationCompleter`）走的是**同一个函数**——
   两边各排各的顺序，早晚有一边会漏一步（少标记已处理 → 闹钟明天再响）。
   顺序由 `DoseConfirmationTest` 钉住；「撤通知」是**必填参数**，忘了传就编译不过。
+- **通知 id 与闹钟请求码共用同一个槽位号**（`alarm/ReminderScheduler.kt` 的顶层
+  `reminderSlotId`）：换算只有一处，`require(1..MAX_PLAN_LOCAL_ID)` 的越界护栏也只写一次。
+  通知侧自己 `planLocalId.toInt()` 的话，越界会静默截断成别的 id → **撤错别的计划的通知**。
+  发通知那侧越界要**跳过发送**（不能崩 `ReminderReceiver`）；
+  撤通知那侧越界就**跳过撤除并记日志**——撤不掉只是通知还挂着，
+  不能连累后面的「标记今天已处理」（那会让这一顿药再响一次）。
 - **`USE_EXACT_ALARM` 在 API 33+ 自动授予且不可撤销**，所以
   `canScheduleExactAlarms()` 恒为 true，设置页的"精确闹钟/去设置"入口实际走不到。
   保留它是因为服药提醒要准时；代价是**上架 Google Play 时受政策限制**

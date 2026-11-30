@@ -13,6 +13,19 @@ import java.time.LocalDateTime
 import java.time.LocalTime
 import java.time.ZoneId
 
+/** 本地计划 id 的上限：闹钟请求码与通知 id 都只能是 Int，超了就无法可靠对应。 */
+const val MAX_PLAN_LOCAL_ID = 2_147_483_647L
+
+/**
+ * 把本地计划 id 换成闹钟请求码与通知共用的槽位号。
+ *
+ * 越界时必须当场报错，不能静默截断——否则通知可能发到或撤掉别的计划上。
+ */
+fun reminderSlotId(planLocalId: Long): Int {
+    require(planLocalId in 1..MAX_PLAN_LOCAL_ID) { "本地计划 id 越界：$planLocalId" }
+    return planLocalId.toInt()
+}
+
 /**
  * 服药提醒的闹钟调度。
  *
@@ -299,18 +312,12 @@ class ReminderScheduler(
         const val ACTION_DAILY = "com.smartmedication.assistant.action.DAILY_REMINDER"
         const val ACTION_SNOOZE = "com.smartmedication.assistant.action.SNOOZE_REMINDER"
 
-        /** 本地计划 id 的上限：请求码是 Int，超了就排不了。 */
-        const val MAX_LOCAL_ID = 2_147_483_647L
-
         /**
          * 每日提醒的请求码 = 本地计划 id。
          *
          * **身份靠 intent 的 extras**（带真正的本地 id），请求码只是去重键。
          */
-        fun dailyRequestCode(planLocalId: Long): Int {
-            require(planLocalId in 1..MAX_LOCAL_ID) { "本地计划 id 越界：$planLocalId" }
-            return planLocalId.toInt()
-        }
+        fun dailyRequestCode(planLocalId: Long): Int = reminderSlotId(planLocalId)
 
         /**
          * 稍后提醒的请求码：与每日提醒**同码**，靠 intent 的 action 区分。
