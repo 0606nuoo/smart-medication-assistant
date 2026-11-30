@@ -66,13 +66,16 @@ internal fun RepeatPicker(
     var showStartPicker by remember { mutableStateOf(false) }
     var showEndPicker by remember { mutableStateOf(false) }
 
+    // 「每 N 天」的相位从开始日期算起——切到它时若没有开始日期，就用今天当锚点。
+    val anchorDate = remember { LocalDate.now().toString() }
+
     SmaGroupCard(modifier = modifier, header = "重复") {
         SmaGroupRow(
             title = "每天",
             divider = true,
             onClick = {
                 onRuleChange(
-                    rule.copy(type = RepeatType.DAILY).normalized(),
+                    rule.asType(RepeatType.DAILY, anchorDate),
                 )
             },
             trailing = {
@@ -80,7 +83,7 @@ internal fun RepeatPicker(
                     selected = rule.type == RepeatType.DAILY,
                     onClick = {
                         onRuleChange(
-                            rule.copy(type = RepeatType.DAILY).normalized(),
+                            rule.asType(RepeatType.DAILY, anchorDate),
                         )
                     },
                 )
@@ -92,7 +95,7 @@ internal fun RepeatPicker(
             divider = true,
             onClick = {
                 onRuleChange(
-                    rule.copy(type = RepeatType.WEEKLY).normalized(),
+                    rule.asType(RepeatType.WEEKLY, anchorDate),
                 )
             },
             trailing = {
@@ -100,7 +103,7 @@ internal fun RepeatPicker(
                     selected = rule.type == RepeatType.WEEKLY,
                     onClick = {
                         onRuleChange(
-                            rule.copy(type = RepeatType.WEEKLY).normalized(),
+                            rule.asType(RepeatType.WEEKLY, anchorDate),
                         )
                     },
                 )
@@ -123,14 +126,7 @@ internal fun RepeatPicker(
             divider = rule.type != RepeatType.INTERVAL,
             onClick = {
                 onRuleChange(
-                    rule.copy(
-                        type = RepeatType.INTERVAL,
-                        intervalDays = if (rule.type == RepeatType.INTERVAL) {
-                            rule.intervalDays
-                        } else {
-                            2
-                        },
-                    ).normalized(),
+                    rule.asType(RepeatType.INTERVAL, anchorDate),
                 )
             },
             trailing = {
@@ -138,14 +134,7 @@ internal fun RepeatPicker(
                     selected = rule.type == RepeatType.INTERVAL,
                     onClick = {
                         onRuleChange(
-                            rule.copy(
-                                type = RepeatType.INTERVAL,
-                                intervalDays = if (rule.type == RepeatType.INTERVAL) {
-                                    rule.intervalDays
-                                } else {
-                                    2
-                                },
-                            ).normalized(),
+                            rule.asType(RepeatType.INTERVAL, anchorDate),
                         )
                     },
                 )
@@ -218,7 +207,9 @@ internal fun RepeatPicker(
             initialDate = rule.startDate?.toLocalDateOrNull(),
             onDismiss = { showStartPicker = false },
             onConfirm = { date ->
-                onRuleChange(rule.copy(startDate = date.toString()).normalized())
+                // 结束日期早于新的开始日期时钳到开始日期（对称于选结束日时的钳制）——
+                // 否则会留下「结束早于开始」这种后端拒（422）的规则。
+                onRuleChange(rule.withStartDate(date.toString()))
                 showStartPicker = false
             },
         )

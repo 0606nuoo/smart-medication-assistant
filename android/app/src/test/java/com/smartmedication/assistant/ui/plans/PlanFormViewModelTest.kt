@@ -184,6 +184,47 @@ class PlanFormViewModelTest {
     }
 
     @Test
+    fun `每 N 天没有开始日期时保存报错`() = runTest {
+        // 没有锚点算不出相位：本地会退化成「每天」天天响，后端也会拒（422）。
+        val vm = viewModel()
+        vm.onTitleChange("隔天服药")
+        vm.onMedicineChange(0) { it.copy(name = "阿司匹林", photoPath = "medicine_photos/x.jpg") }
+        vm.onRepeatChange(
+            RepeatRule(type = RepeatType.INTERVAL, intervalDays = 2, startDate = null),
+        )
+
+        vm.save()
+
+        val state = vm.formState.value
+        assertTrue(state is FormState.Invalid)
+        assertEquals("每 N 天需要开始日期", (state as FormState.Invalid).message)
+        assertNull(repository.created)
+    }
+
+    @Test
+    fun `结束日期早于开始日期时保存报错`() = runTest {
+        // 这种规则后端会拒（422），本地却已经存下来了 → 既同步不上去也不响。
+        val vm = viewModel()
+        vm.onTitleChange("工作日服药")
+        vm.onMedicineChange(0) { it.copy(name = "阿司匹林", photoPath = "medicine_photos/x.jpg") }
+        vm.onRepeatChange(
+            RepeatRule(
+                type = RepeatType.WEEKLY,
+                daysOfWeek = setOf(1),
+                startDate = "2026-12-01",
+                endDate = "2026-11-20",
+            ),
+        )
+
+        vm.save()
+
+        val state = vm.formState.value
+        assertTrue(state is FormState.Invalid)
+        assertEquals("结束日期不能早于开始日期", (state as FormState.Invalid).message)
+        assertNull(repository.created)
+    }
+
+    @Test
     fun `改了重复规则后保存带上新规则`() = runTest {
         val vm = viewModel()
         vm.onTitleChange("工作日服药")

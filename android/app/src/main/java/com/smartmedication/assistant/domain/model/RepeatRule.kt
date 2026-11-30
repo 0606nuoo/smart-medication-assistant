@@ -118,6 +118,37 @@ data class RepeatRule(
     }
 
     /**
+     * 切换重复类型。
+     *
+     * 切到「每 N 天」时若还没有开始日期，就用 [anchorDate] 补上锚点——
+     * 间隔的相位是从锚点算的：没有锚点，本地会退化成「每天」天天响
+     * （`dosesOn` 的 interval 分支在无锚点时兜底为 true），
+     * 后端也会拒（`interval 必须给出 start_date 作为锚点`）。
+     *
+     * 从别的类型切过来时，间隔天数取 **2**（后端要求 >= 2）。
+     */
+    fun asType(type: RepeatType, anchorDate: String): RepeatRule {
+        val switched = if (type == RepeatType.INTERVAL && this.type != RepeatType.INTERVAL) {
+            copy(type = type, intervalDays = 2, startDate = startDate ?: anchorDate)
+        } else {
+            copy(type = type)
+        }
+        return switched.normalized()
+    }
+
+    /**
+     * 改开始日期。
+     *
+     * 结束日期早于新的开始日期时**钳到开始日期**——
+     * 否则会留下「结束早于开始」这种后端拒（422）的规则，
+     * 而本地已经把它存下来了：既同步不上去，也排不出闹钟。
+     */
+    fun withStartDate(startDate: String): RepeatRule {
+        val clampedEnd = endDate?.let { if (it < startDate) startDate else it }
+        return copy(startDate = startDate, endDate = clampedEnd).normalized()
+    }
+
+    /**
      * 归一化：把规则压成**唯一形态**。
      *
      * - DAILY / WEEKLY 的 `intervalDays` 恒 1（对这两种类型它只是占位）；
@@ -274,16 +305,22 @@ data class RepeatRule(
             if (end != null && parseIsoDate(end) == null) return null
             if (start != null && end != null && end < start) return null
 
+            // 星期只能是 1..7（与后端 `days_of_week 只能是 1..7` 一致）：
+            // 越界的星期让这条规则**永远不命中**，却又看不出哪里不对。
+            if (days.any { it !in 1..7 }) return null
             if (type == RepeatType.WEEKLY && days.isEmpty()) return null
-            if (type == RepeatType.INTERVAL && interval <= 0) return null
+            // 间隔天数必须 >= 2（与后端 `interval_days 必须 >= 2` 一致）。
+            if (type == RepeatType.INTERVAL && interval < 2) return null
 
+            // 解出来就归一化：归一化前后的形态不同 → 与远端比对会判成「漂移」，
+            // 每 60 秒推一次 PUT，永远推不完。
             return RepeatRule(
                 type = type,
                 daysOfWeek = days,
                 intervalDays = interval,
                 startDate = start,
                 endDate = end,
-            )
+            ).normalized()
         }
 
         /**

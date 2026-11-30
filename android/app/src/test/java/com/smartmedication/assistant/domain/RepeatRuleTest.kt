@@ -316,6 +316,70 @@ class RepeatRuleTest {
         assertNull(RepeatRule.decode("d||1|2026-10-07|2026-10-06|")) // 结束早于开始
     }
 
+    @Test
+    fun `解出来的规则必须与后端一样挑得干净`() {
+        // 解码器比后端宽 → 解出来的规则**永远不命中**，却又看不出哪里不对：
+        // 星期只能是 1..7（后端 `days_of_week 只能是 1..7`），
+        // 间隔天数必须 >= 2（后端 `interval_days 必须 >= 2`）。
+        assertNull(RepeatRule.decode("w|8|1||"))         // 星期越界
+        assertNull(RepeatRule.decode("w|0|1||"))         // 星期越界
+        assertNull(RepeatRule.decode("i||1|2026-10-05|")) // 间隔小于 2
+    }
+
+    @Test
+    fun `解出来的规则是归一化过的`() {
+        // 归一化前后的形态不同 → 与远端比对会判成「漂移」，
+        // 每 60 秒推一次 PUT，永远推不完。
+        val decoded = RepeatRule.decode("d|1,3|5||")
+
+        assertEquals(RepeatRule(), decoded)
+        assertEquals("d||1||", decoded?.key())
+    }
+
+    // ---------- 切换类型与改开始日期 ----------
+
+    @Test
+    fun `切到每 N 天时补上开始日期作为锚点`() {
+        // 没有锚点算不出相位 → 本地会退化成「每天」，后端也会拒
+        // （`interval 必须给出 start_date 作为锚点`）。
+        val switched = RepeatRule().asType(RepeatType.INTERVAL, "2026-11-30")
+
+        assertEquals(RepeatType.INTERVAL, switched.type)
+        assertEquals("2026-11-30", switched.startDate)
+        assertEquals(2, switched.intervalDays)
+    }
+
+    @Test
+    fun `切回每天时保留已有的开始日期`() {
+        val rule = interval(3, "2026-11-30")
+
+        val switched = rule.asType(RepeatType.DAILY, "2026-12-01")
+
+        assertEquals(RepeatType.DAILY, switched.type)
+        assertEquals("2026-11-30", switched.startDate)
+    }
+
+    @Test
+    fun `改开始日期时把早于它的结束日期钳到开始日期`() {
+        // 留下「结束早于开始」这种规则 → 后端拒（422），本地却已经存下来了。
+        val rule = weekly(1).copy(startDate = "2026-11-01", endDate = "2026-11-20")
+
+        val moved = rule.withStartDate("2026-12-01")
+
+        assertEquals("2026-12-01", moved.startDate)
+        assertEquals("2026-12-01", moved.endDate)
+    }
+
+    @Test
+    fun `改开始日期时不动比它晚的结束日期`() {
+        val rule = weekly(1).copy(startDate = "2026-11-01", endDate = "2026-11-20")
+
+        val moved = rule.withStartDate("2026-11-10")
+
+        assertEquals("2026-11-10", moved.startDate)
+        assertEquals("2026-11-20", moved.endDate)
+    }
+
     // ---------- 中文描述 ----------
 
     @Test

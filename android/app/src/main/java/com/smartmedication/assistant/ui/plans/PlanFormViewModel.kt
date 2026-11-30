@@ -451,6 +451,20 @@ class PlanFormViewModel(
             _formState.value = FormState.Invalid("每隔几天请填 2 到 365")
             return
         }
+        // 「每 N 天」的相位从开始日期算起：没有锚点，本地会退化成「每天」天天响，
+        // 后端也会拒（`interval 必须给出 start_date 作为锚点`）。
+        if (repeat.type == RepeatType.INTERVAL && repeat.startDate == null) {
+            _formState.value = FormState.Invalid("每 N 天需要开始日期")
+            return
+        }
+        // 结束早于开始的规则后端会拒（422）——本地却已经存下来了：
+        // 既同步不上去，也排不出闹钟。
+        if (repeat.startDate != null && repeat.endDate != null &&
+            repeat.endDate < repeat.startDate
+        ) {
+            _formState.value = FormState.Invalid("结束日期不能早于开始日期")
+            return
+        }
 
         // **完全空**的行（没照片也没名字）→ 静默忽略（老人可能只是多点了几个空行）。
         val forms = _medicines.value.filter { it.name.isNotBlank() || it.photoPath != null }
