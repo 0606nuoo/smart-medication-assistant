@@ -48,7 +48,14 @@ class PlanFormViewModelTest {
         // ViewModel 的 viewModelScope 走 Dispatchers.Main，单测里要把它换掉。
         Dispatchers.setMain(UnconfinedTestDispatcher())
         photoDir = Files.createTempDirectory("sma-plan-form").toFile()
-        photoStore = MedicinePhotoStore(photoDir)
+        // 照片仓库用 **Unconfined**：存/读/删就在调用处同步完成。
+        //
+        // ⚠️ 用真的 Dispatchers.IO 的话，「删药物时照片被删掉」那条断言是**竞态**：
+        // `removeMedicine` 是在 `viewModelScope.launch` 里删的（不阻塞界面），
+        // 而断言紧跟着就去读文件——删和读在两个 IO 线程上赛跑。
+        // 本机通常删赢（12 次全过），CI 机器上读赢过一次（红过一次）。
+        // 断言不能靠运气：把调度器换成 Unconfined，删除就在调用处完成。
+        photoStore = MedicinePhotoStore(photoDir, Dispatchers.Unconfined)
         repository = FakePlanFormRepository()
     }
 

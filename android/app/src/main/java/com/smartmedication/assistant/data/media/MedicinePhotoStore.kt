@@ -1,6 +1,7 @@
 package com.smartmedication.assistant.data.media
 
 import android.content.Context
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -23,7 +24,21 @@ import java.util.concurrent.atomic.AtomicLong
  *
  * **一个存储一个主人**：这个类只在 `AppContainer` 里创建。
  */
-class MedicinePhotoStore(private val filesDir: File) {
+class MedicinePhotoStore(
+    private val filesDir: File,
+    /**
+     * 文件读写用的调度器。
+     *
+     * 默认 [Dispatchers.IO]（真实设备上就该在后台线程做，别卡界面）。
+     *
+     * 单测里换成 [Dispatchers.Unconfined]：存/读/删就在调用处**同步完成**。
+     * ⚠️ 这不是可有可无的测试洁癖——`removeMedicine` 删照片是在
+     * `viewModelScope.launch` 里做的（不阻塞界面），而「照片被删掉了」
+     * 这类断言紧跟着就去读文件：**删和读在两个 IO 线程上赛跑**。
+     * 断言不能靠运气（本地通常删赢，CI 机器上读赢过一次）。
+     */
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+) {
 
     /** 由 `AppContainer` 用 appContext 创建。 */
     constructor(context: Context) : this(context.applicationContext.filesDir)
@@ -40,7 +55,7 @@ class MedicinePhotoStore(private val filesDir: File) {
      * 相对路径是为了让本地库在不同设备/不同安装目录下都能用——
      * 绝对路径一换机就失效了。
      */
-    suspend fun save(bytes: ByteArray): String = withContext(Dispatchers.IO) {
+    suspend fun save(bytes: ByteArray): String = withContext(ioDispatcher) {
         require(bytes.isNotEmpty()) { "图片为空" }
         val dir = photoDir
         if (!dir.exists()) dir.mkdirs()
@@ -55,14 +70,14 @@ class MedicinePhotoStore(private val filesDir: File) {
      * 返回 null 而不是抛异常，是因为「参考照片没了」不该打断整次核对——
      * 那味药当成没参考照片（后端会判「无法核对，请人工确认」）。
      */
-    suspend fun read(path: String): ByteArray? = withContext(Dispatchers.IO) {
+    suspend fun read(path: String): ByteArray? = withContext(ioDispatcher) {
         val file = resolvePhotoFile(filesDir, path) ?: return@withContext null
         if (!file.isFile) return@withContext null
         runCatching { file.readBytes() }.getOrNull()
     }
 
     /** 删掉一张照片；文件不在就当已经删过了。 */
-    suspend fun delete(path: String) = withContext(Dispatchers.IO) {
+    suspend fun delete(path: String) = withContext(ioDispatcher) {
         val file = resolvePhotoFile(filesDir, path) ?: return@withContext
         runCatching { file.delete() }
         Unit
