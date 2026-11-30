@@ -293,9 +293,12 @@ private class AppDoseActions(
 
     override suspend fun confirmTaken(plan: LocalPlan, verified: Boolean) {
         records.confirm(plan, verified = verified)
+        // 记录写上了，这一顿就处理完了 → 通知栏里那条也该撤。
+        // 放在写记录**之后**：这一顿确实吃了，通知再挂着就是白吓人。
+        // （闹钟的撤与重排放在后面：那两件做不成，下一次提醒还得响。）
+        dismissReminder(plan.localId)
         scheduler.cancelSnooze(plan.localId)
         scheduler.markHandledToday(plan.toAlarmSnapshot())
-        dismissReminder(plan.localId)
     }
 
     override suspend fun snooze(plan: LocalPlan, delayMinutes: Int, triggerAt: Long) {
