@@ -30,12 +30,14 @@ import com.smartmedication.assistant.ui.components.LoadErrorView
 import com.smartmedication.assistant.ui.components.UiState
 import com.smartmedication.assistant.ui.home.HomeContent
 import com.smartmedication.assistant.ui.home.HomeData
+import com.smartmedication.assistant.ui.home.HomeGroupTags
 import com.smartmedication.assistant.ui.reminder.ReminderContent
 import com.smartmedication.assistant.ui.records.RecordsSheetContent
 import com.smartmedication.assistant.ui.verify.VerifyContent
 import com.smartmedication.assistant.ui.verify.VerifyPhase
 import com.smartmedication.assistant.ui.theme.SmaTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -188,6 +190,54 @@ class ScreensTest {
         composeRule.onAllNodesWithText("20:00").onFirst().assertIsDisplayed()
         composeRule.onNodeWithText("A类药物 × 1").assertIsDisplayed()
         composeRule.onNodeWithText("B类药物 × 2").assertIsDisplayed()
+    }
+
+    @Test
+    fun 首页的服药记录是独立的一组() {
+        var opened = 0
+        composeRule.setContent {
+            SmaTheme {
+                HomeContent(
+                    state = UiState.Ready(
+                        HomeData(
+                            date = "2026-11-15",
+                            nextPlan = null,
+                            entries = emptyList(),
+                        )
+                    ),
+                    onRetry = {},
+                    onOpenReminder = {},
+                    onOpenRecords = { opened++ },
+                )
+            }
+        }
+
+        // 「服药记录」是**分组里的一行**（原来那颗右上角悬浮按钮已经没了）。
+        // 标题栏的去留不在这里断言——它当年挂在 HomeScreen 上，喂 HomeContent
+        // 断言「标题不存在」是条不会红的假护栏；那条由 HomeScreenGuardTest 钉。
+        composeRule.onNodeWithText("服药记录").assertIsDisplayed()
+        composeRule.onNodeWithText("服药记录").performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, opened)
+
+        // **独立一组**：这一行落在自己那张卡里（不是「服药计划 / 设置」那张卡的一部分），
+        // 而且那张卡排在「今日服药计划」下面。
+        // 只比三个文字的纵坐标是不够的——并进同一张卡、保持顺序也能过。
+        val row = composeRule.onNodeWithText("服药记录").fetchSemanticsNode().boundsInRoot
+        val recordsCard =
+            composeRule.onNodeWithTag(HomeGroupTags.RECORDS).fetchSemanticsNode().boundsInRoot
+        val todayCard =
+            composeRule.onNodeWithTag(HomeGroupTags.TODAY).fetchSemanticsNode().boundsInRoot
+
+        assertTrue(
+            "「服药记录」要落在自己那张分组卡里",
+            row.left >= recordsCard.left && row.right <= recordsCard.right &&
+                row.top >= recordsCard.top && row.bottom <= recordsCard.bottom,
+        )
+        assertTrue(
+            "「服药记录」那张卡要在「今日服药计划」下面",
+            todayCard.bottom <= recordsCard.top,
+        )
     }
 
     @Test

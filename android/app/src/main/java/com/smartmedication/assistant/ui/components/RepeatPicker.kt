@@ -172,10 +172,10 @@ internal fun RepeatPicker(
             )
 
             OutlinedTextField(
-                value = rule.endDate.displayDateOr("不结束，一直吃"),
+                value = rule.endDate.displayDateOr(""),
                 onValueChange = {},
                 label = { Text("结束日期") },
-                supportingText = { Text("清空后一直吃到停用计划") },
+                supportingText = { Text("留空表示一直服用，不设结束日期") },
                 singleLine = true,
                 readOnly = true,
                 modifier = Modifier

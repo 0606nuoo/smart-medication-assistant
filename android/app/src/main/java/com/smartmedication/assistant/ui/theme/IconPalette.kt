@@ -39,6 +39,9 @@ object IconPalette {
     /** 紫：字号。 */
     val TEXT_LIGHT = Entry(0xFFF3E8FD.toInt(), 0xFF681DA8.toInt())
 
+    /** 玫红：服药记录。首页那三组的色系要分得开——蓝=计划、玫红=记录、灰=设置。 */
+    val HISTORY_LIGHT = Entry(0xFFFCE4EC.toInt(), 0xFFA3155C.toInt())
+
     /** 灰：同步、关于这类中性条目。 */
     val NEUTRAL_LIGHT = Entry(0xFFE8EAED.toInt(), 0xFF3C4043.toInt())
 
@@ -55,6 +58,8 @@ object IconPalette {
     val SNOOZE_DARK = Entry(0xFF0B3A52.toInt(), 0xFF9CD0F5.toInt())
 
     val TEXT_DARK = Entry(0xFF381E50.toInt(), 0xFFD7AEFB.toInt())
+
+    val HISTORY_DARK = Entry(0xFF4A1030.toInt(), 0xFFF5A8C8.toInt())
 
     val NEUTRAL_DARK = Entry(0xFF303134.toInt(), 0xFFBDC1C6.toInt())
 }

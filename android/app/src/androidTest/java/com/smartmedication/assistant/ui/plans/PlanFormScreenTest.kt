@@ -11,6 +11,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -72,7 +73,9 @@ class PlanFormScreenTest {
             }
         }
 
-        composeRule.onNodeWithText("保存计划").performClick()
+        // 表单是竖向滚动的，「保存计划」在屏外：
+        // 不先滚过去就点，点击落在视口外，按钮根本没被按到。
+        composeRule.onNodeWithText("保存计划").performScrollTo().performClick()
         composeRule.waitForIdle()
 
         assertEquals("请给每种药物拍一张照片", notified)

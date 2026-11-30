@@ -39,7 +39,7 @@ import com.smartmedication.assistant.ui.theme.LocalSmaExtendedColors
 /**
  * 服药记录：**底部弹层**，不是一页。
  *
- * 入口是首页右上角那颗悬浮按钮。数据来自本地库——断网也能看历史。
+ * 入口是首页里独立一组的「服药记录」行。数据来自本地库——断网也能看历史。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable

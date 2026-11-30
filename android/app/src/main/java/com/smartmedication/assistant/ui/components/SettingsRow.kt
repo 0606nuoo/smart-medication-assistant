@@ -52,6 +52,7 @@ private fun IconPalette.Entry.forDark(isDark: Boolean): IconPalette.Entry {
         IconPalette.ALARM_LIGHT -> IconPalette.ALARM_DARK
         IconPalette.SNOOZE_LIGHT -> IconPalette.SNOOZE_DARK
         IconPalette.TEXT_LIGHT -> IconPalette.TEXT_DARK
+        IconPalette.HISTORY_LIGHT -> IconPalette.HISTORY_DARK
         else -> IconPalette.NEUTRAL_DARK
     }
 }

@@ -18,13 +18,8 @@ import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FloatingActionButton
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -32,6 +27,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextAlign
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -58,15 +54,33 @@ import java.time.format.TextStyle
 import java.util.Locale
 
 /**
+ * 首页三张分组卡的测试标记。
+ *
+ * 仪器测试要断言的是「**服药记录自己占一组**」——
+ * 只比三个文字的纵坐标是不够的：把「服药记录」并进「服药计划 / 设置」那张卡、
+ * 但保持上下顺序，那样的断言照样会过。卡上的标记才能证明它**落在哪张卡里**。
+ */
+internal object HomeGroupTags {
+    /** 「今日服药计划」那张卡（含它的小标题）。 */
+    const val TODAY = "home-group-today"
+
+    /** 「服药记录」那张卡（无标题，就一行）。 */
+    const val RECORDS = "home-group-records"
+
+    /** 「服药计划 / 设置」那张卡。 */
+    const val ENTRIES = "home-group-entries"
+}
+
+/**
  * 首页。
  *
  * Pixel 风格的分组列表：
- * 下一次服药（强调卡）→ 今日服药计划 → 服药计划 / 设置 两个入口。
+ * 下一次服药（强调卡）→ 今日服药计划 → 服药记录 → 服药计划 / 设置 两个入口。
  *
- * **右上角那颗悬浮按钮就是「服药记录」**——记录不再是一个 tab，
- * 也不再是一屏，点一下从底部滑出来。
+ * **没有顶部标题栏**：首页不需要再报一遍自己的名字，那行字占的是老人的一屏。
+ * 「服药记录」也不再是右上角那颗悬浮按钮——它是一组里的**一行**，
+ * 点一下从底部滑出记录弹层。（那颗按钮塞在标题栏里本来就既不居中又过大。）
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(
     viewModel: HomeViewModel,
@@ -90,39 +104,20 @@ fun HomeScreen(
         onPauseOrDispose { }
     }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text("智能服药助手") },
-                actions = {
-                    FloatingActionButton(
-                        onClick = { showRecords = true },
-                        containerColor = MaterialTheme.colorScheme.primaryContainer,
-                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.padding(end = Dimens.SpaceMd),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.History,
-                            contentDescription = "服药记录",
-                        )
-                    }
-                },
-            )
-        },
-    ) { padding ->
-        HomeContent(
-            state = state,
-            syncStatus = syncStatus,
-            onRetry = { viewModel.retry() },
-            onOpenReminder = onOpenReminder,
-            onOpenPlans = onOpenPlans,
-            onOpenSettings = onOpenSettings,
-            onSyncNow = onSyncNow,
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding),
-        )
-    }
+    // 状态栏那条留白由**外层** Scaffold 负责（它把 systemBars 的 padding
+    // 应用在 NavHost 上，见 SmaApp）——首页自己不再套 Scaffold，
+    // 更不要挂一个标题栏：老人第一眼要看到的是「下一顿什么时候吃」。
+    HomeContent(
+        state = state,
+        syncStatus = syncStatus,
+        onRetry = { viewModel.retry() },
+        onOpenReminder = onOpenReminder,
+        onOpenPlans = onOpenPlans,
+        onOpenSettings = onOpenSettings,
+        onOpenRecords = { showRecords = true },
+        onSyncNow = onSyncNow,
+        modifier = Modifier.fillMaxSize(),
+    )
 
     if (showRecords) {
         RecordsSheet(
@@ -146,6 +141,8 @@ internal fun HomeContent(
     onOpenReminder: (LocalPlan) -> Unit,
     onOpenPlans: () -> Unit = {},
     onOpenSettings: () -> Unit = {},
+    /** 打开服药记录底部弹层。默认空实现：仪器测试喂状态时不需要它。 */
+    onOpenRecords: () -> Unit = {},
     onSyncNow: () -> Unit = {},
     modifier: Modifier = Modifier,
     syncStatus: SyncStatus = SyncStatus(),
@@ -165,6 +162,7 @@ internal fun HomeContent(
             onOpenReminder = onOpenReminder,
             onOpenPlans = onOpenPlans,
             onOpenSettings = onOpenSettings,
+            onOpenRecords = onOpenRecords,
             onSyncNow = onSyncNow,
             modifier = modifier,
         )
@@ -178,6 +176,7 @@ private fun TodayContent(
     onOpenReminder: (LocalPlan) -> Unit,
     onOpenPlans: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenRecords: () -> Unit,
     onSyncNow: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -210,7 +209,10 @@ private fun TodayContent(
         }
 
         item {
-            SmaGroupCard(header = "今日服药计划") {
+            SmaGroupCard(
+                modifier = Modifier.testTag(HomeGroupTags.TODAY),
+                header = "今日服药计划",
+            ) {
                 if (today.entries.isEmpty()) {
                     SmaGroupRow(
                         title = "今日暂无计划",
@@ -236,8 +238,24 @@ private fun TodayContent(
             }
         }
 
+        // 服药记录：**单独一组**，放在「今日服药计划」下面、
+        // 「服药计划 / 设置」上面。记录不是 tab、也不是一屏，
+        // 它就是一个入口——点一下从底部滑出弹层。
         item {
-            SmaGroupCard {
+            SmaGroupCard(modifier = Modifier.testTag(HomeGroupTags.RECORDS)) {
+                SmaSettingsRow(
+                    title = "服药记录",
+                    icon = Icons.Outlined.History,
+                    palette = IconPalette.HISTORY_LIGHT,
+                    divider = false,
+                    onClick = onOpenRecords,
+                    trailing = { SmaChevron() },
+                )
+            }
+        }
+
+        item {
+            SmaGroupCard(modifier = Modifier.testTag(HomeGroupTags.ENTRIES)) {
                 SmaSettingsRow(
                     title = "服药计划",
                     icon = Icons.Outlined.EditCalendar,
