@@ -145,6 +145,17 @@ class RepeatIn(BaseModel):
         # 星期去重并按升序——「周一三五」和「三五周一」是同一条规则，
         # 存成两种写法会让对账永远判成「远端漂移」。
         self.days_of_week = sorted(set(self.days_of_week))
+
+        # 归一化：规则落库前就是**唯一形态**——与客户端 `RepeatRule.normalized()`
+        # 同一套（daily/weekly 的 interval_days 恒为 1、daily/interval 的
+        # days_of_week 恒空）。
+        # 不归一化的话，「唯一形态」只由客户端保证：第三个客户端（或哪天客户端
+        # 漏了归一化）就能把 `daily + interval_days=5` 存进库里，
+        # 与契约文档「其它类型恒为 1」矛盾。
+        if self.type in ("daily", "weekly"):
+            self.interval_days = 1
+        if self.type in ("daily", "interval"):
+            self.days_of_week = []
         return self
 
 
