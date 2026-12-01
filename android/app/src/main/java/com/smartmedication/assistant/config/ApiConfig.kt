@@ -15,6 +15,9 @@ import com.smartmedication.assistant.BuildConfig
  *   然后用 `-Psma.apiBaseUrl=http://127.0.0.1:8000` 构建。
  * - 直接改成宿主局域网 IP（如 192.168.1.5）**走不通**：那个地址不在
  *   明文豁免名单里，Android 9+ 会拒绝该明文请求。
+ * - **发布包烧的是 Tailscale 地址**（`100.73.24.49`）：校园网给的是 DHCP 租约，
+ *   IP 会变，而且校园 WLAN 通常开客户端隔离，手机直连笔记本根本连不上；
+ *   Tailscale 的地址属于账号、长期不变，还穿得过去 NAT。
  */
 object ApiConfig {
     val BASE_URL: String = BuildConfig.API_BASE_URL
@@ -22,6 +25,11 @@ object ApiConfig {
     /**
      * 允许明文访问的主机，必须与 `res/xml/network_security_config.xml`
      * 的 `domain-config` 名单**逐字相等**。有一条 JVM 测试盯着这件事。
+     *
+     * ⚠️ 名单是**钉死的**：三个仅开发期可达的回环地址 + **恰好一个**后端地址。
+     * 换后端地址是「换」这一个，不是「加」——明文豁免开一个主机，
+     * 等于给那个主机的**全部**流量开明文，而服药记录是健康数据。
      */
-    val CLEARTEXT_ALLOWED_HOSTS: Set<String> = setOf("10.0.2.2", "localhost", "127.0.0.1")
+    val CLEARTEXT_ALLOWED_HOSTS: Set<String> =
+        setOf("10.0.2.2", "localhost", "127.0.0.1", "100.73.24.49")
 }

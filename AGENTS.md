@@ -135,6 +135,16 @@ cd android
 
 覆盖值仍受明文豁免名单约束（有护栏测试盯着），详见「本机环境注意事项」。
 
+**发布包烧的是 Tailscale 地址**（`http://100.73.24.49:8000`）：
+
+```bash
+./gradlew :app:assembleRelease -Psma.apiBaseUrl=http://100.73.24.49:8000
+```
+
+校园网给的是 DHCP 租约（IP 会变）且通常开客户端隔离，手机直连笔记本连不上；
+Tailscale 地址属于账号、长期不变，还穿得过去 NAT。配套条件与命令见
+`android/README.md` 的「发布包烧的是 Tailscale 地址」一节。
+
 ## 关键陷阱
 
 ### 客户端
@@ -1027,7 +1037,8 @@ AI 识别药物与药片核对（`POST /ai/identify` + `POST /verify-image`）�
 
 - `ApiClientTest` / `ApiClientWriteTest`：MockWebServer 覆盖契约的**全部失败路径**
   （422/404/500、charset 欺骗、超时、连不上、畸形 payload、重复 confirm 的幂等语义）。
-- `AndroidConfigTest`：护栏——明文豁免名单必须恰好是三个回环地址、`INTERNET` 必须在
+- `AndroidConfigTest`：护栏——明文豁免名单 = 三个回环地址 + **恰好一个**后端地址
+  （且与 `ApiConfig.CLEARTEXT_ALLOWED_HOSTS` 逐字相等）、`INTERNET` 必须在
   main manifest、baseUrl 的主机必须在豁免名单里。
 - `TimeFormatTest`：补零规则（后端按字符串比较挑下一顿，这是最容易踩的坑）。
 - 本地优先之后新增的 JVM 单测：
