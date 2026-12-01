@@ -96,6 +96,39 @@ data class CompressedImage(
 )
 
 /**
+ * 粗采样的倍数（纯函数，好让 JVM 单测直接测）。
+ *
+ * ⚠️ **只能按 2 的幂采样**（`inSampleSize` 的限制），所以 12MP 的 4032 长边
+ * 最优解就是采样 2 倍 → 2016×1512 ≈ 3MP。
+ * 再采一次（1008）就小于 1280 了，缩回去要放大量，画质反而更差。
+ */
+internal fun calculateInSampleSizeForTest(width: Int, height: Int, maxEdge: Int): Int {
+    var sampleSize = 1
+    var longEdge = maxOf(width, height)
+    while (longEdge / 2 >= maxEdge) {
+        longEdge /= 2
+        sampleSize *= 2
+    }
+    return sampleSize
+}
+
+/**
+ * 一条位图在某个像素数下占多少字节（ARGB_8888 = 4 字节/像素）。
+ */
+internal fun bitmapBytes(pixels: Int): Int = pixels * 4
+
+/**
+ * 「解码 → 旋转」这条路上的**内存峰值**（字节）。
+ *
+ * 旋转会**另外分配**一张位图，所以峰值是两张图之和：
+ * 源图还在的时候，新分配的那张已经要占内存了。
+ *
+ * 纯函数，好让 JVM 单测直接测——这个数字决定老年机上会不会闪退。
+ */
+internal fun peakBytes(source: Int, rotated: Int): Int =
+    bitmapBytes(source) + bitmapBytes(rotated)
+
+/**
  * 照片压缩。
  *
  * 手机直出照片是 12MP：`BitmapFactory.decodeByteArray` 直接解会 OOM，
@@ -124,10 +157,21 @@ object ImageCompressor {
         var bitmap = BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size, options)
             ?: throw IllegalArgumentException("图片无法解析")
 
+        // ⚠️ **先缩放，再旋转**（顺序很重要）。
+        //
+        // 原来反过来：解码 3MP → EXIF 旋转（**再分配一张 3MP**）→ 缩放。
+        // 峰值 = 3MP + 3MP ≈ **24MB**。
+        //
+        // 现在：解码 3MP → 缩到 1280（约 1.2MP）→ 在小图上旋转（再分配 1.2MP）。
+        // 峰值 = 3MP + 1.2MP ≈ **17MB**。
+        //
+        // 差的那 7MB 在 64MB heap 的老年机上就是「有余」与「OOM」的区别。
+        //
+        // ⚠️ **画质不受影响**：旋转与缩放的先后只影响重采样顺序，
+        // 而且旋转不改变长边（1280 的长边转完还是 1280）。
+        bitmap = scaleToMaxEdge(bitmap, MAX_EDGE)
         // 相机竖拍的照片是躺着的：按 EXIF 转回来。
         bitmap = applyExifRotation(imageBytes, bitmap)
-        // 精确缩到长边 ≤ MAX_EDGE。
-        bitmap = scaleToMaxEdge(bitmap, MAX_EDGE)
 
         var current = bitmap
         var maxEdge = max(current.width, current.height)
@@ -156,16 +200,17 @@ object ImageCompressor {
         result
     }
 
-    /** 粗采样的倍数：解出来的图还要够缩到 MAX_EDGE，但别过度采样。 */
-    private fun calculateInSampleSize(width: Int, height: Int, maxEdge: Int): Int {
-        var sampleSize = 1
-        var longEdge = max(width, height)
-        while (longEdge / 2 >= maxEdge) {
-            longEdge /= 2
-            sampleSize *= 2
-        }
-        return sampleSize
-    }
+    /**
+     * 粗采样的倍数：解出来的图还要够缩到 MAX_EDGE，但别过度采样。
+     *
+     * ⚠️ **只能按 2 的幂采样**（`inSampleSize` 的限制），所以 12MP 的 4032 长边
+     * 最优解就是采样 2 倍 → 2016×1512 ≈ 3MP。
+     * 再采一次（1008）就小于 1280 了，缩回去要放大量，画质反而更差。
+     *
+     * 真正的内存峰值不在采样，在**旋转与缩放的顺序**（见 [compress]）。
+     */
+    private fun calculateInSampleSize(width: Int, height: Int, maxEdge: Int): Int =
+        calculateInSampleSizeForTest(width, height, maxEdge)
 
     /** 按 EXIF Orientation 把照片转正。 */
     private fun applyExifRotation(imageBytes: ByteArray, bitmap: Bitmap): Bitmap {
@@ -220,6 +265,27 @@ object ImageCompressor {
  * 把字节解成预览用的图（界面拍照预览用）。
  *
  * 不引 Coil/Glide：预览只是一张图，直接解就行。
+ *
+ * ⚠️ **要采样**：原来全尺寸解 12MP ≈ **48MB**（ARGB_8888）。
+ * 预览在屏幕上最多显示几百像素，解那么大的图纯属浪费——
+ * 老年机上这就是「拍完照界面卡住/闪退」的来源。
+ * 预览目标 [PREVIEW_EDGE] 足够（屏幕上看着清楚）。
  */
-fun decodePreviewImage(bytes: ByteArray): ImageBitmap? =
-    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+fun decodePreviewImage(bytes: ByteArray): ImageBitmap? {
+    // 先只量尺寸，不解像素：这一步不占内存。
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+    val options = BitmapFactory.Options().apply {
+        inSampleSize = calculateInSampleSizeForTest(
+            bounds.outWidth,
+            bounds.outHeight,
+            PREVIEW_EDGE,
+        )
+    }
+    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)?.asImageBitmap()
+}
+
+/** 预览图的目标长边（像素）。 */
+private const val PREVIEW_EDGE = 512

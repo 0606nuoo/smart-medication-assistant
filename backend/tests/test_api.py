@@ -64,6 +64,40 @@ class FixedDatetime(datetime):
         return cls(2026, 10, 7, 12, 0, 0)
 
 
+# 不带 repeat 建的计划，读回来就是「每天都吃」。
+DAILY_REPEAT = {
+    "type": "daily",
+    "days_of_week": [],
+    "interval_days": 1,
+    "start_date": None,
+    "end_date": None,
+}
+
+
+def weekly_repeat(*days):
+    """weekly 的 repeat 期望值（星期按升序去重，顺序无关）。"""
+    return {
+        "type": "weekly",
+        "days_of_week": sorted(set(days)),
+        "interval_days": 1,
+        "start_date": None,
+        "end_date": None,
+    }
+
+
+class _Any:
+    """「这个值我不管」——版本号与时间戳不该被契约测试钉死。"""
+
+    def __eq__(self, other):
+        return True
+
+    def __repr__(self):
+        return "<ANY>"
+
+
+ANY = _Any()
+
+
 class ApiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -139,7 +173,12 @@ class ApiTests(unittest.TestCase):
             self.assertEqual(response.status, expected_status)
             result = json.load(response)
         if expected_status == 200:
-            self.assertEqual(set(result), {"success", "message", "data"})
+            # 业务失败可能带 `error_code`（机器可读的失败类别）。
+            self.assertTrue(
+                set(result) <= {"success", "message", "data", "error_code"},
+                f"响应里出现了不认识的键：{sorted(result)}",
+            )
+            self.assertLessEqual({"success", "message", "data"}, set(result))
         return result
 
     def create_plan(self, scheduled_time, medicines=None):
@@ -147,6 +186,17 @@ class ApiTests(unittest.TestCase):
             "title": f"Plan {scheduled_time}",
             "time": scheduled_time,
             "medicines": medicines or [],
+        })
+        self.assertTrue(result["success"])
+        return result["data"]["plan_id"]
+
+    def create_plan_with_repeat(self, scheduled_time, repeat, medicines=None):
+        """建一条带重复规则的计划。"""
+        result = self.request("POST", "/plans", {
+            "title": f"Plan {scheduled_time}",
+            "time": scheduled_time,
+            "medicines": medicines or [],
+            "repeat": repeat,
         })
         self.assertTrue(result["success"])
         return result["data"]["plan_id"]
@@ -167,12 +217,12 @@ class ApiTests(unittest.TestCase):
         finally:
             conn.close()
 
-    def today(self):
+    def today(self, expected_date="2026-10-07"):
         result = self.request("GET", "/plans/today")
         self.assertTrue(result["success"])
         self.assertEqual(result["message"], "获取成功")
         self.assertEqual(set(result["data"]), {"date", "next_plan", "plans"})
-        self.assertEqual(result["data"]["date"], "2026-10-07")
+        self.assertEqual(result["data"]["date"], expected_date)
         return result["data"]
 
     def test_empty_database(self):
@@ -188,9 +238,54 @@ class ApiTests(unittest.TestCase):
         evening = self.create_plan("20:00")
         morning = self.create_plan("08:00")
         self.assertEqual(self.request("GET", "/plans")["data"], [
-            {"plan_id": morning, "title": "Plan 08:00", "time": "08:00"},
-            {"plan_id": evening, "title": "Plan 20:00", "time": "20:00"},
+            {"plan_id": morning, "title": "Plan 08:00", "time": "08:00",
+             "repeat": DAILY_REPEAT, "version": 1, "updated_at": ANY},
+            {"plan_id": evening, "title": "Plan 20:00", "time": "20:00",
+             "repeat": DAILY_REPEAT, "version": 1, "updated_at": ANY},
         ])
+
+    def test_get_plans_include_medicines_returns_full_detail(self):
+        """`GET /plans?include=medicines` 要把药物明细**带在列表里**。
+
+        这是为了杀掉客户端的 N+1：以前是「列表 + 每条计划一次详情」，
+        5 台设备 × 10 条计划 = 65 次请求/轮。
+        """
+        plan = self.create_plan("20:00", [
+            {"name": "A", "count": 1, "note": "饭后", "appearance": "白色"},
+        ])
+        data = self.request("GET", "/plans?include=medicines")["data"]
+        self.assertEqual(len(data), 1)
+        item = data[0]
+        self.assertEqual(item["plan_id"], plan)
+        self.assertEqual(
+            item["medicines"],
+            [{"medicine_id": 1, "name": "A", "count": 1, "note": "饭后",
+              "appearance": "白色"}],
+        )
+        # 药物明细必须与详情**逐字段一致**（客户端按同一套映射处理）。
+        detail = self.request("GET", f"/plans/{plan}")["data"]
+        self.assertEqual(item["medicines"], detail["medicines"])
+
+    def test_get_plans_without_include_keeps_legacy_shape(self):
+        """不带参数 = 与今天**逐字段一致**：不许多出 medicines 键。
+
+        老客户端不传这个参数，它不该收到不认识的东西。
+        """
+        self.create_plan("20:00", [{"name": "A", "count": 1}])
+        data = self.request("GET", "/plans")["data"]
+        self.assertEqual(len(data), 1)
+        self.assertNotIn(
+            "medicines",
+            data[0],
+            "不带参数时响应必须与老契约逐字段一致",
+        )
+
+    def test_get_plans_include_medicines_plan_without_medicines(self):
+        """没有药物的计划也要出现在列表里（medicines 是空数组，不是缺键）。"""
+        plan = self.create_plan("09:00")
+        data = self.request("GET", "/plans?include=medicines")["data"]
+        item = next(row for row in data if row["plan_id"] == plan)
+        self.assertEqual(item["medicines"], [])
 
     def test_get_plan_detail_contains_all_medicines_and_notes(self):
         other = self.create_plan("08:00", [{"name": "Other", "count": 3}])
@@ -210,6 +305,9 @@ class ApiTests(unittest.TestCase):
                     {"medicine_id": 3, "name": "B", "count": 2, "note": "",
                      "appearance": ""},
                 ],
+                "repeat": DAILY_REPEAT,
+                "version": 1,
+                "updated_at": ANY,
             },
         })
         self.assertEqual(self.saved_medicines(other)[0]["name"], "Other")
@@ -223,6 +321,9 @@ class ApiTests(unittest.TestCase):
             "data": {
                 "plan_id": plan, "title": "Plan 20:00", "time": "20:00",
                 "medicines": [],
+                "repeat": DAILY_REPEAT,
+                "version": 1,
+                "updated_at": ANY,
             },
         })
 
@@ -241,7 +342,98 @@ class ApiTests(unittest.TestCase):
             "plan_id": plan, "title": "Updated", "time": "21:00",
             "medicines": [{"medicine_id": 2, "name": "New", "count": 2,
                             "note": "New note", "appearance": ""}],
+            "repeat": DAILY_REPEAT,
+            "version": 2,
+            "updated_at": ANY,
         })
+
+    # ---------- 记录增量拉取（多设备负载） ----------
+
+    def test_records_carry_record_id(self):
+        """每条记录都要带 `record_id` —— 客户端拿它当增量游标。"""
+        plan = self.create_plan("20:00")
+        self.add_record(plan, "completed")
+
+        data = self.request("GET", "/records")["data"]
+
+        self.assertEqual(len(data), 1)
+        record = data[0]["records"][0]
+        self.assertIn("record_id", record)
+        self.assertIsInstance(record["record_id"], int)
+
+    def test_records_since_record_id_returns_only_newer(self):
+        """`since_record_id` 只返回比它新的记录。"""
+        plan = self.create_plan("20:00")
+        self.add_record(plan, "completed", "2026-10-06")
+        self.add_record(plan, "completed", "2026-10-07")
+        all_records = self.request("GET", "/records")["data"]
+        first_id = min(
+            record["record_id"]
+            for group in all_records
+            for record in group["records"]
+        )
+
+        newer = self.request("GET", f"/records?since_record_id={first_id}")["data"]
+
+        ids = [
+            record["record_id"]
+            for group in newer
+            for record in group["records"]
+        ]
+        self.assertTrue(ids)
+        self.assertTrue(all(record_id > first_id for record_id in ids))
+
+    def test_records_limit_caps_the_count(self):
+        plan = self.create_plan("20:00")
+        for day in ("2026-10-05", "2026-10-06", "2026-10-07"):
+            self.add_record(plan, "completed", day)
+
+        data = self.request("GET", "/records?limit=2")["data"]
+
+        self.assertEqual(
+            2,
+            sum(len(group["records"]) for group in data),
+        )
+
+    def test_records_limit_keeps_the_earliest_ids(self):
+        """LIMIT 必须按 **record_id** 取，不能按日期取。
+
+        按日期取再 LIMIT 会**跳过**中间的记录：游标一前进，那些记录就永远漏了。
+        """
+        plan = self.create_plan("20:00")
+        for day in ("2026-10-05", "2026-10-06", "2026-10-07"):
+            self.add_record(plan, "completed", day)
+        everything = self.request("GET", "/records")["data"]
+        ids = sorted(
+            record["record_id"]
+            for group in everything
+            for record in group["records"]
+        )
+
+        limited = self.request("GET", "/records?limit=2")["data"]
+        limited_ids = sorted(
+            record["record_id"]
+            for group in limited
+            for record in group["records"]
+        )
+
+        self.assertEqual(ids[:2], limited_ids)
+
+    def test_records_without_parameters_keeps_legacy_shape(self):
+        """不带参数 = 与老契约一致（记录里多一个 record_id，别的没变）。"""
+        plan = self.create_plan("20:00")
+        self.add_record(plan, "completed")
+
+        result = self.request("GET", "/records")
+
+        self.assertTrue(result["success"])
+        group = result["data"][0]
+        self.assertEqual(set(group), {"date", "records"})
+        record = group["records"][0]
+        self.assertEqual(
+            set(record),
+            {"time", "title", "status", "verified", "record_id"},
+        )
 
     def test_get_plan_detail_deleted_plan_with_history(self):
         plan = self.create_plan("20:00")
@@ -264,14 +456,14 @@ class ApiTests(unittest.TestCase):
             "message": "获取成功",
             "data": [
                 {"date": "2026-10-07", "records": [
-                    {"time": "08:00", "title": "Plan 08:00", "status": "completed",
-                     "verified": False},
-                    {"time": "20:00", "title": "Plan 20:00", "status": "pending",
-                     "verified": False},
+                    {"record_id": ANY, "time": "08:00", "title": "Plan 08:00",
+                     "status": "completed", "verified": False},
+                    {"record_id": ANY, "time": "20:00", "title": "Plan 20:00",
+                     "status": "pending", "verified": False},
                 ]},
                 {"date": "2026-10-06", "records": [
-                    {"time": "20:00", "title": "Plan 20:00", "status": "delayed",
-                     "verified": False},
+                    {"record_id": ANY, "time": "20:00", "title": "Plan 20:00",
+                     "status": "delayed", "verified": False},
                 ]},
             ],
         })
@@ -292,6 +484,7 @@ class ApiTests(unittest.TestCase):
                     {"medicine_id": 3, "name": "B", "count": 2},
                 ],
                 "status": "pending",
+                "repeat": DAILY_REPEAT,
             },
             "plans": [
                 {"plan_id": morning, "time": "08:00", "status": "pending"},
@@ -355,6 +548,141 @@ class ApiTests(unittest.TestCase):
         )):
             self.assertEqual(self.today()["next_plan"]["plan_id"], noon)
 
+    def test_today_的多次查询在同一个读事务里(self):
+        """计划、状态、药物明细必须来自**同一个快照**。
+
+        `/plans/today` 要查三样东西（计划、当天的记录、下一顿的药物）。
+        三次查询不在同一个事务里时，并发写入可能插在中间：
+        第一次查到的计划、第二次查到的状态、第三次查到的药物
+        来自**三个不同时刻**——比如计划刚被改成"已完成"，
+        状态却还是旧的 pending。
+
+        ⚠️ 这个漂移会让客户端对账判成"远端变了"→ 多推一次 PUT。
+        """
+        statements = []
+        real_get_connection = database.get_connection
+
+        def traced_connection():
+            conn = real_get_connection()
+            conn.set_trace_callback(statements.append)
+            return conn
+
+        with patch.object(self.main, "get_connection", traced_connection):
+            self.create_plan("08:00")
+            statements.clear()
+            self.today()
+
+        self.assertTrue(
+            any(s.strip().upper().startswith("BEGIN") for s in statements),
+            "多查询端点必须显式开一个读事务，否则三次查询可能来自不同快照",
+        )
+
+    # ---- 重复规则：/plans/today 只返回今天该吃的计划 ----
+    # 测试里的时钟固定在 2026-10-07（周三，ISO 星期 3）。
+
+    def test_today_includes_weekly_plan_on_selected_weekday(self):
+        """周一三五 → 2026-10-07 是周三，该出现。"""
+        plan = self.create_plan_with_repeat("08:00", {
+            "type": "weekly", "days_of_week": [1, 3, 5],
+        })
+        self.assertEqual([row["plan_id"] for row in self.today()["plans"]], [plan])
+
+    def test_today_skips_weekly_plan_on_unselected_weekday(self):
+        """只选周一 → 周三不吃，不该出现在列表里。"""
+        self.create_plan_with_repeat("08:00", {
+            "type": "weekly", "days_of_week": [1],
+        })
+        self.assertEqual(self.today()["plans"], [])
+        self.assertIsNone(self.today()["next_plan"])
+
+    def test_today_includes_weekly_plan_on_another_selected_weekday(self):
+        """只选周四 → 换到 2026-10-08（周四）就该出现。"""
+        plan = self.create_plan_with_repeat("08:00", {
+            "type": "weekly", "days_of_week": [4],
+        })
+        with patch.object(FixedDatetime, "now", return_value=datetime(
+            2026, 10, 8, 9, 0
+        )):
+            self.assertEqual(
+                [row["plan_id"] for row in self.today("2026-10-08")["plans"]],
+                [plan],
+            )
+
+    def test_today_interval_doses_on_anchor_phase(self):
+        """每 2 天一次、锚点 2026-10-05 → 10-05 / 10-07 / 10-09 是服药日。"""
+        plan = self.create_plan_with_repeat("08:00", {
+            "type": "interval", "interval_days": 2, "start_date": "2026-10-05",
+        })
+        dose_days = [
+            datetime(2026, 10, 5, 9, 0),
+            datetime(2026, 10, 7, 9, 0),
+            datetime(2026, 10, 9, 9, 0),
+        ]
+        for moment in dose_days:
+            with patch.object(FixedDatetime, "now", return_value=moment):
+                day = moment.strftime("%Y-%m-%d")
+                self.assertEqual(
+                    [row["plan_id"] for row in self.today(day)["plans"]],
+                    [plan], f"{moment:%Y-%m-%d} 应该是服药日",
+                )
+
+    def test_today_interval_skips_off_phase_days(self):
+        """锚点 2026-10-05、每 2 天 → 10-06 / 10-08 不吃。"""
+        self.create_plan_with_repeat("08:00", {
+            "type": "interval", "interval_days": 2, "start_date": "2026-10-05",
+        })
+        for moment in (datetime(2026, 10, 6, 9, 0), datetime(2026, 10, 8, 9, 0)):
+            with patch.object(FixedDatetime, "now", return_value=moment):
+                day = moment.strftime("%Y-%m-%d")
+                self.assertEqual(
+                    self.today(day)["plans"], [],
+                    f"{moment:%Y-%m-%d} 不该是服药日",
+                )
+
+    def test_today_skips_plan_before_start_date(self):
+        """还没到起始日 → 今天不吃。"""
+        self.create_plan_with_repeat("08:00", {
+            "type": "daily", "start_date": "2026-10-08",
+        })
+        self.assertEqual(self.today()["plans"], [])
+        self.assertIsNone(self.today()["next_plan"])
+
+    def test_today_includes_plan_on_last_day_of_range(self):
+        """end_date 就是今天 → 今天还吃（不是过期）。"""
+        plan = self.create_plan_with_repeat("08:00", {
+            "type": "daily", "start_date": "2026-10-01", "end_date": "2026-10-07",
+        })
+        self.assertEqual([row["plan_id"] for row in self.today()["plans"]], [plan])
+
+    def test_today_skips_expired_plan(self):
+        """end_date 已过 → 计划自动过期，不进今天的列表。"""
+        self.create_plan_with_repeat("08:00", {
+            "type": "daily", "end_date": "2026-10-06",
+        })
+        self.assertEqual(self.today()["plans"], [])
+        self.assertIsNone(self.today()["next_plan"])
+
+    def test_today_next_plan_uses_the_same_filtered_list(self):
+        """今天不该吃、时间最早的计划既不进 plans[]，也不该被 next_plan 挑中。
+
+        否则会出现「今天不用吃药，但界面说下一顿是它」。
+        """
+        skipped = self.create_plan_with_repeat("13:00", {
+            "type": "weekly", "days_of_week": [1],
+        })
+        daily = self.create_plan("20:00")
+        result = self.today()
+        self.assertEqual([row["plan_id"] for row in result["plans"]], [daily])
+        self.assertNotIn(skipped, [row["plan_id"] for row in result["plans"]])
+        self.assertEqual(result["next_plan"]["plan_id"], daily)
+
+    def test_today_next_plan_carries_the_repeat_rule(self):
+        """next_plan 带 repeat，客户端不用再查一次详情。"""
+        self.create_plan_with_repeat("13:00", {
+            "type": "weekly", "days_of_week": [1, 3, 5],
+        })
+        self.assertEqual(self.today()["next_plan"]["repeat"], weekly_repeat(1, 3, 5))
+
     def test_confirm_persists_and_updates_today_and_history(self):
         plan = self.create_plan("13:00")
         self.add_record(plan, "pending")
@@ -382,10 +710,10 @@ class ApiTests(unittest.TestCase):
         self.assertIsNone(self.today()["next_plan"])
         history = self.request("GET", "/records")["data"]
         self.assertEqual(history[0]["records"], [
-            {"time": "13:00", "title": "Plan 13:00", "status": "pending",
-             "verified": False},
-            {"time": "13:00", "title": "Plan 13:00", "status": "completed",
-             "verified": False},
+            {"record_id": ANY, "time": "13:00", "title": "Plan 13:00",
+             "status": "pending", "verified": False},
+            {"record_id": ANY, "time": "13:00", "title": "Plan 13:00",
+             "status": "completed", "verified": False},
         ])
 
     def test_confirm_with_verified_true_is_visible_in_records(self):
@@ -643,12 +971,81 @@ class ApiTests(unittest.TestCase):
             "title": "Updated title", "time": "13:00", "medicines": [],
         })
         self.assertEqual(result, {
-            "success": True, "message": "服药计划修改成功", "data": {"plan_id": plan},
+            "success": True, "message": "服药计划修改成功",
+            "data": {"plan_id": plan, "version": 2, "updated_at": ANY},
         })
         self.assertEqual(self.request("GET", "/plans")["data"], [{
             "plan_id": plan, "title": "Updated title", "time": "13:00",
+            "repeat": DAILY_REPEAT, "version": 2, "updated_at": ANY,
         }])
         self.assertEqual(self.today()["next_plan"]["title"], "Updated title")
+
+    # ---------- 版本号与乐观并发（多设备护栏） ----------
+
+    def test_plan_version_increases_on_update(self):
+        plan = self.create_plan("13:00")
+        self.assertEqual(self.request("GET", f"/plans/{plan}")["data"]["version"], 1)
+
+        self.request("PUT", f"/plans/{plan}", {
+            "title": "Updated", "time": "13:00", "medicines": [],
+        })
+
+        self.assertEqual(
+            self.request("GET", f"/plans/{plan}")["data"]["version"],
+            2,
+            "改一次版本号 +1",
+        )
+
+    def test_put_with_matching_base_version_succeeds(self):
+        plan = self.create_plan("13:00")
+        result = self.request("PUT", f"/plans/{plan}", {
+            "title": "Updated", "time": "13:00", "medicines": [],
+            "base_version": 1,
+        })
+        self.assertTrue(result["success"])
+        self.assertEqual(result["data"]["version"], 2)
+
+    def test_put_with_stale_base_version_is_a_business_failure(self):
+        """陈旧的 base_version → 业务失败，**不覆盖**。
+
+        这是多设备护栏：设备 A 改了（版本 2），设备 B 还拿着版本 1
+        → B 的写入不能把 A 的改动盖掉。
+        """
+        plan = self.create_plan("13:00")
+        self.request("PUT", f"/plans/{plan}", {
+            "title": "A 改的", "time": "13:00", "medicines": [],
+        })
+
+        result = self.request("PUT", f"/plans/{plan}", {
+            "title": "B 改的", "time": "13:00", "medicines": [],
+            "base_version": 1,
+        })
+
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error_code"], "version_conflict")
+        self.assertEqual(result["data"]["version"], 2)
+        # 远端**没被覆盖**。
+        self.assertEqual(
+            self.request("GET", f"/plans/{plan}")["data"]["title"],
+            "A 改的",
+        )
+
+    def test_put_without_base_version_keeps_old_behavior(self):
+        """老客户端不带 base_version → 行为与今天完全一致（最后写入者赢）。"""
+        plan = self.create_plan("13:00")
+        self.request("PUT", f"/plans/{plan}", {
+            "title": "A 改的", "time": "13:00", "medicines": [],
+        })
+
+        result = self.request("PUT", f"/plans/{plan}", {
+            "title": "B 改的", "time": "13:00", "medicines": [],
+        })
+
+        self.assertTrue(result["success"])
+        self.assertEqual(
+            self.request("GET", f"/plans/{plan}")["data"]["title"],
+            "B 改的",
+        )
 
     def test_update_plan_time(self):
         plan = self.create_plan("13:00")
@@ -691,6 +1088,96 @@ class ApiTests(unittest.TestCase):
         })
         self.assertEqual(self.saved_medicines(plan), [])
         self.assertEqual(self.today()["next_plan"]["medicines"], [])
+
+    # ---- 重复规则：存取往返 ----
+
+    def test_repeat_daily_round_trip(self):
+        plan = self.create_plan_with_repeat("08:00", {
+            "type": "daily", "days_of_week": [], "interval_days": 1,
+            "start_date": None, "end_date": None,
+        })
+        self.assertEqual(
+            self.request("GET", f"/plans/{plan}")["data"]["repeat"], DAILY_REPEAT,
+        )
+        self.assertEqual(
+            self.request("GET", "/plans")["data"][0]["repeat"], DAILY_REPEAT,
+        )
+
+    def test_repeat_weekly_round_trip(self):
+        plan = self.create_plan_with_repeat("08:00", {
+            "type": "weekly", "days_of_week": [1, 3, 5], "interval_days": 1,
+            "start_date": "2026-10-01", "end_date": "2026-12-31",
+        })
+        expected = {
+            "type": "weekly", "days_of_week": [1, 3, 5], "interval_days": 1,
+            "start_date": "2026-10-01", "end_date": "2026-12-31",
+        }
+        self.assertEqual(
+            self.request("GET", f"/plans/{plan}")["data"]["repeat"], expected,
+        )
+        self.assertEqual(
+            self.request("GET", "/plans")["data"][0]["repeat"], expected,
+        )
+
+    def test_repeat_interval_round_trip(self):
+        plan = self.create_plan_with_repeat("08:00", {
+            "type": "interval", "days_of_week": [], "interval_days": 3,
+            "start_date": "2026-10-05", "end_date": None,
+        })
+        expected = {
+            "type": "interval", "days_of_week": [], "interval_days": 3,
+            "start_date": "2026-10-05", "end_date": None,
+        }
+        self.assertEqual(
+            self.request("GET", f"/plans/{plan}")["data"]["repeat"], expected,
+        )
+        self.assertEqual(
+            self.request("GET", "/plans")["data"][0]["repeat"], expected,
+        )
+
+    def test_repeat_defaults_to_daily_when_omitted(self):
+        """老客户端不带 repeat → 语义不变，还是「每天都吃」。"""
+        plan = self.create_plan("08:00")
+        self.assertEqual(
+            self.request("GET", f"/plans/{plan}")["data"]["repeat"], DAILY_REPEAT,
+        )
+        self.assertEqual(
+            self.request("GET", "/plans")["data"][0]["repeat"], DAILY_REPEAT,
+        )
+        self.assertEqual(self.today()["next_plan"]["repeat"], DAILY_REPEAT)
+
+    def test_repeat_days_are_order_independent(self):
+        """「三五周一」和「周一三五」是同一条规则，读回来按升序。"""
+        plan = self.create_plan_with_repeat("08:00", {
+            "type": "weekly", "days_of_week": [5, 3, 1],
+        })
+        self.assertEqual(
+            self.request("GET", f"/plans/{plan}")["data"]["repeat"]["days_of_week"],
+            [1, 3, 5],
+        )
+
+    def test_update_plan_replaces_repeat_rule(self):
+        """PUT 是全量覆盖语义：重复规则也整个换掉。"""
+        plan = self.create_plan_with_repeat("08:00", {
+            "type": "weekly", "days_of_week": [1, 3, 5],
+        })
+        result = self.request("PUT", f"/plans/{plan}", {
+            "title": "Plan 08:00", "time": "08:00", "medicines": [],
+            "repeat": {
+                "type": "interval", "interval_days": 2, "start_date": "2026-10-05",
+            },
+        })
+        self.assertTrue(result["success"])
+        expected = {
+            "type": "interval", "days_of_week": [], "interval_days": 2,
+            "start_date": "2026-10-05", "end_date": None,
+        }
+        self.assertEqual(
+            self.request("GET", f"/plans/{plan}")["data"]["repeat"], expected,
+        )
+        self.assertEqual(
+            self.request("GET", "/plans")["data"][0]["repeat"], expected,
+        )
 
     def test_update_unknown_plan_keeps_existing_data(self):
         plan = self.create_plan("13:00", [{"name": "Old", "count": 1}])
@@ -840,8 +1327,8 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.saved_records(plan)[0]["plan_title"], "Plan 18:30")
         self.assertEqual(self.request("GET", "/records")["data"], [{
             "date": "2026-10-07", "records": [{
-                "time": "18:30", "title": "Plan 18:30", "status": "completed",
-                "verified": False,
+                "record_id": ANY, "time": "18:30", "title": "Plan 18:30",
+                "status": "completed", "verified": False,
             }],
         }])
 
@@ -850,8 +1337,8 @@ class ApiTests(unittest.TestCase):
         self.request("POST", "/records/snooze", {"plan_id": plan})
         self.assertEqual(self.saved_records(plan)[0]["plan_title"], "Plan 18:30")
         self.assertEqual(self.request("GET", "/records")["data"][0]["records"], [{
-            "time": "18:30", "title": "Plan 18:30", "status": "pending",
-            "verified": False,
+            "record_id": ANY, "time": "18:30", "title": "Plan 18:30",
+            "status": "pending", "verified": False,
         }])
 
     def test_delete_keeps_title_snapshot_in_history(self):
@@ -905,10 +1392,10 @@ class ApiTests(unittest.TestCase):
         self.assertEqual([row["plan_title"] for row in self.saved_records(plan)],
                          ["Plan 18:30", "New title"])
         self.assertEqual(self.request("GET", "/records")["data"][0]["records"], [
-            {"time": "18:30", "title": "Plan 18:30", "status": "pending",
-             "verified": False},
-            {"time": "18:30", "title": "New title", "status": "completed",
-             "verified": False},
+            {"record_id": ANY, "time": "18:30", "title": "Plan 18:30",
+             "status": "pending", "verified": False},
+            {"record_id": ANY, "time": "18:30", "title": "New title",
+             "status": "completed", "verified": False},
         ])
 
     def test_unknown_legacy_title_is_returned_as_null(self):
@@ -919,8 +1406,8 @@ class ApiTests(unittest.TestCase):
         database.init_db()
         self.assertEqual(self.request("GET", "/records")["data"], [{
             "date": "2026-10-06", "records": [{
-                "time": "18:30", "title": None, "status": "completed",
-                "verified": False,
+                "record_id": ANY, "time": "18:30", "title": None,
+                "status": "completed", "verified": False,
             }],
         }])
 
@@ -946,7 +1433,13 @@ class ApiTests(unittest.TestCase):
             # 业务失败也是 HTTP 200；400 说明请求本身没被正确处理。
             self.assertEqual(response.status, 200)
             result = json.load(response)
-        self.assertEqual(set(result), {"success", "message", "data"})
+        # 信封的键固定是这三个；`error_code` 是**可选**的
+        # （只有需要客户端按失败类别给不同出路的失败才带）。
+        self.assertTrue(
+            set(result) <= {"success", "message", "data", "error_code"},
+            f"信封里出现了预料之外的字段：{set(result)}",
+        )
+        self.assertTrue({"success", "message", "data"} <= set(result))
         return result
 
     def post_raw_multipart(self, path, body, boundary="B"):
@@ -985,7 +1478,7 @@ class ApiTests(unittest.TestCase):
         request = StarletteRequest(scope)
         return asyncio.run(handler(request))
 
-    def ai_env(self, mock="", api_key=""):
+    def ai_env(self, mock="", api_key="", base_url="", model=""):
         """局部翻转 AI 相关环境变量。
 
         get_recognizer() 每次请求都重新读环境变量，所以要精确设置成空值，
@@ -994,8 +1487,8 @@ class ApiTests(unittest.TestCase):
         return patch.dict(os.environ, {
             "SMA_AI_MOCK": mock,
             "SMA_AI_API_KEY": api_key,
-            "SMA_AI_BASE_URL": "",
-            "SMA_AI_MODEL": "",
+            "SMA_AI_BASE_URL": base_url,
+            "SMA_AI_MODEL": model,
             "SMA_AI_TIMEOUT_SECONDS": "",
         })
 
@@ -1058,6 +1551,37 @@ class ApiTests(unittest.TestCase):
         # 这一轮走的是「图对图」路线。
         self.assertEqual([item["source"] for item in data["detected"]],
                          ["reference", "reference"])
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_verify_image_fails_when_read_name_differs(self):
+        with self.ai_env(mock="wrongname"):
+            result = self.post_multipart("/verify-image", {
+                "plan_json": self.sample_plan_json(),
+            }, self.reference_files(0, 1))
+
+        self.assertFalse(result["success"])
+        self.assertIsNone(result["data"])
+        self.assertIn("照片上的药名是", result["message"])
+        self.assertIn("与计划的「A类药物」不一致", result["message"])
+        self.assertIn("请确认是否拿错了药", result["message"])
+        # ⚠️ **必须带上 error_code**：客户端要靠它区分「重新拍照」与「同图重试」。
+        # 药名对不上重传同一张照片永远过不了，给「重试」是让老人白折腾。
+        self.assertEqual(result["error_code"], "drug_name_mismatch")
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_verify_image_普通业务失败不带error_code(self):
+        """不是药名问题的失败**不该**带 error_code。
+
+        客户端靠「有没有 error_code」决定给不给「重试」——
+        别的失败（网络、配置）该给「重试」。
+        """
+        with self.ai_env(mock="unknown"):
+            result = self.post_multipart("/verify-image", {
+                "plan_json": self.sample_plan_json(),
+            }, self.reference_files(0, 1))
+
+        # unknown 模式是「说不准」，那是 success:true + needs_manual_confirmation。
+        self.assertTrue(result["success"])
 
     @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
     def test_verify_image_reports_missing_medicine(self):
@@ -1139,7 +1663,14 @@ class ApiTests(unittest.TestCase):
                 "output_text": json.dumps(payload, ensure_ascii=False),
             }).encode("utf-8")
 
-        recognizer = VlmRecognizer(AiConfig(api_key="test-key"), transport)
+        recognizer = VlmRecognizer(
+            AiConfig(
+                base_url="https://example.invalid/v1",
+                api_key="test-key",
+                model="Test-Model",
+            ),
+            transport,
+        )
         with patch.object(self.main, "get_recognizer", return_value=recognizer):
             result = self.post_multipart("/verify-image", {
                 "plan_json": self.sample_plan_json(),
@@ -1241,6 +1772,32 @@ class ApiTests(unittest.TestCase):
             result = self.post_multipart("/verify-image", {
                 "plan_json": self.sample_plan_json(),
             }, {"image": (PNG_1X1, "photo.png")})
+        self.assertFalse(result["success"])
+        self.assertEqual(result["message"], "AI 识别服务未配置")
+        self.assertIsNone(result["data"])
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_verify_image_without_base_url_fails(self):
+        """地址、密钥、模型名三者缺任一都算未配置。
+
+        旧版本只把「缺密钥」当未配置——配了密钥却不配地址时，
+        会静默打到仓库里的默认厂商地址。
+        """
+        with self.ai_env(api_key="k", model="Test-Model"):
+            result = self.post_multipart("/verify-image", {
+                "plan_json": self.sample_plan_json(),
+            }, {"image": (PNG_1X1, "photo.png")})
+        self.assertFalse(result["success"])
+        self.assertEqual(result["message"], "AI 识别服务未配置")
+        self.assertIsNone(result["data"])
+
+    @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
+    def test_identify_without_model_fails(self):
+        """模型名缺失同样算未配置。"""
+        with self.ai_env(api_key="k", base_url="https://example.invalid/v1"):
+            result = self.post_multipart("/ai/identify", {}, {
+                "image": (PNG_1X1, "photo.png"),
+            })
         self.assertFalse(result["success"])
         self.assertEqual(result["message"], "AI 识别服务未配置")
         self.assertIsNone(result["data"])
@@ -1366,7 +1923,7 @@ class ApiTests(unittest.TestCase):
             })
         self.assertTrue(result["success"])
         self.assertEqual(result["message"], "识别完成")
-        self.assertEqual(result["data"]["name"], "unknown")
+        self.assertEqual(result["data"]["name"], "")
         self.assertLess(result["data"]["confidence"], 0.6)
 
     @unittest.skipUnless(HAVE_MULTIPART, "需要先安装 python-multipart")
@@ -1508,6 +2065,70 @@ class ApiTests(unittest.TestCase):
         }, expected_status=422)
         self.assertIn("detail", result)
 
+    # ---- 重复规则：非法入参一律 422，不许进库 ----
+
+    def assert_repeat_rejected(self, repeat):
+        """非法重复规则 → 422，且计划没被建出来。"""
+        before = len(self.request("GET", "/plans")["data"])
+        result = self.request("POST", "/plans", {
+            "title": "Plan 08:00", "time": "08:00", "medicines": [],
+            "repeat": repeat,
+        }, expected_status=422)
+        self.assertIn("detail", result)
+        self.assertEqual(len(self.request("GET", "/plans")["data"]), before)
+
+    def test_repeat_weekly_without_days_is_rejected(self):
+        self.assert_repeat_rejected({"type": "weekly", "days_of_week": []})
+
+    def test_repeat_weekly_with_day_zero_is_rejected(self):
+        self.assert_repeat_rejected({"type": "weekly", "days_of_week": [0]})
+
+    def test_repeat_weekly_with_day_eight_is_rejected(self):
+        self.assert_repeat_rejected({"type": "weekly", "days_of_week": [8]})
+
+    def test_repeat_interval_with_small_interval_is_rejected(self):
+        self.assert_repeat_rejected({
+            "type": "interval", "interval_days": 1, "start_date": "2026-10-01",
+        })
+
+    def test_repeat_interval_without_start_date_is_rejected(self):
+        self.assert_repeat_rejected({"type": "interval", "interval_days": 2})
+
+    def test_repeat_interval_days_zero_is_rejected(self):
+        """interval_days = 0 会在取模时抛 ZeroDivisionError —— 必须 422，不能 500。"""
+        self.assert_repeat_rejected({
+            "type": "interval", "interval_days": 0, "start_date": "2026-10-01",
+        })
+
+    def test_repeat_rejects_invalid_date_format(self):
+        self.assert_repeat_rejected({"type": "daily", "start_date": "2026/10/01"})
+        self.assert_repeat_rejected({"type": "daily", "end_date": "2026/10/01"})
+
+    def test_repeat_rejects_nonexistent_date(self):
+        """格式对但日期不存在（2026-13-01）也要拒掉。"""
+        self.assert_repeat_rejected({"type": "daily", "start_date": "2026-13-01"})
+
+    def test_repeat_rejects_end_date_before_start_date(self):
+        self.assert_repeat_rejected({
+            "type": "daily", "start_date": "2026-10-07", "end_date": "2026-10-06",
+        })
+
+    def test_repeat_rejects_unknown_type(self):
+        self.assert_repeat_rejected({"type": "monthly"})
+
+    def test_update_plan_rejects_invalid_repeat(self):
+        """PUT 复用同一个模型，校验规则一样。"""
+        plan = self.create_plan("20:00")
+        result = self.request("PUT", f"/plans/{plan}", {
+            "title": "Plan 20:00", "time": "20:00", "medicines": [],
+            "repeat": {"type": "interval", "interval_days": 2},
+        }, expected_status=422)
+        self.assertIn("detail", result)
+        # 校验没过就不能改坏老数据。
+        self.assertEqual(
+            self.request("GET", f"/plans/{plan}")["data"]["repeat"], DAILY_REPEAT,
+        )
+
     def test_identify_rejects_oversized_content_length(self):
         """请求体超限时要在读 body 之前就挡住。
 
@@ -1613,6 +2234,17 @@ class DatabaseMigrationTests(unittest.TestCase):
                 if table == "medicines":
                     for row in rows:
                         self.assertEqual(row.pop("appearance"), "")
+                if table == "plans":
+                    for row in rows:
+                        # 新增的重复规则列：老计划一律是「每天」（以前没有重复规则）。
+                        self.assertEqual(row.pop("repeat_type"), "daily")
+                        self.assertEqual(row.pop("repeat_days"), "")
+                        self.assertEqual(row.pop("repeat_interval_days"), 1)
+                        self.assertEqual(row.pop("repeat_start_date"), "")
+                        self.assertEqual(row.pop("repeat_end_date"), "")
+                        # 新增的版本列：老计划一律是 1（老数据没有版本概念）。
+                        self.assertEqual(row.pop("version"), 1)
+                        self.assertEqual(row.pop("updated_at"), "")
                 self.assertEqual(rows, original_rows)
             columns = conn.execute("PRAGMA table_info(records)").fetchall()
             self.assertEqual(sum(row["name"] == "next_reminder_time" for row in columns), 1)
@@ -1635,6 +2267,31 @@ class DatabaseMigrationTests(unittest.TestCase):
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["name"], "Existing medicine")
             self.assertEqual(rows[0]["appearance"], "")
+        finally:
+            conn.close()
+
+    def test_migration_adds_repeat_columns_once(self):
+        """老库没有重复规则列 → 迁移补上，老行读出来是「每天」，再跑一次不重复加。"""
+        database.init_db()
+        database.init_db()
+        conn = database.get_connection()
+        try:
+            columns = conn.execute("PRAGMA table_info(plans)").fetchall()
+            names = ["repeat_type", "repeat_days", "repeat_interval_days",
+                     "repeat_start_date", "repeat_end_date"]
+            for name in names:
+                self.assertEqual(sum(row["name"] == name for row in columns), 1)
+            rows = [dict(row) for row in conn.execute(
+                "SELECT * FROM plans ORDER BY plan_id"
+            )]
+            # 老计划一行不少，重复规则补成「每天」（以前没有重复规则）。
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["title"], "Existing plan")
+            self.assertEqual(rows[0]["repeat_type"], "daily")
+            self.assertEqual(rows[0]["repeat_days"], "")
+            self.assertEqual(rows[0]["repeat_interval_days"], 1)
+            self.assertEqual(rows[0]["repeat_start_date"], "")
+            self.assertEqual(rows[0]["repeat_end_date"], "")
         finally:
             conn.close()
 

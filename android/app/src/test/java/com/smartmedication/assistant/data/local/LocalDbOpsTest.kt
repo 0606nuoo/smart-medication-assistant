@@ -4,6 +4,8 @@ import com.smartmedication.assistant.domain.DoseStatus
 import com.smartmedication.assistant.domain.PlanSyncState
 import com.smartmedication.assistant.domain.RecordOp
 import com.smartmedication.assistant.domain.RecordSyncState
+import com.smartmedication.assistant.domain.model.RepeatRule
+import com.smartmedication.assistant.domain.model.RepeatType
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -23,16 +25,46 @@ class LocalDbOpsTest {
     @Test
     fun `新建计划分配递增的本地 id`() {
         var db = LocalDb()
-        db = LocalDbOps.insertPlan(db, "早间服药", "08:00", listOf(medicine), NOW)
-        db = LocalDbOps.insertPlan(db, "午间服药", "13:00", listOf(medicine), NOW)
+        db = LocalDbOps.insertPlan(db, "早间服药", "08:00", listOf(medicine), NOW).db
+        db = LocalDbOps.insertPlan(db, "午间服药", "13:00", listOf(medicine), NOW).db
 
         assertEquals(listOf(1L, 2L), db.plans.map { it.localId })
         assertEquals(3L, db.nextLocalId)
     }
 
     @Test
+    fun `新建计划还回来的 id 就是这一条的 id`() {
+        val first = LocalDbOps.insertPlan(LocalDb(), "早间服药", "08:00", listOf(medicine), NOW)
+        val second = LocalDbOps.insertPlan(first.db, "午间服药", "13:00", listOf(medicine), NOW)
+
+        assertEquals(1L, first.localId)
+        assertEquals(2L, second.localId)
+        // 还回来的 id 必须真的指向库里**刚插入的那条**计划。
+        val inserted = second.db.plans.single { it.localId == second.localId }
+        assertEquals("午间服药", inserted.title)
+    }
+
+    @Test
+    fun `还回来的 id 不是库里最大的那个`() {
+        // 「取库里最大的 id」只是**恰好**相等：`Reconciler` 也在用同一个
+        // `nextLocalId` 计数器发号。以后一旦回收 id 或按位置插入，
+        // 猜出来的 id 就会静默指向别的计划——新建的计划点开是别的计划。
+        val db = LocalDb().copy(
+            plans = listOf(
+                LocalPlanEntity(localId = 5L, title = "早间服药", time = "08:00"),
+            ),
+            nextLocalId = 1L,
+        )
+
+        val inserted = LocalDbOps.insertPlan(db, "午间服药", "13:00", listOf(medicine), NOW)
+
+        assertEquals("必须是这次分配的 id，不是库里最大的 5", 1L, inserted.localId)
+        assertEquals("午间服药", inserted.db.plans.single { it.localId == inserted.localId }.title)
+    }
+
+    @Test
     fun `新建的计划是待上传状态`() {
-        val db = LocalDbOps.insertPlan(LocalDb(), "早间服药", "08:00", listOf(medicine), NOW)
+        val db = LocalDbOps.insertPlan(LocalDb(), "早间服药", "08:00", listOf(medicine), NOW).db
 
         val plan = db.plans.single()
         assertEquals(PlanSyncState.PENDING_CREATE, plan.syncState)
@@ -41,21 +73,21 @@ class LocalDbOpsTest {
 
     @Test
     fun `新建计划时时间补零`() {
-        val db = LocalDbOps.insertPlan(LocalDb(), "早间服药", "9:00", listOf(medicine), NOW)
+        val db = LocalDbOps.insertPlan(LocalDb(), "早间服药", "9:00", listOf(medicine), NOW).db
 
         assertEquals("09:00", db.plans.single().time)
     }
 
     @Test
     fun `非法时间原样保留，不编一个时间出来`() {
-        val db = LocalDbOps.insertPlan(LocalDb(), "早间服药", "", listOf(medicine), NOW)
+        val db = LocalDbOps.insertPlan(LocalDb(), "早间服药", "", listOf(medicine), NOW).db
 
         assertEquals("", db.plans.single().time)
     }
 
     @Test
     fun `改还没同步的计划仍然是待创建`() {
-        var db = LocalDbOps.insertPlan(LocalDb(), "早间服药", "08:00", listOf(medicine), NOW)
+        var db = LocalDbOps.insertPlan(LocalDb(), "早间服药", "08:00", listOf(medicine), NOW).db
         db = LocalDbOps.updatePlan(db, 1L, "早晨服药", "09:00", listOf(medicine), NOW)
 
         val plan = db.plans.single()
@@ -87,7 +119,7 @@ class LocalDbOpsTest {
 
     @Test
     fun `删还没同步过的计划直接消失 不留墓碑`() {
-        val db = LocalDbOps.insertPlan(LocalDb(), "早间服药", "08:00", listOf(medicine), NOW)
+        val db = LocalDbOps.insertPlan(LocalDb(), "早间服药", "08:00", listOf(medicine), NOW).db
 
         val after = LocalDbOps.deletePlan(db, 1L)
 
@@ -179,6 +211,78 @@ class LocalDbOpsTest {
     }
 
     @Test
+    fun `确认服用改写同一条记录时推延时刻被清掉`() {
+        // 稍后提醒把这一顿推到 08:10；老人后来点了「已服用」→
+        // 同一条记录被改写，「推迟」这件事就此结束，
+        // 首页不该再显示「已推迟 08:10」。
+        var db = LocalDb()
+        db = LocalDbOps.upsertRecord(
+            db,
+            LocalRecordEntity(
+                localId = 0L,
+                planLocalId = 1L,
+                date = "2026-11-15",
+                time = "08:00",
+                status = DoseStatus.PENDING,
+                op = RecordOp.SNOOZE,
+                delayMinutes = 10,
+                snoozeUntil = 1_763_000_000_000L,
+            ),
+        )
+        db = LocalDbOps.upsertRecord(
+            db,
+            LocalRecordEntity(
+                localId = 0L,
+                planLocalId = 1L,
+                date = "2026-11-15",
+                time = "08:00",
+                status = DoseStatus.COMPLETED,
+                op = RecordOp.CONFIRM,
+            ),
+        )
+
+        assertEquals(1, db.records.size)
+        assertNull("吃完就没有推延时刻了", db.records.single().snoozeUntil)
+    }
+
+    @Test
+    fun `二次稍后提醒覆盖上一次的推延时刻`() {
+        // 07:55 点「10 分钟后提醒」→ 08:05；08:00 又点一次「10 分钟后提醒」→ 08:10。
+        // 第二次的推延时刻是**重新算的绝对时刻**，不是「上一次的 + 10 分钟」。
+        var db = LocalDb()
+        db = LocalDbOps.upsertRecord(
+            db,
+            LocalRecordEntity(
+                localId = 0L,
+                planLocalId = 1L,
+                date = "2026-12-01",
+                time = "08:00",
+                status = DoseStatus.PENDING,
+                op = RecordOp.SNOOZE,
+                delayMinutes = 10,
+                snoozeUntil = 1_763_000_000_000L,
+            ),
+        )
+        db = LocalDbOps.upsertRecord(
+            db,
+            LocalRecordEntity(
+                localId = 0L,
+                planLocalId = 1L,
+                date = "2026-12-01",
+                time = "08:00",
+                status = DoseStatus.PENDING,
+                op = RecordOp.SNOOZE,
+                delayMinutes = 10,
+                snoozeUntil = 1_763_000_600_000L,
+            ),
+        )
+
+        assertEquals("同一天同一条计划只有一条记录", 1, db.records.size)
+        assertEquals(1_763_000_600_000L, db.records.single().snoozeUntil)
+        assertEquals(RecordOp.SNOOZE, db.records.single().op)
+    }
+
+    @Test
     fun `不同日期的记录互不影响`() {
         var db = LocalDb()
         db = LocalDbOps.upsertRecord(
@@ -225,7 +329,7 @@ class LocalDbOpsTest {
 
     @Test
     fun `删不存在的计划不会动库`() {
-        val db = LocalDbOps.insertPlan(LocalDb(), "早间服药", "08:00", listOf(medicine), NOW)
+        val db = LocalDbOps.insertPlan(LocalDb(), "早间服药", "08:00", listOf(medicine), NOW).db
 
         val after = LocalDbOps.deletePlan(db, 999L)
 
@@ -311,7 +415,7 @@ class LocalDbOpsTest {
 
         val db = LocalDbOps.insertPlan(
             LocalDb(), "早间服药", "08:00", listOf(withAppearance), NOW,
-        )
+        ).db
 
         assertEquals("白色圆形片", db.plans.single().medicines.single().appearance)
     }
@@ -351,7 +455,94 @@ class LocalDbOpsTest {
         assertEquals("白色圆形片", updated.plans.single().medicines.single().appearance)
     }
 
+    @Test
+    fun `新建计划保留重复规则`() {
+        val db = LocalDbOps.insertPlan(
+            LocalDb(), "早间服药", "08:00", listOf(medicine), NOW, weekly(1, 3, 5),
+        ).db
+
+        assertEquals(weekly(1, 3, 5), db.plans.single().repeat)
+    }
+
+    @Test
+    fun `只改时间也不会把重复规则抹回每天`() {
+        // 用户只改了一下时间，规则不该被悄悄抹成「每天」。
+        var db = LocalDbOps.insertPlan(
+            LocalDb(), "早间服药", "08:00", listOf(medicine), NOW, weekly(1, 3, 5),
+        ).db
+
+        db = LocalDbOps.updatePlan(db, 1L, "早间服药", "09:00", listOf(medicine), NOW)
+
+        assertEquals(weekly(1, 3, 5), db.plans.single().repeat)
+    }
+
+    @Test
+    fun `改了重复规则就换成新的`() {
+        var db = LocalDbOps.insertPlan(
+            LocalDb(), "早间服药", "08:00", listOf(medicine), NOW, weekly(1, 3, 5),
+        ).db
+
+        db = LocalDbOps.updatePlan(
+            db,
+            1L,
+            "早间服药",
+            "08:00",
+            listOf(medicine),
+            NOW,
+            RepeatRule(),
+        )
+
+        assertEquals(RepeatRule(), db.plans.single().repeat)
+    }
+
+    // ---------- 排闹钟用的快照 ----------
+
+    /**
+     * 快照必须带上重复规则。
+     *
+     * ⚠️ 漏了它，每周的计划会**天天响**——本地库是闹钟的调度输入，
+     * 重复规则不在快照里，闹钟就不知道下一次该排哪天。
+     */
+    @Test
+    fun `排闹钟的快照带上重复规则`() {
+        val rule = weekly(1, 3, 5).copy(startDate = "2026-11-01", endDate = "2026-12-05")
+        val db = LocalDbOps.insertPlan(
+            LocalDb(), "早间服药", "08:00", listOf(medicine), NOW, rule,
+        ).db
+
+        val snapshot = toAlarmSnapshots(db.plans).single()
+
+        assertEquals(rule, snapshot.repeat)
+        assertEquals(rule.key(), snapshot.repeat.key())
+    }
+
+    @Test
+    fun `没设重复规则时快照是每天`() {
+        val db = LocalDbOps.insertPlan(
+            LocalDb(), "早间服药", "08:00", listOf(medicine), NOW,
+        ).db
+
+        assertEquals(RepeatRule(), toAlarmSnapshots(db.plans).single().repeat)
+    }
+
+    @Test
+    fun `待删除的计划不进快照`() {
+        val db = LocalDbOps.insertPlan(
+            LocalDb(), "早间服药", "08:00", listOf(medicine), NOW,
+        ).db
+        // 还没推上去的计划删掉就是真删（墓碑只留给已同步过的）。
+        val deleted = LocalDbOps.deletePlan(db, 1L)
+
+        assertTrue(toAlarmSnapshots(deleted.plans).isEmpty())
+    }
+
     companion object {
         private const val NOW = 1_762_000_000_000L
+
+        /** 每周一三五（ISO 编号：1 = 周一 … 7 = 周日）。 */
+        private fun weekly(vararg days: Int) = RepeatRule(
+            type = RepeatType.WEEKLY,
+            daysOfWeek = days.toSet(),
+        )
     }
 }

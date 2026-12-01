@@ -27,7 +27,22 @@ android {
 
     buildTypes {
         getByName("release") {
-            isMinifyEnabled = false
+            // ⚠️ **开 R8**：material-icons-extended 一个依赖就是 35MB AAR、
+            // 11105 个类，而本项目只用 26 个图标。不开 R8 的话，
+            // 这些全进 dex —— 实测 classes.dex 里有 46300 处图标名字符串。
+            //
+            // 风险很低（已核实）：本项目**没有反射调用**，
+            // kotlinx.serialization / Compose / OkHttp 都有官方 consumer rules。
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
+            // 用 debug 签名：**自测用**——release 包要能装到模拟器/真机上
+            // 走查（R8 只在 release 生效，debug 包测不到混淆）。
+            // 真要对外分发时换成正式签名。
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 

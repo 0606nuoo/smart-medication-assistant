@@ -15,6 +15,49 @@ import org.junit.Test
 class ImageCompressorTest {
 
     @Test
+    fun `缩放在旋转之前 内存峰值低得多`() {
+        // ⚠️ **12MP 手机照片（4032×3024）**在老年机（64–128MB heap）上
+        // 「拍照识别时闪退」的直接来源是**内存峰值**，不是采样不够狠。
+        //
+        // 采样只能按 2 的幂（`inSampleSize` 的限制），所以 4032 长边
+        // 最优就是采 2 倍 → 2016×1512 ≈ 3MP ≈ 12.2MB（ARGB_8888）。
+        // 再采一次（1008）就小于 1280 了，缩回去要放大量，画质反而更差。
+        //
+        // 真正的峰值来自**顺序**：
+        // - 原来：解码 3MP → **EXIF 旋转（再分配一张 3MP）** → 缩放 → 峰值 **24MB**
+        // - 现在：解码 3MP → **缩放到 1280** → 旋转（小图）→ 峰值 **约 17MB**
+        //
+        // 差的那 7MB 在 64MB heap 的机器上是「有余」与「OOM」的区别。
+        val source = 4032 * 3024
+        val sampled = 2016 * 1512
+
+        val rotateFirst = peakBytes(source = sampled, rotated = sampled)
+        val scaleFirst = peakBytes(source = sampled, rotated = 1280 * 960)
+
+        assertTrue(
+            "先缩放再旋转的峰值（$scaleFirst）必须小于先旋转再缩放（$rotateFirst）",
+            scaleFirst < rotateFirst,
+        )
+        // 24MB → 约 17MB。
+        assertEquals(
+            "先缩放再旋转：峰值应约 17MB（3MP 的源图 + 1.2MP 的旋转图）",
+            (2016 * 1512 * 4) + (1280 * 960 * 4),
+            scaleFirst,
+        )
+    }
+
+    @Test
+    fun `小图不采样`() {
+        // 比目标边长还小的图：采样会把画质弄丢。
+        assertEquals(1, calculateInSampleSizeForTest(800, 600, MAX_EDGE))
+    }
+
+    @Test
+    fun `两倍长边恰好采样成一半`() {
+        assertEquals(2, calculateInSampleSizeForTest(2560, 1920, MAX_EDGE))
+    }
+
+    @Test
     fun `体积达标时不用再压`() {
         assertNull(nextCompressionStep(currentMaxEdge = 1280, encodedBytes = MAX_BYTES, usedSteps = 0))
         assertNull(nextCompressionStep(currentMaxEdge = 1280, encodedBytes = 1024, usedSteps = 3))

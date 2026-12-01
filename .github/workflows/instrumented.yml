@@ -1,0 +1,106 @@
+name: 仪器测试（说明性）
+
+# app/src/androidTest/ 里的 ~40 个用例覆盖每屏的三态与交互，
+# 是最贴近用户的一批用例——但它们要模拟器，慢且容易抖，所以**不进主 CI**
+#（见 .github/workflows/ci.yml）。
+#
+# 这个 workflow 是**说明性**的：它不跑测试，只把「仪器测试怎么跑」讲清楚。
+# 为什么不做成自动的：
+#
+#   1. 托管 runner 上的系统镜像包名对不上。起模拟器通常用
+#      reactivecircus/android-emulator-runner，它按 `api-level` 拼包名
+#      `system-images;android-<api-level>;<system-image>;x86_64`。
+#      本机装的镜像是 `system-images/android-37.0/google_apis_playstore/x86_64`
+#      ——平台与镜像都是**带小版本号**的命名，tag 是 google_apis_playstore
+#      而不是 google_apis。动作默认拼出来的 `system-images;android-37;google_apis;x86_64`
+#      在仓库镜像里多半根本不存在，runner 上有没有也**没法在本地验证**。
+#   2. 镜像可用性会随 runner 镜像更新而漂移；一次配错就是一条天天红的流水线，
+#      比没有自动化更招人烦——它会让人开始习惯忽略红灯。
+#   3. 模拟器 + 40 个 UI 用例在托管 runner 上要跑十几分钟，
+#      比 JVM 单测慢一个量级，却只覆盖了主 CI 之外的边角。
+#
+# 宁可少一个自动化，也别留一个天天红的。等哪天确认了 runner 上
+# `system-images;android-37.0;...` 可用，把下面注释里的骨架启用即可。
+#
+# 参考骨架（**未启用**，等镜像可用时再打开）：
+#
+#   jobs:
+#     instrumented:
+#       runs-on: ubuntu-latest
+#       timeout-minutes: 60
+#       # 启用时**照样**要把 action 钉到 commit SHA（标签是可移动的），
+#       # 并且给 persist-credentials: false + 顶层 permissions: contents: read。
+#       steps:
+#         - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+#           with: { persist-credentials: false }
+#         - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+#           with: { distribution: temurin, java-version: '17' }
+#         - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+#         # **不要**用 android-actions/setup-android@v3：它默认装 `tools` 包，
+#         # 那个包已下架 → "Failed to find package 'tools'"，job 直接挂。
+#         # 也**别直接调 sdkmanager**：runner 镜像里它不在 PATH 上
+#         # （exit 127, command not found）。
+#         # runner 自带完整 SDK（cmdline-tools 12.0、platforms;android-37.0、
+#         # build-tools 36.0.0/37.0.0、platform-tools），
+#         # ANDROID_HOME=/usr/local/lib/android/sdk，许可也已接受——
+#         # 指过去就行，缺件才用镜像里的 cmdline-tools 补装（见 ci.yml 那段）。
+#         - name: 准备 Android SDK
+#           run: |
+#             set -euo pipefail
+#             SDK=/usr/local/lib/android/sdk
+#             echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+#             echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+#             echo "sdk.dir=$SDK" >> android/local.properties
+#             if [ ! -d "$SDK/platforms/android-37.0" ]; then
+#               SDKMANAGER="$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager | head -1)"
+#               yes | "$SDKMANAGER" --licenses > /dev/null || true
+#               "$SDKMANAGER" "platforms;android-37.0" "build-tools;36.0.0" "platform-tools"
+#             fi
+#         - name: 让 Kotlin 编译器在 Gradle 进程内运行
+#           run: echo "kotlin.compiler.execution.strategy=in-process" >> ~/.gradle/gradle.properties
+#         - name: 起模拟器
+#           uses: reactivecircus/android-emulator-runner@v2
+#           with:
+#             api-level: 37
+#             avd-name: Medium_Phone_API_37.0
+#             script: ./gradlew :app:connectedDebugAndroidTest
+#             working-directory: android
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+# 跟 ci.yml 一致：只读代码，不给写权限。
+permissions:
+  contents: read
+
+jobs:
+  explain:
+    name: 说明仪器测试怎么跑
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 打印仪器测试的本地跑法
+        run: |
+          cat <<'EOF'
+          仪器测试（app/src/androidTest/）需要模拟器，不进主 CI。
+
+          本地跑法：
+            cd android
+            ./gradlew :app:connectedDebugAndroidTest
+
+          需要先有一个模拟器。本机已装好的 AVD 是：
+            Medium_Phone_API_37.0
+              target      = android-37.0
+              system image= system-images/android-37.0/google_apis_playstore/x86_64
+
+          没有 AVD 时用 Android Studio 的 Device Manager 建一个
+          （系统镜像选 API 37 / Google APIs Play Store / x86_64）。
+
+          为什么这个 workflow 不自动跑：
+            托管 runner 上有没有 system-images;android-37.0;... 这个包没法在本地验证；
+            配错就是一条天天红的流水线。本机的 adb 隧道（adb reverse tcp:8000 tcp:8000）
+            也说明这台机器上的模拟器网络是另配的，不能想当然搬到 runner 上。
+          EOF

@@ -1,12 +1,12 @@
 package com.smartmedication.assistant.ui.verify
 
 import android.net.Uri
-import com.smartmedication.assistant.alarm.PlanSnapshot
 import com.smartmedication.assistant.data.media.CompressedImage
 import com.smartmedication.assistant.data.media.MedicinePhotoStore
 import com.smartmedication.assistant.data.media.PhotoBytesReader
 import com.smartmedication.assistant.data.remote.ApiClient
 import com.smartmedication.assistant.data.repo.VerifyRepository
+import com.smartmedication.assistant.data.repo.confirmDose
 import com.smartmedication.assistant.domain.model.DetectedMedicine
 import com.smartmedication.assistant.domain.model.LocalMedicine
 import com.smartmedication.assistant.domain.model.LocalPlan
@@ -69,6 +69,11 @@ class VerifyImageViewModelTest {
 
     private fun viewModel(
         phase: VerifyPhase? = null,
+        loadPlanLocalId: Long = plan.localId,
+        load: Boolean = true,
+        photoCompressor: suspend (ByteArray) -> CompressedImage = { bytes ->
+            CompressedImage(bytes, "image/jpeg", 1, 1)
+        },
     ): VerifyImageViewModel {
         val vm = VerifyImageViewModel(
             planProvider = { localId -> if (localId == plan.localId) plan else null },
@@ -83,9 +88,9 @@ class VerifyImageViewModelTest {
             // JVM 单测里 android.graphics 是桩，压图只会得到 "not mocked"——
             // 那样测的就不是「断网」，而是「桩」。这里原样透传，
             // 上传那一步是真的打到不可达端口上。
-            photoCompressor = { bytes -> CompressedImage(bytes, "image/jpeg", 1, 1) },
+            photoCompressor = photoCompressor,
         )
-        vm.load(plan.localId)
+        if (load) vm.load(loadPlanLocalId)
         // 直接把阶段摆到位：网络调用不是那一组用例要验的东西。
         if (phase != null) vm.setPhaseForTest(phase)
         return vm
@@ -140,8 +145,9 @@ class VerifyImageViewModelTest {
 
         assertEquals(1, completer.confirmCalls)
         assertTrue("核对过就该记成已核对", completer.lastVerified)
-        // 三件事必须一起做：写记录、撤稍后提醒、标记今天已处理。
-        // 漏了第三件 → 今天的这一顿没被标记处理 → 闹钟明天再响。
+        // 四件事必须一起做：写记录、撤通知、撤稍后提醒、标记今天已处理。
+        // 漏了标记已处理 → 今天的这一顿没被标记处理 → 闹钟明天再响。
+        assertEquals(1, completer.dismissCalls)
         assertEquals(1, completer.cancelSnoozeCalls)
         assertEquals(1, completer.markHandledCalls)
         assertTrue("写完了要发「完成」信号，界面才退回提醒页", vm.completed.value)
@@ -158,6 +164,44 @@ class VerifyImageViewModelTest {
         assertEquals(1, completer.cancelSnoozeCalls)
         assertEquals(1, completer.markHandledCalls)
         assertTrue(vm.completed.value)
+    }
+
+    /**
+     * 计划还没加载到时点「无法核对，直接标记已服用」——
+     * **不能静默**。
+     *
+     * 静默返回的话，老人点了那颗按钮，界面毫无反应：
+     * 「点了没反应」比「明确失败」难懂得多（他不知道刚才那一下到底算不算）。
+     */
+    @Test
+    fun `计划还没加载到时例外入口不能静默`() = runTest {
+        // load = false：模拟「计划还在读，界面已经能点了」。
+        val vm = viewModel(load = false)
+
+        vm.confirmWithoutVerify()
+
+        assertEquals("没计划就不能写记录", 0, completer.confirmCalls)
+        assertFalse("也不该发「完成」信号", vm.completed.value)
+        val phase = vm.phase.value
+        assertTrue("要点一下就得看到失败，实际是 $phase", phase is VerifyPhase.Failed)
+        assertEquals(
+            "还没加载好，请稍后再试",
+            (phase as VerifyPhase.Failed).message,
+        )
+    }
+
+    @Test
+    fun `计划还没加载到时确认已服用也不能静默`() = runTest {
+        val vm = viewModel(load = false)
+
+        vm.confirmTaken()
+
+        assertEquals(0, completer.confirmCalls)
+        assertFalse(vm.completed.value)
+        assertTrue(
+            "要点一下就得看到失败，实际是 ${vm.phase.value}",
+            vm.phase.value is VerifyPhase.Failed,
+        )
     }
 
     // ---------- 断网场景 ----------
@@ -216,6 +260,64 @@ class VerifyImageViewModelTest {
         val second = vm.preview.value
 
         assertArrayEquals("重试不该换照片", first, second)
+    }
+
+    @Test
+    fun `重试不重新压缩照片`() = runTest {
+        // ⚠️ 压缩一张 12MP 照片要 0.3–1 秒 CPU + 约 17MB 内存峰值。
+        // 网络抖一下老人点「重试」，重新压一遍就是白等那 0.3–1 秒——
+        // 而照片**根本没变**，压出来的字节必然一模一样。
+        //
+        // 建计划那条链路早就缓存了压缩结果（`PlanFormViewModel`），
+        // 核对这条链路漏了。补上。
+        var compressCalls = 0
+        val vm = viewModel(
+            photoCompressor = { bytes ->
+                compressCalls += 1
+                CompressedImage(bytes, "image/jpeg", 1, 1)
+            },
+        )
+
+        vm.onPhotoBytesForTest(byteArrayOf(7, 8, 9))
+        vm.awaitTerminalPhase()
+        assertEquals("第一次要压一次", 1, compressCalls)
+
+        vm.retry()
+        vm.awaitTerminalPhase()
+
+        assertEquals(
+            "重试不该重新压缩——照片没变，压出来必然一模一样，" +
+                "白等那 0.3–1 秒 CPU 和 17MB 内存峰值",
+            1,
+            compressCalls,
+        )
+    }
+
+    /**
+     * 失败文案是**固定的中文**，不是异常原文。
+     *
+     * ⚠️ 后端给的**业务失败**原文要保留（那是给老人看的中文），
+     * 但兜底那条 `catch (e: Exception)` 不许把异常消息透出去——
+     * 消息里可能带着本地库 JSON 的一角（**健康数据**）。
+     */
+    @Test
+    fun `兜底失败时给固定的中文文案而不是异常原文`() = runTest {
+        val vm = viewModel(
+            photoCompressor = { bytes ->
+                throw IllegalStateException("坏 JSON：{\"title\":\"降压药\"}")
+            },
+        )
+
+        vm.onPhotoBytesForTest(byteArrayOf(7, 8, 9))
+        val phase = vm.awaitTerminalPhase()
+
+        assertTrue("应该是失败态，实际是 $phase", phase is VerifyPhase.Failed)
+        val message = (phase as VerifyPhase.Failed).message
+        assertEquals("识别失败，请稍后重试", message)
+        assertFalse(
+            "异常原文可能带本地库内容（健康数据），不能透给老人",
+            message.contains("降压药"),
+        )
     }
 
     /**
@@ -297,23 +399,27 @@ class VerifyImageViewModelTest {
 
     // ---------- 假实现 ----------
 
+    /**
+     * 假实现**照着生产的 `AppMedicationCompleter` 摆**：那边也是调 [confirmDose]，
+     * 这里照抄一遍，于是「核对通过 → 四步收尾都做了」这条断言仍然有效。
+     * 顺序本身由 `DoseConfirmationTest` 钉住。
+     */
     private class FakeMedicationCompleter : MedicationCompleter {
         var confirmCalls = 0
         var lastVerified: Boolean = false
+        var dismissCalls = 0
         var cancelSnoozeCalls = 0
         var markHandledCalls = 0
 
-        override suspend fun confirm(plan: LocalPlan, verified: Boolean) {
+        override suspend fun confirmTaken(plan: LocalPlan, verified: Boolean) {
             confirmCalls++
             lastVerified = verified
-        }
-
-        override fun cancelSnooze(planLocalId: Long) {
-            cancelSnoozeCalls++
-        }
-
-        override suspend fun markHandledToday(plan: PlanSnapshot) {
-            markHandledCalls++
+            confirmDose(
+                writeRecord = {},
+                dismissNotification = { dismissCalls++ },
+                cancelSnoozeAlarm = { cancelSnoozeCalls++ },
+                markHandledToday = { markHandledCalls++ },
+            )
         }
     }
 

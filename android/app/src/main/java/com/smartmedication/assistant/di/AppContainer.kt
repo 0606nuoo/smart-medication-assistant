@@ -5,19 +5,25 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import com.smartmedication.assistant.alarm.ReminderScheduler
 import com.smartmedication.assistant.alarm.ReminderSync
-import com.smartmedication.assistant.alarm.PlanSnapshot
+import com.smartmedication.assistant.alarm.NotificationHelper
 import com.smartmedication.assistant.data.local.LocalStore
 import com.smartmedication.assistant.data.media.MedicinePhotoStore
 import com.smartmedication.assistant.data.media.ContentResolverPhotoBytesReader
 import com.smartmedication.assistant.data.media.PhotoBytesReader
+import com.smartmedication.assistant.config.ApiConfig
+import com.smartmedication.assistant.data.net.BackendConnectivity
+import com.smartmedication.assistant.data.net.BackendReachability
 import com.smartmedication.assistant.data.prefs.SettingsStore
 import com.smartmedication.assistant.data.remote.ApiClient
+import com.smartmedication.assistant.data.repo.DoseActions
 import com.smartmedication.assistant.data.repo.PlanRepository
 import com.smartmedication.assistant.data.repo.ApiIdentifyRepository
 import com.smartmedication.assistant.data.repo.IdentifyRepository
 import com.smartmedication.assistant.data.repo.RecordRepository
 import com.smartmedication.assistant.data.repo.RecordsRepository
 import com.smartmedication.assistant.data.repo.VerifyRepository
+import com.smartmedication.assistant.data.repo.confirmDose
+import com.smartmedication.assistant.data.repo.toAlarmSnapshot
 import com.smartmedication.assistant.data.sync.SyncEngine
 import com.smartmedication.assistant.ui.home.HomeViewModel
 import com.smartmedication.assistant.ui.plans.PlanFormViewModel
@@ -57,8 +63,13 @@ class AppContainer(context: Context) {
 
     val apiClient: ApiClient = ApiClient(httpClient)
 
-    /** **本地库**：计划与记录的事实来源。 */
-    val localStore: LocalStore = LocalStore(appContext)
+    /**
+     * **本地库**：计划与记录的事实来源。
+     *
+     * ⚠️ **scope 传的是 `appScope`（IO 调度器）**：整库 JSON 解码是重活，
+     * 在主线程做会掉帧——老人点一次「已服用」，界面就卡一下。
+     */
+    val localStore: LocalStore = LocalStore(appContext, appScope)
 
     /** 本地设置与闹钟状态。 */
     val settingsStore: SettingsStore = SettingsStore(appContext)
@@ -116,6 +127,47 @@ class AppContainer(context: Context) {
     val identifyRepository: IdentifyRepository = ApiIdentifyRepository(apiClient)
 
     /**
+     * 能不能连上后端。
+     *
+     * 提醒页的「已服用」靠它决定：进拍照核对页，还是连不上只能直接确认。
+     * **只在容器里创建**——界面不许自己 new 一个。
+     *
+     * ⚠️ **判据只有这一条**：能不能连上**后端**。
+     * 不问「系统有没有网络」——走 `adb reverse` 隧道时系统可以一个网络都没有，
+     * 而后端照样连得上（那时判成「无网络」就会跳过拍照核对，
+     * 防误服那道闸白没了）。
+     */
+    val backendConnectivity: BackendConnectivity =
+        BackendReachability(ApiConfig.BASE_URL)
+
+    /**
+     * 服药动作（确认服用 / 稍后提醒）。
+     *
+     * 写记录、撤通知、撤稍后提醒、标记今天已处理——四件事必须**一起**做才对，
+     * 顺序由 [confirmDose] 定死，所以收在一个实现里，界面只管调 [DoseActions]。
+     *
+     * 提醒页的 [DoseActions] 与拍照核对页的 [MedicationCompleter]
+     * 用的是**同一个实例**——两个接口的 `confirmTaken` 签名一样，
+     * 两条路径的收尾也就必然是同一套，不会各排各的顺序。
+     */
+    private val appDoseActions = AppDoseActions(
+        records = recordRepository,
+        scheduler = reminderScheduler,
+        dismissReminder = { planLocalId -> dismissReminder(planLocalId) },
+    )
+
+    /** 提醒页的服药动作。 */
+    val doseActions: DoseActions = appDoseActions
+
+    /** 拍照核对页的服药动作（与提醒页共用同一个实例）。 */
+    val medicationCompleter: MedicationCompleter = appDoseActions
+
+    /** 撤掉通知栏里那条服药提醒（这一顿已经处理完了）。 */
+    fun dismissReminder(planLocalId: Long) {
+        NotificationHelper.cancelReminder(appContext, planLocalId)
+    }
+
+    /**
      * 应用级提示条的消息通道。
      *
      * 提示条要挂在**最外层** Scaffold 上：页面一被 pop 掉，它自己身上的
@@ -123,12 +175,22 @@ class AppContainer(context: Context) {
      *
      * 用 Channel 而不是 SharedFlow：SharedFlow 的缓冲区满了会**静默丢弃**新消息，
      * 而提示条恰恰不能丢。
+     *
+     * ⚠️ **容量有限，不是 UNLIMITED**：
+     * 老人连点三行（时间窗外），三条提示会排着队一条条弹 ——
+     * 后两条弹出来时，第一条早过了，堆在一屏上更看不清。
+     * 容量小 = **只留最新那条**：正在弹的那条播完，换成最新的那条。
      */
-    private val messageChannel = Channel<String>(Channel.UNLIMITED)
+    private val messageChannel = Channel<String>(capacity = Channel.BUFFERED)
     val messages: Flow<String> = messageChannel.receiveAsFlow()
 
     fun notify(message: String) {
-        messageChannel.trySend(message)
+        // 满了就把最旧的那条挤掉，保证**最新**的那条一定送到。
+        // ⚠️ 不能直接 trySend 就完事：满了它会**丢消息**
+        // （那正是这里不用 SharedFlow 的原因——提示条恰恰不能丢）。
+        while (!messageChannel.trySend(message).isSuccess) {
+            messageChannel.tryReceive()
+        }
     }
 
     /**
@@ -138,7 +200,7 @@ class AppContainer(context: Context) {
      * "删了计划还在响"都是必然的。闹钟链路里没有网络。
      */
     suspend fun rescheduleAlarms() {
-        ReminderSync.rescheduleFromLocal(appContext, localStore, settingsStore)
+        ReminderSync.rescheduleFromLocal(reminderScheduler, localStore)
     }
 
     /**
@@ -170,6 +232,9 @@ class SmaViewModelFactory(private val container: AppContainer) : ViewModelProvid
                 plans = container.localStore.plans,
                 records = container.localStore.records,
                 syncStatus = container.syncEngine.status,
+                // 闹钟状态：首页用它算「今天已经响过提醒」的那些计划，
+                // 好让那一行无视时钟一律进得去。
+                alarmState = container.settingsStore.alarmStateFlow(),
             )
 
         modelClass.isAssignableFrom(RecordsViewModel::class.java) ->
@@ -189,9 +254,10 @@ class SmaViewModelFactory(private val container: AppContainer) : ViewModelProvid
         modelClass.isAssignableFrom(ReminderViewModel::class.java) ->
             ReminderViewModel(
                 planRepository = container.planRepository,
-                recordRepository = container.recordRepository,
-                scheduler = container.reminderScheduler,
-                store = container.settingsStore,
+                doseActions = container.doseActions,
+                backendConnectivity = container.backendConnectivity,
+                // 设置里的「稍后提醒时长」：用窄接口问，界面不直接碰 SettingsStore。
+                snoozeMinutesProvider = { container.settingsStore.snoozeMinutes() },
                 records = container.localStore.records,
             )
 
@@ -208,10 +274,7 @@ class SmaViewModelFactory(private val container: AppContainer) : ViewModelProvid
                 planProvider = container.planRepository::plan,
                 verifyRepository = container.verifyRepository,
                 photoReader = container.photoBytesReader,
-                completer = AppMedicationCompleter(
-                    container.recordRepository,
-                    container.reminderScheduler,
-                ),
+                completer = container.medicationCompleter,
                 photoStore = container.medicinePhotoStore,
             )
 
@@ -220,24 +283,34 @@ class SmaViewModelFactory(private val container: AppContainer) : ViewModelProvid
 }
 
 /**
- * 把真的记录仓库与闹钟调度器适配成核对页要的那个窄接口。
+ * 真的记录仓库与闹钟调度器 → 界面要的那两个窄接口。
  *
- * **一个存储一个主人**：这两个对象都只在 [AppContainer] 里创建。
+ * **一个存储一个主人**：这些对象都只在 [AppContainer] 里创建。
+ *
+ * 四步的顺序由 [confirmDose] 定死；提醒页（[DoseActions]）与
+ * 拍照核对页（[MedicationCompleter]）共用这一个实例，两条路径同一套收尾。
  */
-private class AppMedicationCompleter(
+private class AppDoseActions(
     private val records: RecordRepository,
     private val scheduler: ReminderScheduler,
-) : MedicationCompleter {
+    private val dismissReminder: (Long) -> Unit,
+) : DoseActions, MedicationCompleter {
 
-    override suspend fun confirm(
-        plan: LocalPlan,
-        verified: Boolean,
-    ) {
-        records.confirm(plan, verified = verified)
+    override suspend fun confirmTaken(plan: LocalPlan, verified: Boolean) {
+        confirmDose(
+            writeRecord = { records.confirm(plan, verified = verified) },
+            dismissNotification = { dismissReminder(plan.localId) },
+            cancelSnoozeAlarm = { scheduler.cancelSnooze(plan.localId) },
+            markHandledToday = { scheduler.markHandledToday(plan.toAlarmSnapshot()) },
+        )
     }
 
-    override fun cancelSnooze(planLocalId: Long) = scheduler.cancelSnooze(planLocalId)
-
-    override suspend fun markHandledToday(plan: PlanSnapshot) =
-        scheduler.markHandledToday(plan)
+    override suspend fun snooze(plan: LocalPlan, delayMinutes: Int, triggerAt: Long) {
+        // ⚠️ **推延时刻要落盘**（`snoozeUntil = triggerAt`）：
+        // 首页靠它显示「下一次服药 08:10」，重启后也靠它重建那次稍后提醒。
+        records.snooze(plan, delayMinutes, snoozeUntil = triggerAt)
+        // ⚠️ **顶替，不是追加**：scheduleSnooze 内部会撤掉这一顿的每日闹钟，
+        // 再把下一个服药日的闹钟排回来——否则同一顿药会响两次。
+        scheduler.scheduleSnooze(plan.toAlarmSnapshot(), triggerAt)
+    }
 }

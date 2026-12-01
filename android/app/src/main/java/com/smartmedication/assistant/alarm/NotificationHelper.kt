@@ -60,6 +60,18 @@ object NotificationHelper {
     ) {
         if (!areNotificationsEnabled(context)) return
 
+        // 通知 id 与闹钟请求码共用同一个槽位号（见 [reminderSlotId]）。
+        // 越界时宁可漏提醒，也不能截断成别的 id——那会把通知发到另一条计划上。
+        val notificationId = try {
+            reminderSlotId(planLocalId)
+        } catch (e: IllegalArgumentException) {
+            android.util.Log.w(
+                "NotificationHelper",
+                "通知槽位号越界，跳过发送通知：$planLocalId",
+            )
+            return
+        }
+
         val intent = Intent(context, MainActivity::class.java).apply {
             action = Intent.ACTION_VIEW
             putExtra(AlarmContracts.EXTRA_OPEN_PLAN_LOCAL_ID, planLocalId)
@@ -67,7 +79,7 @@ object NotificationHelper {
         }
         val contentIntent = PendingIntent.getActivity(
             context,
-            planLocalId.toInt(),
+            notificationId,
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -88,10 +100,35 @@ object NotificationHelper {
             .build()
 
         try {
-            NotificationManagerCompat.from(context).notify(planLocalId.toInt(), notification)
+            NotificationManagerCompat.from(context).notify(notificationId, notification)
         } catch (e: SecurityException) {
             // 用户没给通知权限：发不出去就发不出去，但不能因此崩掉。
         }
+    }
+
+    /**
+     * 撤掉某条计划的服药通知。
+     *
+     * 通知 id 就是 [reminderSlotId] 换算出的槽位号（见 [showReminder]），
+     * 所以「这条计划的通知」与「这条计划的闹钟」用的是同一个 id，对得上。
+     *
+     * `setAutoCancel(true)` 只在**用户点了通知**时生效——
+     * 从首页进提醒页、或者直接确认了服用，通知还挂在通知栏里。
+     * 「这一顿已经处理完了」就该把它撤掉。
+     */
+    fun cancelReminder(context: Context, planLocalId: Long) {
+        val notificationId = try {
+            reminderSlotId(planLocalId)
+        } catch (e: IllegalArgumentException) {
+            // 撤不掉只是通知还挂在通知栏里；**不能因此把后面的步骤也带崩**——
+            // 确认服用还要撤稍后提醒、标记今天已处理，崩在那儿会让这一顿药再响一次。
+            android.util.Log.w(
+                "NotificationHelper",
+                "通知槽位号越界，跳过撤除通知：$planLocalId",
+            )
+            return
+        }
+        NotificationManagerCompat.from(context).cancel(notificationId)
     }
 
     fun areNotificationsEnabled(context: Context): Boolean =

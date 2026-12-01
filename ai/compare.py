@@ -5,6 +5,8 @@
 这一版的规则（上一版的「子串包含只用来配对」「散装药片路线永远不判一致」
 那套整体作废——旧路线没了）：
 
+- **药名是前提**：本次照片上读出的药名必须与计划一致，
+  否则整次核对**直接失败**（不是「说不准」——见 _fatal_name_error）；
 - **数量核对**自动：照片里有几片 vs 计划要几片；
 - **身份认定**只看一件事：模型直接判定「参考照片与本次照片是同一种药」，
   而且置信度够（≥ 0.60）。
@@ -41,6 +43,52 @@ SOURCE_REFERENCE = "reference"
 # 低置信度时的固定措辞，一个字都不能改。
 LOW_CONFIDENCE_MESSAGE = "存在无法可靠识别的药片，请人工确认。"
 
+# 药名前提失败时的固定措辞。这些是**硬错误**，不是「说不准」，
+# 也不是「数量不符」这类 differences 条目。
+NAME_MISMATCH_MESSAGE = (
+    "照片上的药名是「{read_name}」，与计划的「{plan_name}」不一致，"
+    "请确认是否拿错了药"
+)
+NAME_NOT_READ_MESSAGE = "照片上看不清药名，请拍一张能看清药名的照片"
+
+
+def _fatal_name_error(plan: PlanSnapshot, judgement: VerifyJudgement) -> Optional[str]:
+    """检查药名前提；返回硬错误文案，没有硬错误则返回 None。
+
+    三态严格区分：
+
+    - read_name == ""：照片上没有药名 → 直接失败；
+    - read_name 与计划药名不同：确定不是这味药 → 直接失败；
+    - read_name is None：模型没说 → 不在这里硬判，由 compare() 转人工确认。
+
+    ⚠️ **只查有参考照片的药**（reference_indices 里的）：
+    模型要是多返回了一个没有参考照片的下标，那味药本来就该
+    「没有参考照片，无法核对，请人工确认」——
+    拿它去判「药名硬不符」是把「核不了」说成了「不是这味药」，
+    两件事的严重程度不一样。
+    """
+    reference_indices = set(judgement.reference_indices)
+    plan_by_index = {
+        index: medicine for index, medicine in enumerate(plan.medicines)
+    }
+    for verdict in judgement.verdicts:
+        if verdict.index not in reference_indices:
+            continue
+        medicine = plan_by_index.get(verdict.index)
+        if medicine is None:
+            continue
+        if verdict.read_name is None:
+            continue
+        read_name = verdict.read_name.strip()
+        if not read_name:
+            return NAME_NOT_READ_MESSAGE
+        if read_name != medicine.name.strip():
+            return NAME_MISMATCH_MESSAGE.format(
+                read_name=read_name,
+                plan_name=medicine.name,
+            )
+    return None
+
 
 def _difference_message(difference: Difference) -> str:
     """一条差异给老人看的话。"""
@@ -69,6 +117,19 @@ def compare(plan: PlanSnapshot, judgement: VerifyJudgement) -> CompareResult:
         verdict.index: verdict for verdict in judgement.verdicts
     }
     reference_indices = set(judgement.reference_indices)
+
+    # 药名是核对的前提：药名不对或没读到时整次核对直接失败。
+    # 这道检查必须在样子/数量比对之前，且不能滑进「说不准」那一档。
+    fatal_error = _fatal_name_error(plan, judgement)
+    if fatal_error is not None:
+        return CompareResult(
+            matched=False,
+            detected=(),
+            differences=(),
+            result_message=fatal_error,
+            needs_manual_confirmation=False,
+            fatal_error=fatal_error,
+        )
 
     detected: List[DetectedItem] = []
     differences: List[Difference] = []
@@ -109,6 +170,12 @@ def compare(plan: PlanSnapshot, judgement: VerifyJudgement) -> CompareResult:
         confident = verdict.confidence >= LOW_CONFIDENCE_THRESHOLD
         if not confident:
             low_confidence = True
+
+        if verdict.read_name is None:
+            # 模型没说照片上是什么药：这是「说不准」，只转人工确认。
+            manual_reasons.append(
+                f"无法确定本次照片上「{medicine.name}」的药名，请人工确认。"
+            )
 
         if verdict.is_same_drug is None:
             # **说不准**：只提示人工确认，不下「不一致」的结论。
@@ -224,4 +291,5 @@ def compare(plan: PlanSnapshot, judgement: VerifyJudgement) -> CompareResult:
         differences=tuple(differences),
         result_message="".join(parts),
         needs_manual_confirmation=needs_manual_confirmation,
+        fatal_error=None,
     )

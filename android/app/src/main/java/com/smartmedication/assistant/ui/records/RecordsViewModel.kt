@@ -2,7 +2,7 @@ package com.smartmedication.assistant.ui.records
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.smartmedication.assistant.data.repo.RecordsRepository
+import com.smartmedication.assistant.data.repo.RecordsSource
 import com.smartmedication.assistant.domain.DoseStatus
 import com.smartmedication.assistant.domain.model.DoseRecord
 import com.smartmedication.assistant.domain.model.LocalDoseRecord
@@ -27,7 +27,7 @@ import kotlinx.coroutines.flow.stateIn
  * 但"还没读到"和"确实没有"必须分得开。
  */
 @OptIn(ExperimentalCoroutinesApi::class)
-class RecordsViewModel(repository: RecordsRepository) : ViewModel() {
+class RecordsViewModel(repository: RecordsSource) : ViewModel() {
 
     /**
      * 重新读本地库的触发器。
@@ -47,7 +47,19 @@ class RecordsViewModel(repository: RecordsRepository) : ViewModel() {
                     UiState.Ready(groupByDate(records))
                 }
                 .catch { throwable ->
-                    emit(UiState.Error(throwable.message ?: "读取服药记录失败"))
+                    // ⚠️ **固定的中文文案**：异常原文可能是本地库 JSON 的一角
+                    // （那是**健康数据**：吃了什么药）。写日志也一样不行——
+                    // 排查用得上的是**异常类型**，不是消息本身。
+                    //
+                    // `android.util.Log` 在 JVM 单测里会抛"未 mock"，
+                    // 所以包一层——日志失败不该把读盘失败也带崩。
+                    runCatching {
+                        android.util.Log.w(
+                            "RecordsViewModel",
+                            "读取服药记录失败：${throwable::class.java.simpleName}",
+                        )
+                    }
+                    emit(UiState.Error("读取服药记录失败"))
                 }
         }
         .stateIn(

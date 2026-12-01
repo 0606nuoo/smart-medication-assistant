@@ -11,22 +11,64 @@
 cd <仓库根>
 python3 -m venv .venv
 .venv/bin/python -m pip install -r backend/requirements.txt
-.venv/bin/python -m uvicorn backend.main:app --reload     # http://127.0.0.1:8000
+./start-backend.sh                                       # http://127.0.0.1:8000
 ```
+
+> 这个脚本**只启动，不装环境**：`.venv` 或依赖缺失时，它会把该敲的
+> 安装命令原样打出来再退出；端口已被占用时也会给一句人话，而不是裸的
+> `Address already in use`。
+
+> **模拟器/真机连本机后端**：用仓库根目录的 `./connect-device.sh`
+> （建 `adb reverse` 隧道 + 报告 APK 里烧的地址）。隧道**不跨模拟器
+> 重启存活**，每次重启模拟器后都要重跑它。
 
 > `backend/requirements.txt` 里的 **`python-multipart` 是硬依赖**——
 > 不只是 `UploadFile` 要它，`starlette.request.form()` 本身也要。
 > 漏装它，`POST /ai/identify` 与 `POST /verify-image` 会直接 500。
 
+## AI 配置
+
+拍照识别与拍照核对要调模型服务，**三个环境变量全部必填**：
+
+```bash
+export SMA_AI_BASE_URL=<模型服务地址>
+export SMA_AI_API_KEY=<密钥>
+export SMA_AI_MODEL=<模型名>
+```
+
+- **仓库里没有任何默认值**——地址、密钥、模型名都由部署方给。
+- **缺任何一个都算未配置**，两个 AI 端点返回业务失败
+  「AI 识别服务未配置」，**绝不退化成 mock**。
+  （配了密钥却忘了配地址，**不会**静默打到某个默认地址。）
+- 不配也能起后端：计划与记录接口照常可用，只是 AI 那两个端点不通。
+- **API key 绝不进仓库**；仓库里也没有 `.env` 约定，别新建。
+
+### 启动时的引导输入
+
+`./start-backend.sh` 发现 AI 没配好时，会在终端里**逐项问**：
+
+```
+  模型服务地址（SMA_AI_BASE_URL）:
+  密钥（SMA_AI_API_KEY，输入不回显）:
+  模型名（SMA_AI_MODEL）:
+```
+
+- **密钥输入不回显**——终端不显示字符，防止肩膀捤或录屏泄露。
+- 填的值**只 export 进本次进程**，**不落盘、不写任何文件**，
+  脚本退出即失效。想留到下次，自己 export 进 shell 配置。
+- 三个都直接回车 = 跳过，继续起后端（AI 端点仍报未配置）。
+- 已经配好、或**非交互式运行**（管道、CI、`nohup`）时**不弹引导**——
+  否则会卡在等输入上。
+
 ## 跑测试
 
 ```bash
-.venv/bin/python -m unittest backend.tests.test_api -v    # 接口契约，99 个用例
-.venv/bin/python -m unittest backend.tests.test_ai -v      # AI 模块纯函数，47 个用例
+.venv/bin/python -m unittest backend.tests.test_api -v    # 接口契约，129 个用例
+.venv/bin/python -m unittest backend.tests.test_ai -v      # AI 模块纯函数，54 个用例
 ```
 
-> ⚠️ **接口测试里有 23 个用例依赖 `python-multipart`**（`/ai/identify` 与
-> `/verify-image` 的 multipart 用例），占全部用例的四分之一。
+> ⚠️ **接口测试里有 32 个用例依赖 `python-multipart`**（`/ai/identify` 与
+> `/verify-image` 的 multipart 用例），接近全部用例的四分之一。
 > **没装 `python-multipart` 时它们会静默跳过，而不是失败**——
 > 看到 `OK` 别以为 multipart 那条链路测过了。先装上：
 >
@@ -90,5 +132,6 @@ FastAPI / Pydantic 的参数校验失败保留 HTTP 422 与 `detail` 格式—�
 ## 绝不做的事
 
 - **日志里不许出现计划内容、识别结果、图片字节**——那些是健康数据
-- **AI 服务未配置不许退化成 mock**——要返回业务失败「AI 识别服务未配置」
+- **AI 服务未配置不许退化成 mock**——要返回业务失败「AI 识别服务未配置」。
+  地址、密钥、模型名**缺任何一个**都算未配置
 - **低置信度不许硬判**——宁可要人工确认，也不能给一个错误的「一致」结论

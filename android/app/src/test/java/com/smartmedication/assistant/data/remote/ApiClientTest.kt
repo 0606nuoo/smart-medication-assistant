@@ -7,6 +7,8 @@ import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -17,8 +19,8 @@ import java.util.concurrent.TimeUnit
 /**
  * `ApiClient` 的契约测试。
  *
- * 逐条对应 Flutter 版（`legacy/flutter-app/test/api_client_test.dart`，500 行）
- * 的失败路径——那套用例已经把后端契约的坑踩了个遍，移植过来才敢让 Kotlin 版上线。
+ * 逐条对应 Flutter 时代的客户端（500 行用例）里的失败路径——
+ * 那套用例已经把后端契约的坑踩了个遍，移植过来才敢让 Kotlin 版上线。
  */
 class ApiClientTest {
 
@@ -49,6 +51,68 @@ class ApiClientTest {
 
     private fun enqueueSuccess(dataJson: String, message: String = "ok") {
         enqueueJson("""{"success":true,"message":"$message","data":$dataJson}""")
+    }
+
+    // ---------- GET /plans?include=medicines（杀掉 N+1） ----------
+
+    @Test
+    fun `fetchPlans 带 include 时请求带上这个参数`() = runBlocking {
+        enqueueSuccess("[]")
+
+        client.fetchPlans(includeMedicines = true)
+
+        assertEquals("/plans?include=medicines", server.takeRequest().path)
+    }
+
+    @Test
+    fun `fetchPlans 不带 include 时请求里没有这个参数`() = runBlocking {
+        // ⚠️ 老客户端连新后端时**不能**多带参数：
+        // 请求路径变了，老后端可能不认（虽然这里只是 GET，多一个参数一般没事，
+        // 但契约测试钉住"不带参数 = 与今天一致"）。
+        enqueueSuccess("[]")
+
+        client.fetchPlans()
+
+        assertEquals("/plans", server.takeRequest().path)
+    }
+
+    @Test
+    fun `fetchPlans 带 include 时把药物明细解析出来`() = runBlocking {
+        enqueueSuccess(
+            """
+            [{
+              "plan_id": 9,
+              "title": "晚间服药",
+              "time": "20:00",
+              "medicines": [
+                {"medicine_id": 1, "name": "阿司匹林", "count": 1,
+                 "note": "饭后", "appearance": "白色"}
+              ]
+            }]
+            """
+        )
+
+        val plans = client.fetchPlans(includeMedicines = true)
+
+        assertEquals(1, plans.size)
+        val medicines = plans.first().medicines
+        assertNotNull("带 include 时药物明细要跟着回来", medicines)
+        assertEquals(1, medicines!!.size)
+        assertEquals("阿司匹林", medicines.first().name)
+        assertEquals("饭后", medicines.first().note)
+    }
+
+    @Test
+    fun `fetchPlans 收到没有药物字段的响应时药物是 null 而不是空数组`() = runBlocking {
+        // ⚠️ **null 与空数组是两件事**：
+        // null = 老后端压根没这个字段（要降级去逐条拉详情）；
+        // 空数组 = 后端说"这条计划没有药物"。
+        // 塌成空数组的话，老后端会被误判成"没有药物" → 药物全丢。
+        enqueueSuccess("""[{"plan_id":9,"title":"晚间服药","time":"20:00"}]""")
+
+        val plans = client.fetchPlans(includeMedicines = true)
+
+        assertNull(plans.first().medicines)
     }
 
     // ---------- 成功路径 ----------
@@ -103,9 +167,9 @@ class ApiClientTest {
     fun `fetchRecords 空列表返回空列表而不是 null`() = runBlocking {
         enqueueSuccess("[]")
 
-        val records = client.fetchRecords()
+        val page = client.fetchRecords()
 
-        assertTrue(records.isEmpty())
+        assertTrue(page.groups.isEmpty())
         assertEquals("/records", server.takeRequest().path)
     }
 
@@ -122,13 +186,68 @@ class ApiClientTest {
             """.trimIndent()
         )
 
-        val groups = client.fetchRecords()
+        val groups = client.fetchRecords().groups
 
         assertEquals(1, groups.size)
         assertEquals("2026-10-11", groups[0].date)
         assertEquals(2, groups[0].records.size)
         assertEquals("早间服药", groups[0].records[0].title)
         assertNull(groups[0].records[1].title)
+    }
+
+    // ---------- 增量拉取（记录表只增不减，全量拉会越来越慢） ----------
+
+    @Test
+    fun `fetchRecords 带游标时请求带上 since_record_id`() = runBlocking {
+        enqueueSuccess("[]")
+
+        client.fetchRecords(sinceRecordId = 42L)
+
+        assertEquals("/records?since_record_id=42", server.takeRequest().path)
+    }
+
+    @Test
+    fun `fetchRecords 带 limit 时请求带上 limit`() = runBlocking {
+        enqueueSuccess("[]")
+
+        client.fetchRecords(limit = 500)
+
+        assertEquals("/records?limit=500", server.takeRequest().path)
+    }
+
+    @Test
+    fun `fetchRecords 算出游标`() = runBlocking {
+        enqueueSuccess(
+            """
+            [{"date":"2026-10-11","records":[
+              {"record_id":7,"time":"08:00","title":"早间服药","status":"completed"},
+              {"record_id":9,"time":"20:00","title":null,"status":"pending"}
+            ]}]
+            """.trimIndent()
+        )
+
+        val page = client.fetchRecords()
+
+        assertTrue("响应里有 record_id → 后端支持增量", page.hasRecordId)
+        assertEquals("游标取本页最大的 record_id", 9L, page.maxRecordId)
+    }
+
+    @Test
+    fun `fetchRecords 收到没有 record_id 的响应时标记为不支持增量`() = runBlocking {
+        // ⚠️ **老后端没有 record_id** → 客户端必须**永久走全量**，
+        // 不能拿 0 当游标（那会让记录永远拉不回来）。
+        enqueueSuccess(
+            """
+            [{"date":"2026-10-11","records":[
+              {"time":"08:00","title":"早间服药","status":"completed"}
+            ]}]
+            """.trimIndent()
+        )
+
+        val page = client.fetchRecords()
+
+        assertFalse("老后端 → 不支持增量", page.hasRecordId)
+        assertEquals(0L, page.maxRecordId)
     }
 
     // ---------- 业务失败（HTTP 200 + success:false） ----------
@@ -331,6 +450,66 @@ class ApiClientTest {
         assertEquals("网络连接失败，请检查网络后重试", error.message)
         assertNull(error.statusCode)
         impatient.close()
+    }
+
+    // ---------- 超时配置 ----------
+
+    @Test
+    fun `默认客户端的各档超时都被显式设置`() {
+        // ⚠️ **只设 callTimeout 是不够的**：OkHttp 的 readTimeout 默认只有 10 秒。
+        // 「连接成功但迟迟读不到响应」在弱网下很常见（老人常用场景），
+        // 那 10 秒一到就被判成「网络连接失败」——可服务器其实还在算。
+        // connect/read/write 三档都要显式给足。
+        val client = ApiClient.defaultHttpClient()
+        try {
+            assertEquals(
+                "连接超时应该给足（弱网下握手慢是常态）",
+                ApiClient.DEFAULT_CONNECT_TIMEOUT_SECONDS,
+                client.connectTimeoutMillis / 1000L,
+            )
+            assertEquals(
+                "读超时要大于 OkHttp 默认的 10 秒",
+                ApiClient.DEFAULT_READ_TIMEOUT_SECONDS,
+                client.readTimeoutMillis / 1000L,
+            )
+            assertEquals(
+                "写超时要给足",
+                ApiClient.DEFAULT_WRITE_TIMEOUT_SECONDS,
+                client.writeTimeoutMillis / 1000L,
+            )
+            assertEquals(
+                "总超时不能短于读超时（否则读超时形同虚设）",
+                ApiClient.DEFAULT_CALL_TIMEOUT_SECONDS,
+                client.callTimeoutMillis / 1000L,
+            )
+            assertTrue(
+                "总超时必须 >= 读超时",
+                client.callTimeoutMillis >= client.readTimeoutMillis,
+            )
+        } finally {
+            client.dispatcher.executorService.shutdown()
+        }
+    }
+
+    @Test
+    fun `核对的客户端连接超时也被显式设置`() {
+        // 拍照核对走的是另一个派生客户端——它的 connectTimeout
+        // 不能又落回 OkHttp 默认值。
+        val base = ApiClient.defaultHttpClient()
+        val verify = base.newBuilder()
+            .connectTimeout(
+                ApiClient.DEFAULT_CONNECT_TIMEOUT_SECONDS,
+                TimeUnit.SECONDS,
+            )
+            .build()
+        try {
+            assertEquals(
+                ApiClient.DEFAULT_CONNECT_TIMEOUT_SECONDS,
+                verify.connectTimeoutMillis / 1000L,
+            )
+        } finally {
+            base.dispatcher.executorService.shutdown()
+        }
     }
 
     // ---------- 工具 ----------

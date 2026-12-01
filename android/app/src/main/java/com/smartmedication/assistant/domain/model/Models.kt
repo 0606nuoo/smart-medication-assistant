@@ -6,7 +6,7 @@ import com.smartmedication.assistant.domain.DoseStatus
  * 领域模型：**远端契约**的形状。
  *
  * 本地优先之后，界面用的是 `LocalModels.kt` 里的那一套（带本地 id）。
- * 这里留的是同步层用得上的那几个：远端计划详情、远端记录、确认结果。
+ * 这里留的是同步层用得上的那几个：远端计划详情、远端记录。
  *
  * 与 `data/remote` 里的 DTO 分开，是为了让**契约的坑**只在一个地方被消化：
  * 状态字符串在映射层就变成 [DoseStatus]，界面再也拿不到裸字符串。
@@ -33,6 +33,11 @@ data class PlanDetail(
     val title: String,
     val time: String,
     val medicines: List<Medicine>,
+    /**
+     * 重复规则；null = 后端没有这个字段（老后端）= **未知**，
+     * 不是「每天」。
+     */
+    val repeat: RepeatRule? = null,
 )
 
 /** 远端的一条服药记录。 */
@@ -51,12 +56,4 @@ data class RecordsGroup(
     /** `yyyy-MM-dd` */
     val date: String,
     val records: List<DoseRecord>,
-)
-
-/** `POST /records/confirm` 的结果。 */
-data class ConfirmResult(
-    val planId: Int,
-    val status: DoseStatus,
-    /** 重复确认时是**原来的**确认时间，客户端不得覆盖。 */
-    val confirmTime: String?,
 )

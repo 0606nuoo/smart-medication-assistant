@@ -4,6 +4,7 @@ import com.smartmedication.assistant.domain.DoseStatus
 import com.smartmedication.assistant.domain.PlanSyncState
 import com.smartmedication.assistant.domain.RecordOp
 import com.smartmedication.assistant.domain.RecordSyncState
+import com.smartmedication.assistant.domain.model.RepeatRule
 import kotlinx.serialization.Serializable
 
 /**
@@ -19,6 +20,20 @@ data class LocalDb(
     val records: List<LocalRecordEntity> = emptyList(),
     /** 下一个可分配的本 id。 */
     val nextLocalId: Long = 1L,
+    /**
+     * 增量拉取服药记录的**游标**（已经拉到的最大 `record_id`）。
+     *
+     * 用途：每轮同步只拉「比它新」的记录，而不是把全部历史重新拉一遍
+     * （记录表只增不减，全量拉会越来越慢、越来越费流量）。
+     *
+     * ⚠️ **0 = 还没拉过** → 下一轮全量拉（老后端没有 `record_id` 时也一直全量）。
+     * ⚠️ 本地库被清空（坏 JSON）时游标也归零 → 自动重新全量拉一遍，
+     * 这是镜像的天然自愈能力。
+     *
+     * 纯增量字段：老库 JSON 没有这个 key，解码出来就是 0 ——
+     * **不需要迁移**，所以本地的 `schemaVersion` 保持 1 不变。
+     */
+    val recordsCursor: Long = 0L,
 ) {
     companion object {
         /** 当前本地库结构版本。结构变了就 +1，读旧版本时按需迁移。 */
@@ -42,6 +57,27 @@ data class LocalPlanEntity(
     val syncState: PlanSyncState = PlanSyncState.PENDING_CREATE,
     /** 本地最后修改时间（epoch millis）。 */
     val updatedAt: Long = 0L,
+    /**
+     * 重复规则：这条计划**不是每天都吃**。
+     *
+     * 纯增量字段：老库的 JSON 没有这个 key，解码出来就是「每天」——
+     * **不需要迁移**，所以本地的 `schemaVersion` 保持 1 不变。
+     */
+    val repeat: RepeatRule = RepeatRule(),
+    /**
+     * **远端**这条计划的版本号（客户端最后一次看到它时的版本）。
+     *
+     * 用途：判断「远端是不是比我上次看到的更新」——
+     * 是的话，本机只是**落后**（没改过），应该**导入远端镜像**，
+     * 而不是拿本机那份去覆盖远端（那是多设备「乒乓」的根源）。
+     *
+     * ⚠️ **0 = 不知道**（老库、还没同步过、老后端没有版本号）：
+     * 不知道的时候**不做版本判断**，行为与今天完全一样。
+     *
+     * 纯增量字段：老库 JSON 没有这个 key，解码出来就是 0 ——
+     * **不需要迁移**，所以本地的 `schemaVersion` 保持 1 不变。
+     */
+    val remoteVersion: Int = 0,
 )
 
 @Serializable
@@ -50,7 +86,12 @@ data class LocalMedicineEntity(
     val count: Int,
     val note: String? = null,
     /**
-     * 外观描述（可选）：散装药片拍照读不出药名，只能靠这段人工标注对上。
+     * 外观描述（可选）：AI 识别时自动回填的颜色、形状、刻字等描述。
+     *
+     * ⚠️ **它不参与身份认定，也不再展示给用户**：
+     * 身份认定靠**图对图** + **照片上的药名**。
+     * 字段留着是因为**后端 `medicines.appearance` 是真实列**，
+     * 同步对账要比它 —— 删了会让本地与远端镜像漂移。
      *
      * 纯增量字段：旧 JSON 缺这个 key 时解码成 null，**不需要迁移**，
      * 所以本地的 `schemaVersion` 保持 1 不变。
@@ -93,6 +134,18 @@ data class LocalRecordEntity(
     val op: RecordOp = RecordOp.CONFIRM,
     /** snooze 的延迟分钟数（[op] 为 SNOOZE 时有效）。 */
     val delayMinutes: Int? = null,
+    /**
+     * snooze **推到哪一刻**（epoch millis，本机时钟）。
+     *
+     * ⚠️ **只在本机，不进远端镜像**：后端有 `next_reminder_time`，
+     * 但那是服务端本地时间的裸字符串，按本机时区解释会差一个时区；
+     * 而且这一顿到底推到几点，是**这台设备上发生的事**，不是远端该知道的事实。
+     *
+     * 有了它，首页才知道「下一次服药」是 08:10 而不是 08:00，
+     * 重启手机后也才能把那次稍后提醒**重建**出来
+     * （系统闹钟表在重启后是空的，只存相对量「推迟 10 分钟」是重建不出来的）。
+     */
+    val snoozeUntil: Long? = null,
     /** 确认时间 `yyyy-MM-dd HH:mm:ss`（用户点了「已服用」的时刻）。 */
     val confirmTime: String? = null,
     /**

@@ -12,10 +12,10 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Alarm
-import androidx.compose.material.icons.outlined.EditCalendar
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.HourglassEmpty
 import androidx.compose.material.icons.outlined.Info
@@ -24,6 +24,7 @@ import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.TextFields
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.RadioButton
@@ -40,6 +41,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.smartmedication.assistant.BuildConfig
@@ -74,7 +76,6 @@ private val SNOOZE_OPTIONS = listOf(10, 20, 30)
 @Composable
 fun SettingsScreen(
     viewModel: SettingsViewModel,
-    onOpenPlans: () -> Unit,
     onRemindersToggled: suspend (Boolean) -> Unit,
     onBack: () -> Unit,
     onNotify: (String) -> Unit,
@@ -125,20 +126,6 @@ fun SettingsScreen(
             contentPadding = PaddingValues(Dimens.ScreenPadding),
             verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(Dimens.SpaceMd),
         ) {
-            item {
-                SmaGroupCard {
-                    SmaSettingsRow(
-                        title = "服药计划",
-                        subtitle = "查看与编辑服药计划",
-                        icon = Icons.Outlined.EditCalendar,
-                        palette = IconPalette.PLAN_LIGHT,
-                        divider = false,
-                        onClick = onOpenPlans,
-                        trailing = { SmaChevron() },
-                    )
-                }
-            }
-
             item {
                 SmaGroupCard(header = "提醒") {
                     SmaSettingsRow(
@@ -236,14 +223,14 @@ fun SettingsScreen(
                 SmaGroupCard(header = "同步") {
                     SmaSettingsRow(
                         title = "立即同步",
-                        subtitle = if (syncStatus.pendingCount > 0) {
-                            "${syncStatus.pendingCount} 项待同步"
-                        } else {
-                            "已全部同步"
-                        },
+                        // ⚠️ **正在同步时要有反馈**：老人点了之后界面毫无变化，
+                        // 会以为没点着——于是连点，或者干脆去找别的地方。
+                        subtitle = syncRowSubtitle(syncStatus),
                         icon = Icons.Outlined.Sync,
                         palette = IconPalette.NEUTRAL_LIGHT,
                         divider = true,
+                        // 正在同步时不可点：再点一次 = 并发跑两轮同步。
+                        enabled = canTriggerSync(syncStatus),
                         onClick = {
                             scope.launch {
                                 val result = viewModel.sync()
@@ -251,6 +238,16 @@ fun SettingsScreen(
                                     result.error ?: "同步完成，服务器上已是最新",
                                 )
                             }
+                        },
+                        trailing = if (syncStatus.running) {
+                            {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(20.dp),
+                                    strokeWidth = 2.dp,
+                                )
+                            }
+                        } else {
+                            null
                         },
                     )
 

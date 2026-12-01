@@ -23,6 +23,7 @@ class IconContrastTest {
         assertContrast(IconPalette.ALARM_LIGHT, "精确闹钟（橙）")
         assertContrast(IconPalette.SNOOZE_LIGHT, "稍后提醒（青）")
         assertContrast(IconPalette.TEXT_LIGHT, "字号（紫）")
+        assertContrast(IconPalette.HISTORY_LIGHT, "服药记录（玫红）")
         assertContrast(IconPalette.NEUTRAL_LIGHT, "中性条目（灰）")
     }
 
@@ -34,6 +35,7 @@ class IconContrastTest {
         assertContrast(IconPalette.ALARM_DARK, "精确闹钟（橙）")
         assertContrast(IconPalette.SNOOZE_DARK, "稍后提醒（青）")
         assertContrast(IconPalette.TEXT_DARK, "字号（紫）")
+        assertContrast(IconPalette.HISTORY_DARK, "服药记录（玫红）")
         assertContrast(IconPalette.NEUTRAL_DARK, "中性条目（灰）")
     }
 

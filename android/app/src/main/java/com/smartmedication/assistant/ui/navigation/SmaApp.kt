@@ -1,9 +1,5 @@
 package com.smartmedication.assistant.ui.navigation
 
-import android.Manifest
-import android.os.Build
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
@@ -17,7 +13,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -27,7 +22,6 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
-import com.smartmedication.assistant.alarm.NotificationHelper
 import com.smartmedication.assistant.di.AppContainer
 import com.smartmedication.assistant.di.SmaViewModelFactory
 import com.smartmedication.assistant.ui.home.HomeScreen
@@ -57,7 +51,7 @@ private const val ROUTE_VERIFY = "verify/{planLocalId}"
  * 应用外壳。
  *
  * **没有底部导航栏**——顶层只有首页和设置两屏：
- * 记录是首页右上角悬浮按钮打开的底部弹层，计划与设置是首页里的入口行。
+ * 记录是首页里独立一组的入口行打开的底部弹层，计划与设置是首页里的入口行。
  * 没有底栏之后，**每个 push 页面都要有返回箭头**（底栏原来承担的那部分导航职责）。
  *
  * 提示条仍然**只有这一个**：`SnackbarHost` 挂在最外层的 Scaffold 上。
@@ -85,21 +79,17 @@ fun SmaApp(
     LaunchedEffect(planLocalIdToOpen) {
         if (planLocalIdToOpen > 0L) {
             onPlanOpened()
-            navController.navigate("reminder/$planLocalIdToOpen")
-        }
-    }
-
-    // 首次进入就问一次通知权限：这个 App 的全部价值就在"到点提醒"，
-    // 没有通知权限等于没有 App。拒绝也不影响使用（设置页里还能再开）。
-    val context = LocalContext.current
-    val notificationPermissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { }
-    LaunchedEffect(Unit) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            !NotificationHelper.areNotificationsEnabled(context)
-        ) {
-            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            navController.navigate("reminder/$planLocalIdToOpen") {
+                // ⚠️ **连点不叠页**：老人点两下（或者连点两条通知）
+                // 不该在返回栈里叠两个提醒页。
+                // 同一条计划重复点 → 已经在栈顶就不再压一层。
+                launchSingleTop = true
+                // ⚠️ **返回栈重置到首页**：老人是在通知栏里看到「该吃药了」
+                // 才点进来的——他脑子里是「回到 App 看看」，不是「回到我刚才
+                // 在看的设置页」。不重置的话，返回键会把他送回刚才那个页，
+                // 多绕一圈。
+                popUpTo(ROUTE_HOME) { inclusive = false }
+            }
         }
     }
 
@@ -127,11 +117,22 @@ fun SmaApp(
                     HomeScreen(
                         viewModel = homeViewModel,
                         recordsViewModel = recordsViewModel,
-                        onOpenReminder = { plan ->
-                            navController.navigate("reminder/${plan.localId}")
+                        // 首页的入口是「今日服药计划」的**行**（带时间闸门），
+                        // 这里只负责把本地 id 换成路由。
+                        onOpenReminder = { planLocalId ->
+                            navController.navigate("reminder/$planLocalId") {
+                                // 同上：连点计划行不叠两个提醒页。
+                                launchSingleTop = true
+                            }
                         },
                         onOpenPlans = { navController.navigate(ROUTE_PLANS) },
+                        // 首页空态那颗「添加服药计划」：直达**新建**表单，
+                        // 不用先去计划列表页再点「新建」。
+                        onCreatePlan = { navController.navigate("plan_form?planLocalId=-1") },
                         onOpenSettings = { navController.navigate(ROUTE_SETTINGS) },
+                        // 提示条走**全局那一个**（见上面的 SnackbarHost）——
+                        // 首页不要自己再挂一个。
+                        onNotify = container::notify,
                         onSyncNow = {
                             scope.launch { container.syncEngine.syncOnce() }
                         },
@@ -143,7 +144,6 @@ fun SmaApp(
                     val viewModel: SettingsViewModel = viewModel(factory = factory)
                     SettingsScreen(
                         viewModel = viewModel,
-                        onOpenPlans = { navController.navigate(ROUTE_PLANS) },
                         onRemindersToggled = { enabled ->
                             // 开关一变，闹钟就得重排：关掉要把已排的撤掉，
                             // 打开要把它们排回来。

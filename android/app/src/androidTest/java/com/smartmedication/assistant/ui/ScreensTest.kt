@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
@@ -26,19 +27,24 @@ import com.smartmedication.assistant.domain.model.RecordsGroup
 import com.smartmedication.assistant.domain.model.DetectedMedicine
 import com.smartmedication.assistant.domain.model.MedicineDifference
 import com.smartmedication.assistant.domain.model.VerifyResult
+import com.smartmedication.assistant.ui.components.ErrorExit
 import com.smartmedication.assistant.ui.components.LoadErrorView
 import com.smartmedication.assistant.ui.components.UiState
 import com.smartmedication.assistant.ui.home.HomeContent
 import com.smartmedication.assistant.ui.home.HomeData
+import com.smartmedication.assistant.ui.home.HomeGroupTags
 import com.smartmedication.assistant.ui.reminder.ReminderContent
 import com.smartmedication.assistant.ui.records.RecordsSheetContent
 import com.smartmedication.assistant.ui.verify.VerifyContent
 import com.smartmedication.assistant.ui.verify.VerifyPhase
 import com.smartmedication.assistant.ui.theme.SmaTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.time.LocalDate
+import java.time.LocalDateTime
 
 /**
  * 几个屏的界面测试。
@@ -55,7 +61,7 @@ class ScreensTest {
     // ---------- 三态语义 ----------
 
     @Test
-    fun 加载中不得显示今日无服药计划() {
+    fun 加载中不得显示还没有服药计划() {
         composeRule.setContent {
             SmaTheme {
                 HomeContent(state = UiState.Loading, onRetry = {}, onOpenReminder = {})
@@ -63,7 +69,7 @@ class ScreensTest {
         }
 
         composeRule.onNodeWithText("加载中…").assertIsDisplayed()
-        composeRule.onNodeWithText("今日无服药计划").assertDoesNotExist()
+        composeRule.onNodeWithText("还没有服药计划").assertDoesNotExist()
     }
 
     @Test
@@ -82,11 +88,11 @@ class ScreensTest {
         composeRule.onNodeWithText("网络连接失败，请检查网络后重试").assertIsDisplayed()
         composeRule.onNodeWithText("重试").assertIsDisplayed()
         // 失败时更不能出现"今天没有计划"。
-        composeRule.onNodeWithText("今日无服药计划").assertDoesNotExist()
+        composeRule.onNodeWithText("还没有服药计划").assertDoesNotExist()
     }
 
     @Test
-    fun 真的拿到了空数据才显示今日无服药计划() {
+    fun 真的拿到了空数据才显示还没有服药计划() {
         composeRule.setContent {
             SmaTheme {
                 HomeContent(
@@ -103,8 +109,65 @@ class ScreensTest {
             }
         }
 
-        composeRule.onNodeWithText("今日无服药计划").assertIsDisplayed()
+        composeRule.onNodeWithText("还没有服药计划").assertIsDisplayed()
         composeRule.onNodeWithText("加载中…").assertDoesNotExist()
+    }
+
+    /**
+     * 一条计划都没有时，要给一颗**可点**的「添加服药计划」。
+     *
+     * 原来那行写着「在「服药计划」里添加」却**不可点**——
+     * 真正的入口在下面另一张卡，第一次用的老人根本不知道要点哪里。
+     */
+    @Test
+    fun 没有计划时给出添加服药计划的入口() {
+        composeRule.setContent {
+            SmaTheme {
+                HomeContent(
+                    state = UiState.Ready(
+                        HomeData(
+                            date = "2026-11-15",
+                            nextPlan = null,
+                            entries = emptyList(),
+                            hasPlans = false,
+                        )
+                    ),
+                    onRetry = {},
+                    onOpenReminder = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("添加服药计划").assertIsDisplayed()
+    }
+
+    /**
+     * 今天不是服药日 → 说清「今天不用吃」与**下次是几号**，
+     * 但**不给**「添加计划」的入口（计划已经有了）。
+     */
+    @Test
+    fun 今天不是服药日时说清下次是几号且不给添加入口() {
+        composeRule.setContent {
+            SmaTheme {
+                HomeContent(
+                    state = UiState.Ready(
+                        HomeData(
+                            date = "2026-11-15",
+                            nextPlan = null,
+                            entries = emptyList(),
+                            nextDoseDate = LocalDate.of(2026, 12, 2),
+                            hasPlans = true,
+                        )
+                    ),
+                    onRetry = {},
+                    onOpenReminder = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("今天不是服药日").assertIsDisplayed()
+        composeRule.onNodeWithText("下一次服药：12月2日").assertIsDisplayed()
+        composeRule.onNodeWithText("添加服药计划").assertDoesNotExist()
     }
 
     @Test
@@ -191,6 +254,54 @@ class ScreensTest {
     }
 
     @Test
+    fun 首页的服药记录是独立的一组() {
+        var opened = 0
+        composeRule.setContent {
+            SmaTheme {
+                HomeContent(
+                    state = UiState.Ready(
+                        HomeData(
+                            date = "2026-11-15",
+                            nextPlan = null,
+                            entries = emptyList(),
+                        )
+                    ),
+                    onRetry = {},
+                    onOpenReminder = {},
+                    onOpenRecords = { opened++ },
+                )
+            }
+        }
+
+        // 「服药记录」是**分组里的一行**（原来那颗右上角悬浮按钮已经没了）。
+        // 标题栏的去留不在这里断言——它当年挂在 HomeScreen 上，喂 HomeContent
+        // 断言「标题不存在」是条不会红的假护栏；那条由 HomeScreenGuardTest 钉。
+        composeRule.onNodeWithText("服药记录").assertIsDisplayed()
+        composeRule.onNodeWithText("服药记录").performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, opened)
+
+        // **独立一组**：这一行落在自己那张卡里（不是「服药计划 / 设置」那张卡的一部分），
+        // 而且那张卡排在「今日服药计划」下面。
+        // 只比三个文字的纵坐标是不够的——并进同一张卡、保持顺序也能过。
+        val row = composeRule.onNodeWithText("服药记录").fetchSemanticsNode().boundsInRoot
+        val recordsCard =
+            composeRule.onNodeWithTag(HomeGroupTags.RECORDS).fetchSemanticsNode().boundsInRoot
+        val todayCard =
+            composeRule.onNodeWithTag(HomeGroupTags.TODAY).fetchSemanticsNode().boundsInRoot
+
+        assertTrue(
+            "「服药记录」要落在自己那张分组卡里",
+            row.left >= recordsCard.left && row.right <= recordsCard.right &&
+                row.top >= recordsCard.top && row.bottom <= recordsCard.bottom,
+        )
+        assertTrue(
+            "「服药记录」那张卡要在「今日服药计划」下面",
+            todayCard.bottom <= recordsCard.top,
+        )
+    }
+
+    @Test
     fun 状态文案映射正确() {
         composeRule.setContent {
             SmaTheme {
@@ -214,8 +325,9 @@ class ScreensTest {
 
         composeRule.onNodeWithText("已完成").assertIsDisplayed()
         composeRule.onNodeWithText("延迟完成").assertIsDisplayed()
-        // pending 与 unconfirmed 在界面上都显示「待完成」。
-        composeRule.onAllNodesWithText("待完成").assertCountEquals(2)
+        // pending 是「待完成」，unconfirmed（漏服）是「待确认」——两个不同的状态。
+        composeRule.onAllNodesWithText("待完成").assertCountEquals(1)
+        composeRule.onNodeWithText("待确认").assertIsDisplayed()
     }
 
     // ---------- 按钮与尺寸 ----------
@@ -233,27 +345,28 @@ class ScreensTest {
                     ),
                     status = DoseStatus.PENDING,
                     snoozeMinutes = 10,
-                    busy = false,
+                    busyMessage = null,
                     onSnooze = {},
-                    onOpenVerify = {},
+                    onTakeDose = {},
                 )
             }
         }
 
-        composeRule.onNode(hasText("拍照核对并确认服用") and hasClickAction())
+        composeRule.onNode(hasText("已服用") and hasClickAction())
             .assertHeightIsAtLeast(64.dp)
         composeRule.onNode(hasText("10分钟后提醒") and hasClickAction())
             .assertHeightIsAtLeast(64.dp)
     }
 
     /**
-     * 提醒页**只有两个**操作：「拍照核对并确认服用」+「N分钟后提醒」。
+     * 提醒页**只有两个**操作：「已服用」+「N分钟后提醒」。
      *
-     * 「已服用」和单独的「拍照核对」**不再存在**——
-     * 「拍照核对并确认服用」是唯一能记录已服用的入口。
+     * 「拍照核对」**不再是提醒页上的按钮**——老人只认「已服用」，
+     * 有网时由它自动进拍照核对页（见 `ReminderViewModel.takeDose`），
+     * 断网时由它直接确认。提醒页上再摆一个「拍照核对」只会让人犹豫。
      */
     @Test
-    fun 提醒页只有两个按钮_不再有已服用与拍照核对() {
+    fun 提醒页只有两个按钮_已服用与稍后提醒() {
         composeRule.setContent {
             SmaTheme {
                 ReminderContent(
@@ -265,24 +378,24 @@ class ScreensTest {
                     ),
                     status = DoseStatus.PENDING,
                     snoozeMinutes = 10,
-                    busy = false,
+                    busyMessage = null,
                     onSnooze = {},
-                    onOpenVerify = {},
+                    onTakeDose = {},
                 )
             }
         }
 
-        composeRule.onNodeWithText("拍照核对并确认服用").assertIsDisplayed()
+        composeRule.onNodeWithText("已服用").assertIsDisplayed()
         composeRule.onNodeWithText("10分钟后提醒").assertIsDisplayed()
-        composeRule.onNodeWithText("已服用").assertDoesNotExist()
         composeRule.onNodeWithText("拍照核对").assertDoesNotExist()
+        composeRule.onNodeWithText("拍照核对并确认服用").assertDoesNotExist()
     }
 
     /**
      * 「重试」必须够大——它是老人唯一的补救入口。
      *
      * 原来它用的是 M3 默认的 40dp，比提醒页的按钮小一大截。
-     * 归档的 Flutter 版把按钮最小尺寸钉在 64×64 并写了断言，
+     * Flutter 时代的客户端把按钮最小尺寸钉在 64×64 并写了断言，
      * 迁移时这条规则丢了一半，这里补回来。
      */
     @Test
@@ -291,7 +404,7 @@ class ScreensTest {
             SmaTheme {
                 LoadErrorView(
                     message = "网络连接失败，请检查网络后重试",
-                    onRetry = {},
+                    exit = ErrorExit.Retry {},
                 )
             }
         }
@@ -300,9 +413,14 @@ class ScreensTest {
             .assertHeightIsAtLeast(64.dp)
     }
 
-    /** 首页「查看提醒」同样要够大。 */
+    /**
+     * 首页**不再有**「查看提醒」按钮了。
+     *
+     * 入口改成「今日服药计划」的**行**（带时间闸门），
+     * 「下一次服药」卡只负责显示。
+     */
     @Test
-    fun 首页的查看提醒按钮不小于64dp() {
+    fun 首页不再显示查看提醒按钮() {
         composeRule.setContent {
             SmaTheme {
                 HomeContent(
@@ -324,8 +442,7 @@ class ScreensTest {
             }
         }
 
-        composeRule.onNode(hasText("查看提醒") and hasClickAction())
-            .assertHeightIsAtLeast(64.dp)
+        composeRule.onNodeWithText("查看提醒").assertDoesNotExist()
     }
 
     /** 分组行的触控目标不小于 72dp。 */
@@ -354,6 +471,196 @@ class ScreensTest {
             .assertHeightIsAtLeast(72.dp)
     }
 
+    // ---------- 首页计划行的点击与时间闸门 ----------
+
+    /** 窗口内点计划行 → 进提醒页（拿得到那个计划的本地 id）。 */
+    @Test
+    fun 窗口内点计划行进提醒页() {
+        var openedId: Long? = null
+        composeRule.setContent {
+            SmaTheme {
+                HomeContent(
+                    state = UiState.Ready(
+                        HomeData(
+                            date = "2026-12-01",
+                            nextPlan = null,
+                            entries = listOf(
+                                LocalTodayEntry(7L, "早间服药", "08:00", DoseStatus.PENDING)
+                            ),
+                        )
+                    ),
+                    onRetry = {},
+                    onOpenReminder = { openedId = it },
+                    now = { LocalDateTime.parse("2026-12-01T08:00") },
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("plan-row-7").performClick()
+        assertEquals(7L, openedId)
+    }
+
+    /** 还没到时间就点 → 不进提醒页，弹一句提示。 */
+    @Test
+    fun 还没到时间点计划行不进去只弹提示() {
+        var openedId: Long? = null
+        var message: String? = null
+        composeRule.setContent {
+            SmaTheme {
+                HomeContent(
+                    state = UiState.Ready(
+                        HomeData(
+                            date = "2026-12-01",
+                            nextPlan = null,
+                            entries = listOf(
+                                LocalTodayEntry(7L, "早间服药", "08:00", DoseStatus.PENDING)
+                            ),
+                        )
+                    ),
+                    onRetry = {},
+                    onOpenReminder = { openedId = it },
+                    onNotify = { message = it },
+                    now = { LocalDateTime.parse("2026-12-01T07:00") },
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("plan-row-7").performClick()
+        assertEquals(null, openedId)
+        assertEquals("还没到 08:00 的服药时间", message)
+    }
+
+    /**
+     * 过了时间就点 → **照样进提醒页**。
+     *
+     * ⚠️ **闸门没有晚侧**：「晚了」从不构成拒绝服务的理由。
+     * 而且「待确认」（过了 +60 分还没确认）的唯一解药就是打开提醒页——
+     * 挡在门外就是一句没人能执行的提示（状态说「待确认」、入口说「不许进」）。
+     */
+    @Test
+    fun 过了时间点计划行照样进提醒页() {
+        var openedId: Long? = null
+        var message: String? = null
+        composeRule.setContent {
+            SmaTheme {
+                HomeContent(
+                    state = UiState.Ready(
+                        HomeData(
+                            date = "2026-12-01",
+                            nextPlan = null,
+                            entries = listOf(
+                                LocalTodayEntry(7L, "早间服药", "08:00", DoseStatus.PENDING)
+                            ),
+                        )
+                    ),
+                    onRetry = {},
+                    onOpenReminder = { openedId = it },
+                    onNotify = { message = it },
+                    now = { LocalDateTime.parse("2026-12-01T10:00") },
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("plan-row-7").performClick()
+        assertEquals(7L, openedId)
+        assertEquals(null, message)
+    }
+
+    /**
+     * 过了很久（+90 分）点 → **照样进提醒页**。
+     *
+     * 这一条钉的是「到点之后一直进得去」这条保证的界面侧。
+     */
+    @Test
+    fun 过了很久点计划行照样进提醒页() {
+        var openedId: Long? = null
+        composeRule.setContent {
+            SmaTheme {
+                HomeContent(
+                    state = UiState.Ready(
+                        HomeData(
+                            date = "2026-12-01",
+                            nextPlan = null,
+                            entries = listOf(
+                                LocalTodayEntry(7L, "早间服药", "08:00", DoseStatus.PENDING)
+                            ),
+                        )
+                    ),
+                    onRetry = {},
+                    onOpenReminder = { openedId = it },
+                    now = { LocalDateTime.parse("2026-12-01T09:30") },
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("plan-row-7").performClick()
+        assertEquals(7L, openedId)
+    }
+
+    /**
+     * 这一顿今天响过提醒 → **无视时刻一律进得去**。
+     *
+     * 这是「刚发了通知却点不进去」那条路的兜底：
+     * 闸门要同时看「列表算出来那天」与「点击那一刻的实时时钟」，
+     * 两个时钟一旦不一致（系统时间被拨过）就会误判成「还没到 xx 的服药时间」——
+     * 而通知刚刚才发过。
+     */
+    @Test
+    fun 已经响过提醒的计划行无视时刻进得去() {
+        var openedId: Long? = null
+        var message: String? = null
+        composeRule.setContent {
+            SmaTheme {
+                HomeContent(
+                    state = UiState.Ready(
+                        HomeData(
+                            date = "2026-12-01",
+                            nextPlan = null,
+                            entries = listOf(
+                                LocalTodayEntry(7L, "早间服药", "08:00", DoseStatus.PENDING)
+                            ),
+                            remindedPlanIds = setOf(7L),
+                        )
+                    ),
+                    onRetry = {},
+                    onOpenReminder = { openedId = it },
+                    onNotify = { message = it },
+                    // 列表的日期与真实时钟对不上（时钟被拨过）→
+                    // 没有 alreadyReminded 的话这里会误判成「还没到」。
+                    now = { LocalDateTime.parse("2026-12-01T07:00") },
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("plan-row-7").performClick()
+        assertEquals(7L, openedId)
+        assertEquals(null, message)
+    }
+
+    /** 计划行可点 —— 老人得知道整行能点。 */
+    @Test
+    fun 今日计划的行可点() {
+        composeRule.setContent {
+            SmaTheme {
+                HomeContent(
+                    state = UiState.Ready(
+                        HomeData(
+                            date = "2026-12-01",
+                            nextPlan = null,
+                            entries = listOf(
+                                LocalTodayEntry(1L, "早间服药", "08:00", DoseStatus.PENDING)
+                            ),
+                        )
+                    ),
+                    onRetry = {},
+                    onOpenReminder = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("plan-row-1").assert(hasClickAction())
+    }
+
     @Test
     fun 小屏上提醒页不溢出且按钮都能滚到() {
         composeRule.setContent {
@@ -372,16 +679,16 @@ class ScreensTest {
                         ),
                         status = DoseStatus.PENDING,
                         snoozeMinutes = 10,
-                        busy = false,
+                        busyMessage = null,
                         onSnooze = {},
-                        onOpenVerify = {},
+                        onTakeDose = {},
                     )
                 }
             }
         }
 
-        // 两个按钮都能滚到可见——「拍照核对并确认服用」是本页唯一的核药入口。
-        composeRule.onNodeWithText("拍照核对并确认服用").performScrollTo().assertIsDisplayed()
+        // 两个按钮都能滚到可见——「已服用」是本页唯一能记录服用的入口。
+        composeRule.onNodeWithText("已服用").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("10分钟后提醒").performScrollTo().assertIsDisplayed()
     }
 
@@ -454,14 +761,54 @@ class ScreensTest {
     }
 
     @Test
-    fun 失败时显示后端的原文并有重试按钮() {
+    fun 失败时显示后端的原文并能重新拍照() {
         content(phase = VerifyPhase.Failed("AI 识别服务未配置"))
 
-        composeRule.onNodeWithText("加载失败").assertIsDisplayed()
+        // ⚠️ **不是「加载失败」**：那一页可能是「药不对」，
+        // 说成加载失败，老人会以为是网络问题在那儿干等。
+        composeRule.onNodeWithText("加载失败").assertDoesNotExist()
+        composeRule.onNodeWithText("核对没通过").assertIsDisplayed()
         composeRule.onNodeWithText("AI 识别服务未配置").assertIsDisplayed()
-        composeRule.onNodeWithText("重试").assertIsDisplayed()
+        composeRule.onNodeWithText("重新拍照").assertIsDisplayed()
         // 失败也不能说"没有识别到"。
         composeRule.onNodeWithText("没有识别到药片，请重新拍照").assertDoesNotExist()
+    }
+
+    @Test
+    fun 药名对不上时只给重新拍照不给重试() {
+        // ⚠️ 药名对不上重传同一张照片**永远过不了** ——
+        // 给「重试」就是让老人对着同一张错照片重传一万次。
+        content(
+            phase = VerifyPhase.Failed(
+                message = "照片上的药名是「布洛芬缓释胶囊」，与计划的「阿司匹林肠溶片」不一致，请确认是否拿错了药",
+                retryable = false,
+            ),
+            preview = byteArrayOf(1, 2, 3),
+        )
+
+        composeRule.onNodeWithText("核对没通过").assertIsDisplayed()
+        composeRule.onNodeWithText("重新拍照").assertIsDisplayed()
+        composeRule.onNodeWithText("重试").assertDoesNotExist()
+    }
+
+    @Test
+    fun 网络失败时给重试因为照片还在() {
+        content(
+            phase = VerifyPhase.Failed("网络连接失败，请检查网络后重试", retryable = true),
+            preview = byteArrayOf(1, 2, 3),
+        )
+
+        composeRule.onNodeWithText("重新拍照").assertIsDisplayed()
+        composeRule.onNodeWithText("重试").assertIsDisplayed()
+    }
+
+    @Test
+    fun 失败时没有照片就不给重试() {
+        // 没有照片 → 「重试」无从谈起（重试是拿同一张重传）。
+        content(phase = VerifyPhase.Failed("照片读取失败，请重新拍照"), preview = null)
+
+        composeRule.onNodeWithText("重新拍照").assertIsDisplayed()
+        composeRule.onNodeWithText("重试").assertDoesNotExist()
     }
 
     @Test

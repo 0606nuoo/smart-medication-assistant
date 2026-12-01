@@ -31,13 +31,27 @@ from ai.schemas import (
 Transport = Callable[[str, Dict[str, str], bytes, float], bytes]
 
 
+# 模型响应的体积上限。
+#
+# 正常响应是**几 KB** 的 JSON；1MB 已经是离谱的量级。
+# ⚠️ **必须有上限**：不设限的话，一个异常（或恶意）的服务可以回一个
+# 几百 MB 的响应 → `response.read()` 把它整个读进内存 → 手机直接被 OOM 杀掉
+# （而老人看到的只是「App 闪退」）。
+MAX_RESPONSE_BYTES = 1024 * 1024
+
+
 def urllib_transport(url: str, headers: Dict[str, str], body: bytes,
                      timeout: float) -> bytes:
     """默认传输层：用 urllib.request 发 POST 请求。"""
     request = Request(url, data=body, headers=headers, method="POST")
     try:
         with urlopen(request, timeout=timeout) as response:
-            return response.read()
+            # ⚠️ **只读上限 + 1 字节**：读多了才知道超没超，
+            # 而 `read()` 不带参数会把整个响应读进内存。
+            payload = response.read(MAX_RESPONSE_BYTES + 1)
+            if len(payload) > MAX_RESPONSE_BYTES:
+                raise AiResponseError("识别服务返回内容过大")
+            return payload
     except HTTPError as error:
         # 只报状态码，不报响应体——响应体里可能有识别结果（健康数据）。
         raise AiRequestError(f"识别服务返回错误状态 {error.code}") from None
@@ -141,6 +155,19 @@ def _as_optional_text(value) -> Optional[str]:
     return text or None
 
 
+def _as_read_name(value) -> Optional[str]:
+    """解析本次照片上读到的药名，保留三态。
+
+    None 是模型没说；空字符串是照片上确实没有药名；非空字符串是实际读数。
+    不能把空串折叠成 None，否则「没药名」会被误当成「说不准」。
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        return None
+    return value.strip()
+
+
 def _as_tristate(value) -> Optional[bool]:
     """三态：True / False / None（说不准）。
 
@@ -188,8 +215,9 @@ class VlmRecognizer:
     """调用云端多模态模型。"""
 
     def __init__(self, config: AiConfig, transport: Optional[Transport] = None):
-        if not config.api_key:
-            # 真实实现在 key 缺失时必须直接报错，绝不能退化成 mock。
+        if not config.configured:
+            # 真实实现在配置不齐时必须直接报错，绝不能退化成 mock。
+            # 判据与工厂是同一个（AiConfig.configured），免得两处说法走样。
             raise AiUnavailableError("AI 识别服务未配置")
         self._config = config
         self._transport = transport or urllib_transport
@@ -246,6 +274,7 @@ class VlmRecognizer:
                 confidence=_as_float(item.get("confidence")),
                 note=_as_optional_text(item.get("note")) or "",
                 appearance=_as_optional_text(item.get("appearance")),
+                read_name=_as_read_name(item.get("read_name")),
             ))
 
         return VerifyJudgement(

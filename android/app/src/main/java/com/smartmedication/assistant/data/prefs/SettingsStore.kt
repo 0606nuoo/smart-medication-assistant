@@ -33,6 +33,25 @@ data class AlarmStateEntry(
     val nextTriggerAt: Long,
     /** 今天是否已经处理过（响过铃或已确认），`yyyy-MM-dd`；null = 今天还没处理。 */
     val handledDate: String? = null,
+    /**
+     * 排这个闹钟时的**重复规则指纹**（`RepeatRule.key()`）。
+     *
+     * 为什么必须有它：`resolveTrigger` 的规矩是「已排的还在未来就保持它」，
+     * 这条规矩对**改过重复规则**的计划会咬人——老规则排的是明天 08:00，
+     * 新规则算出的是下周三，`existing < candidate` → 保留旧的 → 明天照响，
+     * 而那天根本不是服药日。改了规则就按新算的排（与「计划改了时间」同一待遇）。
+     *
+     * 指纹必须包含**全部**影响排程的字段：类型 + 星期 + 间隔 + **开始日** + **结束日**。
+     * 漏了结束日，用户把结束日期从 12-31 改成 11-30 → 指纹不变 →
+     * **已过期的计划还在响**。
+     *
+     * ⚠️ **用 String，不要用 enum**：`SettingsStore` 的 Json 没开
+     * `coerceInputValues`，未知枚举值会让**整张闹钟状态表** decode 失败 →
+     * 空表 → 所有闹钟当作「没排过」全量重排。
+     *
+     * 老状态读出来是 `""`（不等于任何计划的指纹）→ 自然判成「规则变了」→ 重排一次。
+     */
+    val repeatKey: String = "",
 )
 
 /**
@@ -49,8 +68,6 @@ data class AlarmStateEntry(
  * **一个存储一个主人**：这个类只在 `AppContainer` 里创建。
  */
 class SettingsStore(private val context: Context) {
-
-    private val json = Json { ignoreUnknownKeys = true }
 
     private object Keys {
         val FONT_SCALE = intPreferencesKey("font_scale")
@@ -118,21 +135,54 @@ class SettingsStore(private val context: Context) {
         }
         val raw = prefs[Keys.ALARM_STATE] ?: return emptyMap()
         return runCatching {
-            json.decodeFromString<Map<String, AlarmStateEntry>>(raw).mapKeys {
+            SettingsStore.json.decodeFromString<Map<String, AlarmStateEntry>>(raw).mapKeys {
                 it.key.toLongOrNull() ?: -1L
             }.filterKeys { it >= 0L }
         }.getOrElse { emptyMap() }
     }
 
     suspend fun saveAlarmState(state: Map<Long, AlarmStateEntry>) {
-        val encoded = json.encodeToString(state.mapKeys { it.key.toString() })
+        val encoded = SettingsStore.json.encodeToString(state.mapKeys { it.key.toString() })
         context.settingsDataStore.edit {
             it[Keys.ALARM_STATE] = encoded
             it[Keys.ALARM_STATE_VERSION] = ALARM_STATE_VERSION
         }
     }
 
+    /**
+     * 闹钟状态的**流**版本。
+     *
+     * 给首页用：它要「今天响过提醒」的那些计划，好让那一行
+     * **无视时钟一律进得去**（见 `HomeData.remindedPlanIds`）。
+     *
+     * ⚠️ **只读**：版本不对（旧格式的键是远端 id）时返回空表，
+     * 但**不在这里做清理**——清理要写盘，由 [alarmState] 那条写路径去做。
+     * 这里是给界面看的读路径，不该有副作用。
+     */
+    fun alarmStateFlow(): Flow<Map<Long, AlarmStateEntry>> =
+        context.settingsDataStore.data.map { prefs ->
+            val version = prefs[Keys.ALARM_STATE_VERSION] ?: 0
+            if (version < ALARM_STATE_VERSION) return@map emptyMap()
+            val raw = prefs[Keys.ALARM_STATE] ?: return@map emptyMap()
+            runCatching {
+                SettingsStore.json.decodeFromString<Map<String, AlarmStateEntry>>(raw).mapKeys {
+                    it.key.toLongOrNull() ?: -1L
+                }.filterKeys { it >= 0L }
+            }.getOrElse { emptyMap() }
+        }
+
     companion object {
+        /**
+         * 闹钟状态表用的 Json。
+         *
+         * ⚠️ **没开 `coerceInputValues`**：未知枚举值会让**整张表** decode 失败 →
+         * `runCatching` → 空表 → 所有闹钟当作「没排过」全量重排。
+         * 所以闹钟状态里的字段**一律用 String / Long / 布尔**，别用 enum。
+         *
+         * 放在 companion 里是为了**能在 JVM 单测里用同一个实例验解码**。
+         */
+        internal val json = Json { ignoreUnknownKeys = true }
+
         /**
          * 闹钟状态表的版本。
          *

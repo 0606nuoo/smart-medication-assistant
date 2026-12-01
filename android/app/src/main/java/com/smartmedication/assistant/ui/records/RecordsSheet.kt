@@ -4,6 +4,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -23,11 +25,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.smartmedication.assistant.domain.model.RecordsGroup
+import com.smartmedication.assistant.ui.components.ErrorExit
 import com.smartmedication.assistant.ui.components.LoadErrorView
 import com.smartmedication.assistant.ui.components.LoadingView
+import com.smartmedication.assistant.ui.components.SmaButton
 import com.smartmedication.assistant.ui.components.SmaGroupCard
 import com.smartmedication.assistant.ui.components.SmaGroupRow
 import com.smartmedication.assistant.ui.components.SmaTextButton
@@ -39,7 +44,7 @@ import com.smartmedication.assistant.ui.theme.LocalSmaExtendedColors
 /**
  * 服药记录：**底部弹层**，不是一页。
  *
- * 入口是首页右上角那颗悬浮按钮。数据来自本地库——断网也能看历史。
+ * 入口是首页里独立一组的「服药记录」行。数据来自本地库——断网也能看历史。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -59,6 +64,8 @@ fun RecordsSheet(
             state = state,
             onSyncNow = onSyncNow,
             onRetry = viewModel::retry,
+            // 空态那颗「回到今天的计划」：关掉弹层，首页的今日列表就在下面。
+            onGoToToday = onDismiss,
         )
     }
 }
@@ -74,6 +81,8 @@ internal fun RecordsSheetContent(
     modifier: Modifier = Modifier,
     onSyncNow: () -> Unit = {},
     onRetry: () -> Unit = {},
+    /** 空态那颗「回到今天的计划」：关掉弹层，首页的今日列表就在下面。 */
+    onGoToToday: () -> Unit = {},
 ) {
     when (val current = state) {
         // 本地库还没读出来的时候**不能**显示「暂无记录」——
@@ -82,11 +91,11 @@ internal fun RecordsSheetContent(
 
         is UiState.Error -> LoadErrorView(
             message = current.message,
-            onRetry = onRetry,
+            exit = ErrorExit.Retry(onRetry),
             modifier = modifier.fillMaxWidth(),
         )
 
-        is UiState.Ready -> RecordList(current.data, modifier, onSyncNow)
+        is UiState.Ready -> RecordList(current.data, modifier, onSyncNow, onGoToToday)
     }
 }
 
@@ -95,6 +104,7 @@ private fun RecordList(
     groups: List<RecordsGroup>,
     modifier: Modifier = Modifier,
     onSyncNow: () -> Unit = {},
+    onGoToToday: () -> Unit = {},
 ) {
     Column(modifier = modifier.fillMaxWidth()) {
         // 标题：弹层也要说清楚自己是什么，老人不会凭空知道滑出来的是什么。
@@ -123,6 +133,20 @@ private fun RecordList(
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                Spacer(Modifier.height(Dimens.SpaceSm))
+                // ⚠️ **空态不能只有一句「暂无记录」**：
+                // 老人会以为"这个功能坏了"。说清记录是怎么来的，
+                // 再给一个**现在能做什么**的出口。
+                Text(
+                    recordsEmptySubtitle(),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                )
+                Spacer(Modifier.height(Dimens.SpaceMd))
+                SmaButton(onClick = onGoToToday) {
+                    Text(recordsEmptyAction())
+                }
             }
         } else {
             LazyColumn(

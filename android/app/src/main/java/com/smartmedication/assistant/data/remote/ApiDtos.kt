@@ -41,6 +41,30 @@ data class PlanDto(
     val time: String,
     val medicines: List<MedicineDto>? = null,
     val status: String? = null,
+    /** 重复规则；`/plans/today` 的 `next_plan` 带它。老后端不带 → null（未知）。 */
+    val repeat: RepeatRuleDto? = null,
+)
+
+/**
+ * 重复规则（后端 `backend/main.py::RepeatIn`）。
+ *
+ * ⚠️ **外层的那个 `repeat` 字段要可空**：null = 后端压根没这个字段
+ * （用户升级了 App、后端还是旧版）= **未知**，不是「每天」。
+ * 把 null 当成「每天」去比 → 恒判漂移 → 每 60 秒推一次 PUT，
+ * 「待同步」计数永远不降（`appearance` 那个坑的同款）。
+ */
+@Serializable
+data class RepeatRuleDto(
+    /** `daily` / `weekly` / `interval`。 */
+    val type: String = "daily",
+    /** ISO 星期编号：1 = 周一 … 7 = 周日。**顺序无关**——后端去重并升序返回。 */
+    @SerialName("days_of_week") val daysOfWeek: List<Int> = emptyList(),
+    /** 每 N 天一次（`interval` 用，>= 2）。 */
+    @SerialName("interval_days") val intervalDays: Int = 1,
+    /** `yyyy-MM-dd`；null = 没有下限。 */
+    @SerialName("start_date") val startDate: String? = null,
+    /** `yyyy-MM-dd`；null = 没有上限。 */
+    @SerialName("end_date") val endDate: String? = null,
 )
 
 @Serializable
@@ -60,6 +84,14 @@ data class TodayPlanDto(
 
 @Serializable
 data class MedicationRecordDto(
+    /**
+     * 服务端的记录编号（**增量拉取的游标**）。
+     *
+     * ⚠️ **null = 老后端没有这个字段** = 不知道 → 客户端永久走全量拉取。
+     * 塌成 0 的话会以为"从 0 开始"→ 反而变成从头拉（其实无害），
+     * 但语义上 0 与 null 要分清：null = 不知道，0 = 真的从 0 开始。
+     */
+    @SerialName("record_id") val recordId: Long? = null,
     /** `HH:mm` */
     val time: String,
     /** 计划名称快照，可能为 null（计划已删）。 */
@@ -97,14 +129,6 @@ data class MedicineCreateDto(
 )
 
 @Serializable
-data class PlanCreateDto(
-    val title: String,
-    /** `HH:mm`，必须补零 */
-    val time: String,
-    val medicines: List<MedicineCreateDto>,
-)
-
-@Serializable
 data class ConfirmRecordDto(
     @SerialName("plan_id") val planId: Int,
     /**
@@ -118,13 +142,6 @@ data class ConfirmRecordDto(
     val verified: Boolean = false,
 )
 
-@Serializable
-data class SnoozeRecordDto(
-    @SerialName("plan_id") val planId: Int,
-    /** 必须 > 0；不传时后端默认 10 分钟。 */
-    @SerialName("delay_minutes") val delayMinutes: Int = 10,
-)
-
 // ---------- 写路径的响应体 ----------
 
 @Serializable
@@ -132,6 +149,35 @@ data class PlanSummaryDto(
     @SerialName("plan_id") val planId: Int,
     val title: String,
     val time: String,
+    /**
+     * 重复规则。
+     *
+     * **远端快照以这里为准**：快照是「列表 + 详情」合并出来的，详情可能取不到
+     * （404 或网络抖动）——重复规则只挂在详情上 → 快照里没有 → 每轮同步
+     * 都判成漂移。
+     *
+     * 可空是为了区分「后端没有这个字段」（老后端 = 未知）与「后端说是每天」。
+     */
+    val repeat: RepeatRuleDto? = null,
+    /**
+     * 药物明细（`GET /plans?include=medicines` 时才有）。
+     *
+     * ⚠️ **null 与空数组是两件事**：
+     * - `null` = 老后端压根没这个字段 → 客户端要**降级**去逐条拉详情；
+     * - 空数组 = 后端说"这条计划没有药物"。
+     *
+     * 塌成空数组的话，老后端会被误判成"没有药物" → 药物全丢。
+     */
+    val medicines: List<MedicineDto>? = null,
+    /**
+     * 远端这条计划的版本号（**乐观并发护栏**）。
+     *
+     * ⚠️ **null = 老后端没有这个字段** = 不知道 → 不做版本判断，
+     * 行为与今天完全一样。
+     */
+    val version: Int? = null,
+    /** 最后修改时刻（UTC ISO-8601）。给人看的，客户端不用它做判断。 */
+    val updatedAt: String? = null,
 )
 
 @Serializable
@@ -140,11 +186,42 @@ data class PlanDetailDto(
     val title: String,
     val time: String,
     val medicines: List<MedicineDto>,
+    val repeat: RepeatRuleDto? = null,
+    /** 版本号（乐观并发护栏）；null = 老后端没有这个字段。 */
+    val version: Int? = null,
+    /** 最后修改时刻（UTC ISO-8601）。 */
+    val updatedAt: String? = null,
+)
+
+/**
+ * 一页服药记录。
+ *
+ * @param hasRecordId 响应里有没有 `record_id`（老后端没有 → 永久走全量）。
+ * @param maxRecordId 本页最大的 `record_id`（下一轮的增量游标）。
+ */
+data class RecordsPage(
+    val groups: List<RecordsGroupDto>,
+    val hasRecordId: Boolean,
+    val maxRecordId: Long,
 )
 
 @Serializable
 data class PlanIdDto(
     @SerialName("plan_id") val planId: Int,
+)
+
+/**
+ * `PUT /plans/{id}` 的返回。
+ *
+ * ⚠️ **带版本号**：客户端要靠它更新本地记的「远端版本」，
+ * 下一轮才知道远端有没有比自己新。
+ */
+@Serializable
+data class PlanUpdateResultDto(
+    @SerialName("plan_id") val planId: Int,
+    /** 改完之后的版本号；null = 老后端没有这个字段。 */
+    val version: Int? = null,
+    @SerialName("updated_at") val updatedAt: String? = null,
 )
 
 @Serializable

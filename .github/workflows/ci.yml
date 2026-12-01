@@ -1,0 +1,121 @@
+name: CI
+
+# 推上去就跑：后端契约测试 + 客户端 JVM 单测与构建。
+# 仪器测试（app/src/androidTest/）不在这里——要模拟器，慢且容易抖，
+# 它单独放在 .github/workflows/instrumented.yml。
+on:
+  push:
+    branches:
+      - main
+      - dev
+  pull_request:
+
+# 这两个 job 只读代码、跑测试，不推送、不发 release。
+# **必须显式写死**：不写的话令牌权限取决于仓库设置，
+# 旧仓库默认可能是全仓库读写——而 job 里会跑 pip 装的第三方包、
+# gradle 拉的构建脚本，等于把写权限递给了它们。
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: 后端单测
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # action 全部钉到 commit SHA：标签（v7 / v6）是**可移动**的，
+      # 指向该大版本的最新发布——供应链意义上的固定必须用 SHA。
+      # SHA 后面跟注释标出是哪个版本，方便以后认得出、也方便 Dependabot 认。
+      #
+      # 挑的都是 **node24** 的大版本：node20 的大版本会被 GitHub 警告
+      # （"Node.js 20 is deprecated … forced to run on Node.js 24"），
+      # 将来还会彻底不能用。升级大版本时确认 `runs.using` 是 node24。
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # **不要**把令牌留在 .git/config 里：这个 job 之后不推送任何东西。
+          # 留着的话，job 里跑的任意第三方代码都能把它捡走。
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      # requirements.txt 不钉版本 → CI 装到的就是当下最新的 fastapi / pydantic，
+      # 跟开发者新装一份虚拟环境拿到的一样；上游一坏 CI 就红，不会等到发版才发现。
+      #
+      # ⚠️ 这是**有意的取舍**，不是漏了：改钉版本的代价是 CI 与本地装到不同版本
+      # （等于 CI 测的不是开发者跑的东西），或者手工维护一份升级清单。
+      # 真正的供应链风险在 action（那些代码会拿到令牌），已经用 SHA 钉死了；
+      # 这里的依赖即便被攻破，令牌也只有 contents: read 且不落盘。
+      # python-multipart 在里面（硬依赖），所以 multipart 那批用例会真跑，不会静默跳过。
+      - run: python -m pip install -r backend/requirements.txt
+      # 必须在仓库根目录跑：测试 import 的是 ai.* 与 backend.*，
+      # 仓库没有 pyproject.toml，靠 cwd 进 sys.path。PYTHONPATH: . 是保险。
+      - run: python -m unittest backend.tests.test_api backend.tests.test_ai backend.tests.test_repeat backend.tests.test_indexes -v
+        env:
+          PYTHONPATH: .
+
+  android:
+    name: 客户端 JVM 单测 + 构建
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # JDK 17：kotlin.jvmToolchain(17) 与 compileOptions 都是 VERSION_17。
+      # v6 是 node24 的大版本（v4/v5 走 node20，GitHub 会警告并强制改跑 node24）。
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      # ubuntu-latest runner **自带** Android SDK，而且**我们要的东西全都在**：
+      # cmdline-tools 12.0、platforms;android-37.0、build-tools 36.0.0/37.0.0、
+      # platform-tools 37.0.3（见 actions/runner-images 的镜像清单），
+      # ANDROID_HOME=/usr/local/lib/android/sdk，镜像也**已经接受过 SDK 许可**。
+      # 所以**不需要装任何东西**。
+      #
+      # ⚠️ 别用 `android-actions/setup-android@v3`：它默认会装 `tools` 包，
+      # 而那个包已从 Google 的 SDK 仓库下架 →
+      # "Warning: Failed to find package 'tools'" → 整个 job 直接挂掉。
+      # ⚠️ 也**别直接调 sdkmanager**：runner 镜像里它**不在 PATH 上**
+      # （2026-11-28 首跑就是这么挂的：exit 127, sdkmanager: command not found）。
+      #
+      # 这里的写法是「指到镜像自带的 SDK；万一镜像更新后少了平台，才用镜像里的
+      # cmdline-tools 补装」——两种情况都覆盖，且缺件时报错报得清楚。
+      - name: 准备 Android SDK
+        run: |
+          set -euo pipefail
+          SDK=/usr/local/lib/android/sdk
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          # local.properties 是 gitignore 的，CI 里现写一份（AGP 也认 sdk.dir）。
+          echo "sdk.dir=$SDK" >> android/local.properties
+          if [ ! -d "$SDK/platforms/android-37.0" ]; then
+            # `|| true` 是必须的：glob 无匹配时 ls 返回非零，pipefail 会把它
+            # 带出管道 → 赋值语句返回非零 → set -e 直接终止脚本，
+            # 于是「缺平台时补装」这条兜底路径反而会先崩掉。
+            SDKMANAGER="$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1 || true)"
+            if [ -z "$SDKMANAGER" ]; then
+              echo "runner 上既没有 platforms;android-37.0，也没有 sdkmanager" >&2
+              exit 1
+            fi
+            yes | "$SDKMANAGER" --licenses > /dev/null || true
+            "$SDKMANAGER" "platforms;android-37.0" "build-tools;36.0.0" "platform-tools"
+          fi
+          ls "$SDK/platforms" "$SDK/build-tools"
+      # Kotlin 编译器的执行策略是机器级配置（不进仓库），CI 里写进 ~/.gradle。
+      - name: 让 Kotlin 编译器在 Gradle 进程内运行
+        run: echo "kotlin.compiler.execution.strategy=in-process" >> ~/.gradle/gradle.properties
+      # sdk.dir 已在上面「准备 Android SDK」那步写进 android/local.properties
+      # （那文件是 gitignore 的），ANDROID_HOME 也已指到同一个 SDK。
+      # android.suppressUnsupportedCompileSdk=37.0 已在 android/gradle.properties 里，CI 不用管。
+      # ⚠️ **release 也要构建**：R8（代码混淆 + 资源裁剪）**只在 release 生效**，
+      # debug 构建测不出「混淆后还能不能用」。
+      # 2026-12-01 实测：开 R8 后 release 包从 14.2MB 降到 2.26MB。
+      #
+      # 这一步的作用是**提前发现 keep 规则的问题**：
+      # 少 keep 一个类，运行时才崩（NoClassDefFoundError），CI 这里只能报出来。
+      - run: ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
+        working-directory: android

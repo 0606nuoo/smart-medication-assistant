@@ -4,14 +4,13 @@ import android.net.Uri
 import androidx.annotation.VisibleForTesting
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.smartmedication.assistant.alarm.PlanSnapshot
 import com.smartmedication.assistant.data.media.CompressedImage
 import com.smartmedication.assistant.data.media.ImageCompressor
 import com.smartmedication.assistant.data.media.MedicinePhotoStore
 import com.smartmedication.assistant.data.media.PhotoBytesReader
 import com.smartmedication.assistant.data.remote.ApiException
+import com.smartmedication.assistant.data.remote.ERROR_CODE_NAME_MISMATCH
 import com.smartmedication.assistant.data.repo.VerifyRepository
-import com.smartmedication.assistant.data.repo.toAlarmSnapshot
 import com.smartmedication.assistant.domain.model.LocalPlan
 import com.smartmedication.assistant.domain.model.VerifyResult
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -40,29 +39,36 @@ sealed interface VerifyPhase {
     /** 有结果了。 */
     data class Done(val result: VerifyResult) : VerifyPhase
 
-    /** 失败：网络、没配 AI、图片太大、识别失败……用后端给的原文。 */
-    data class Failed(val message: String) : VerifyPhase
+    /**
+     * 失败：网络、没配 AI、图片太大、识别失败……用后端给的原文。
+     *
+     * [retryable] = **拿同一张照片重传有没有可能成功**。
+     * 网络抖一下、图片太大 → 有（照片还在，重传就行）；
+     * **药名对不上 → 没有**（同一张照片重传一万次也过不了，
+     * 那时该给的是「重新拍照」）。
+     */
+    data class Failed(val message: String, val retryable: Boolean = true) : VerifyPhase
 }
 
 /**
- * 「完成服用」要做的三件事。
+ * 「完成服用」要做的事——**一个**方法，顺序在里面定死。
  *
- * 抽成接口是为了能在 JVM 单测里换掉——真的那两个（记录仓库与闹钟调度器）
+ * 抽成接口是为了能在 JVM 单测里换掉——真的那个（记录仓库、闹钟调度器、通知）
  * 底下都要 Android Context，单测里起不来。
  *
- * ⚠️ **三件事必须一起做**：写记录、撤稍后提醒、标记今天已处理。
- * 漏了第三件 → 今天的这一顿没被标记处理 → **闹钟明天再响**，
+ * ⚠️ **顺序不能乱**：写记录 → 撤通知 → 撤稍后提醒 → 标记今天已处理。
+ * 顺序由 [com.smartmedication.assistant.data.repo.confirmDose] 统一执行，
+ * 提醒页的「已服用」与核对页的「完成服用」走的是同一套——
+ * 漏了标记已处理 → 今天的这一顿没被标记处理 → **闹钟明天再响**，
  * 已经吃过的药还会再提醒一遍。
  */
 interface MedicationCompleter {
-    /** 写服药记录。[verified] 如实记：核对过就是 true，走了例外入口就是 false。 */
-    suspend fun confirm(plan: LocalPlan, verified: Boolean)
-
-    /** 撤掉稍后提醒的闹钟。 */
-    fun cancelSnooze(planLocalId: Long)
-
-    /** 标记今天这一顿已处理（每日闹钟挪到明天）。 */
-    suspend fun markHandledToday(plan: PlanSnapshot)
+    /**
+     * 写服药记录 + 收尾。
+     *
+     * [verified] **如实记**：核对过就是 true，走了例外入口就是 false。
+     */
+    suspend fun confirmTaken(plan: LocalPlan, verified: Boolean)
 }
 
 /**
@@ -83,7 +89,7 @@ class VerifyImageViewModel(
     private val planProvider: suspend (Long) -> LocalPlan?,
     private val verifyRepository: VerifyRepository,
     private val photoReader: PhotoBytesReader,
-    /** 写记录 + 收尾闹钟。 */
+    /** 写记录 + 收尾（撤通知、撤稍后提醒、标记今天已处理）。 */
     private val completer: MedicationCompleter,
     /** 参考照片的文件仓库（只在本机）。 */
     private val photoStore: MedicinePhotoStore,
@@ -93,7 +99,7 @@ class VerifyImageViewModel(
      * ⚠️ **这是测试缝**：JVM 单测里 `android.graphics` 是桩，
      * 压图会抛 "not mocked"——断网链路根本走不到「上传」那一步，
      * 测的就不是断网而是桩了。测试注入一个「原样透传」的压缩器，
-     * 链路其余部分（上传、失败收敛、例外入口、收尾三步）**全都是真的**。
+     * 链路其余部分（上传、失败收敛、例外入口、收尾四步）**全都是真的**。
      */
     private val photoCompressor: suspend (ByteArray) -> CompressedImage =
         { bytes -> ImageCompressor.compress(bytes) },
@@ -121,6 +127,20 @@ class VerifyImageViewModel(
     /** 已拍的照片字节。失败时留着——不该为了网络抖一下就重拍。 */
     private val _preview = MutableStateFlow<ByteArray?>(null)
     val preview: StateFlow<ByteArray?> = _preview.asStateFlow()
+
+    /**
+     * 上一张照片的**压缩结果**。
+     *
+     * ⚠️ **重试时直接复用**：压一张 12MP 照片要 0.3–1 秒 CPU + 约 17MB 内存峰值。
+     * 网络抖一下老人点「重试」，照片**根本没变**——重新压一遍压出来的字节
+     * 必然一模一样，纯属白等。
+     *
+     * 建计划那条链路早就这么做了（`PlanFormViewModel` 的 `lastCompressed`），
+     * 核对这条链路漏了。补上。
+     *
+     * 换照片时（[reset]）要清掉——不然会拿上一张的压缩结果去核对新照片。
+     */
+    private var lastCompressed: CompressedImage? = null
 
     /** 正在识别。 */
     val busy: StateFlow<Boolean> = _phase
@@ -178,6 +198,8 @@ class VerifyImageViewModel(
     private suspend fun processPhotoBytes(bytes: ByteArray) {
         // 照片先留着：后面失败时还能重传，不用重拍。
         _preview.value = bytes
+        // 换了一张照片 → 上一张的压缩结果作废。
+        lastCompressed = null
         verify(bytes)
     }
 
@@ -216,6 +238,8 @@ class VerifyImageViewModel(
     /** 重新拍照：清掉照片回到"还没拍照"。 */
     fun reset() {
         _preview.value = null
+        // 换照片了 → 上一张的压缩结果作废。
+        lastCompressed = null
         _phase.value = VerifyPhase.Idle
     }
 
@@ -223,6 +247,9 @@ class VerifyImageViewModel(
      * 压缩 + 上传 + 识别。
      *
      * 压缩在 [ImageCompressor] 内部已经切到 IO 线程了，这里不重复切。
+     *
+     * ⚠️ **压缩结果会被缓存**（[lastCompressed]）：重试时照片没变，
+     * 重新压一遍压出来的字节必然一模一样——白等 0.3–1 秒 CPU 与 17MB 内存峰值。
      */
     private suspend fun verify(bytes: ByteArray) {
         val plan = _plan.value
@@ -231,13 +258,36 @@ class VerifyImageViewModel(
             return
         }
         _phase.value = try {
-            val compressed = photoCompressor(bytes)
+            // ⚠️ **缓存命中就别再压**：照片没变，压出来必然一样。
+            val compressed = lastCompressed ?: photoCompressor(bytes).also {
+                lastCompressed = it
+            }
             VerifyPhase.Done(verifyRepository.verify(plan, compressed, loadReferences(plan)))
         } catch (e: ApiException) {
             // 失败提示用后端返回的中文原文，不要自己编。
-            VerifyPhase.Failed(e.message)
+            // ⚠️ **药名对不上时不可重试**：同一张照片重传永远过不了，
+            // 那时该给「重新拍照」。后端用 error_code 告诉我们是哪一种。
+            VerifyPhase.Failed(
+                message = e.message,
+                retryable = e.errorCode != ERROR_CODE_NAME_MISMATCH,
+            )
         } catch (e: Exception) {
-            VerifyPhase.Failed(e.message ?: "识别失败，请稍后重试")
+            // ⚠️ **固定的中文文案**：异常原文可能是本地库 JSON 的一角
+            // （那是**健康数据**：吃的是什么药）。写日志也一样不行——
+            // 排查用得上的是**异常类型**，不是消息本身。
+            //
+            // ⚠️ 上面的 `ApiException` 分支**保留后端原文**：那是后端给老人的
+            // 中文业务失败（「药名对不上」之类），不是异常原文。
+            //
+            // `android.util.Log` 在 JVM 单测里会抛"未 mock"，
+            // 所以包一层——日志失败不该把核对失败也带崩。
+            runCatching {
+                android.util.Log.w(
+                    "VerifyImageViewModel",
+                    "拍照核对失败：${e::class.java.simpleName}",
+                )
+            }
+            VerifyPhase.Failed("识别失败，请稍后重试")
         }
     }
 
@@ -265,7 +315,13 @@ class VerifyImageViewModel(
      * 判断依据：结果存在、判定一致、且不需要人工确认。
      */
     suspend fun confirmTaken() {
-        val plan = _plan.value ?: return
+        val plan = _plan.value
+        if (plan == null) {
+            // ⚠️ **不能静默**：静默的话老人点了那颗按钮，界面毫无反应，
+            // 他不知道刚才那一下到底算不算（这比明确失败难懂得多）。
+            _phase.value = VerifyPhase.Failed("还没加载好，请稍后再试")
+            return
+        }
         val current = _phase.value
         if (current !is VerifyPhase.Done) return
         if (!current.result.matched || current.result.needsManualConfirmation) return
@@ -279,25 +335,24 @@ class VerifyImageViewModel(
      * 但记录里要留痕：这一顿**没有照片佐证**。
      */
     suspend fun confirmWithoutVerify() {
-        val plan = _plan.value ?: return
+        val plan = _plan.value
+        if (plan == null) {
+            // ⚠️ **不能静默**（同上）：给一句明确的话，
+            // 而不是让老人对着一个毫无反应的界面发呆。
+            _phase.value = VerifyPhase.Failed("还没加载好，请稍后再试")
+            return
+        }
         finish(plan, verified = false)
     }
 
     /**
      * 写记录 + 收尾。
      *
-     * ⚠️ **三件事必须一起做**（原来它们在提醒页的「已服用」里）：
-     * 1. 写服药记录（`verified` 如实记）；
-     * 2. 撤掉稍后提醒的闹钟；
-     * 3. 标记今天这一顿已处理（每日闹钟挪到明天）。
-     *
-     * **漏了第 3 步会导致今天的这一顿没被标记处理 → 闹钟明天再响**——
-     * 已经吃过的药还会再提醒一遍。
+     * 四步的顺序在 [com.smartmedication.assistant.data.repo.confirmDose] 里定死，
+     * 这里**只管调**——别在这儿自己拼顺序（提醒页的「已服用」也走那一个函数）。
      */
     private suspend fun finish(plan: LocalPlan, verified: Boolean) {
-        completer.confirm(plan, verified)
-        completer.cancelSnooze(plan.localId)
-        completer.markHandledToday(plan.toAlarmSnapshot())
+        completer.confirmTaken(plan, verified)
         _completed.value = true
     }
 }

@@ -1,12 +1,13 @@
 from fastapi import FastAPI, HTTPException, Request
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, model_validator
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.formparsers import MultiPartException
-from typing import List
+from dataclasses import dataclass
+from typing import List, Literal, Optional, Tuple
 from backend.database import get_connection, init_db
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from ai.compare import compare
 from ai.errors import AiRequestError, AiResponseError, AiUnavailableError
 from ai.recognizer import get_recognizer
@@ -82,6 +83,13 @@ MAX_REFERENCE_IMAGES = 10
 # 核对请求的总大小上限：多张照片一起来，比单图请求大得多。
 MAX_VERIFY_REQUEST_BYTES = 32_000_000
 
+# 业务失败的机器可读类别。
+# ⚠️ **药名对不上要给客户端一个信号**：那次的出路是「重新拍照」，
+# 而网络错误的出路是「重试」（拿同一张照片重传）。
+# 只给一句中文的话，客户端分不出两者，就会给错按钮 ——
+# 对着同一张错照片重传一万次，永远过不了。
+ERROR_CODE_NAME_MISMATCH = "drug_name_mismatch"
+
 
 class MedicineCreate(BaseModel):
     name: str
@@ -89,6 +97,73 @@ class MedicineCreate(BaseModel):
     note: str = ""
     # 外观描述（可选，可为空字符串）。散装药片读不出药名，只能靠它人工标注的外观对上。
     appearance: str = ""
+
+
+class RepeatIn(BaseModel):
+    """一条计划的重复规则。
+
+    三种类型：
+    - `daily`：每天都吃。
+    - `weekly`：每周指定的那几天（`days_of_week` 多选，ISO 编号 1=周一 … 7=周日）。
+    - `interval`：每 N 天吃一次（`interval_days >= 2`，`start_date` 是锚点，必填）。
+
+    校验放在这一层，不让非法值进库：`interval_days = 0` 会在取模时抛
+    `ZeroDivisionError` → 500，星期越界会让「今天要不要吃」永远判错。
+    """
+
+    type: Literal["daily", "weekly", "interval"] = "daily"
+    # 星期几，ISO 编号 1=周一 … 7=周日。**顺序无关**——读回来按升序去重。
+    days_of_week: List[int] = Field(default_factory=list)
+    # 每 N 天一次。1 表示「每天」，对 daily/weekly 没有意义，只作占位。
+    interval_days: int = Field(default=1, ge=1)
+    # 生效区间，YYYY-MM-DD。None = 没有上下限。
+    start_date: Optional[str] = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    end_date: Optional[str] = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+
+    @model_validator(mode="after")
+    def _check_repeat(self):
+        # 星期越界（0 或 8）会让「今天要不要吃」永远判错，直接拒掉。
+        for day in self.days_of_week:
+            if not 1 <= day <= 7:
+                raise ValueError("days_of_week 只能是 1..7（1=周一，7=周日）")
+
+        if self.type == "weekly" and not self.days_of_week:
+            raise ValueError("weekly 必须至少选择一个星期")
+
+        if self.type == "interval":
+            if self.interval_days < 2:
+                raise ValueError("interval 的 interval_days 必须 >= 2")
+            # 没有锚点就不知道相位，只能「宁可多提醒也不要漏」——但那等于退化成每天，
+            # 与调用方的意图不符，所以这里拒掉，让调用方明确给出锚点。
+            if not self.start_date:
+                raise ValueError("interval 必须给出 start_date 作为锚点")
+
+        # 日期不仅要格式对，还得是真实存在的日期（2026-02-30 不是日期）。
+        for value in (self.start_date, self.end_date):
+            if value is not None:
+                try:
+                    date.fromisoformat(value)
+                except ValueError:
+                    raise ValueError("start_date / end_date 必须是真实的日期")
+
+        if self.start_date and self.end_date and self.end_date < self.start_date:
+            raise ValueError("end_date 不能早于 start_date")
+
+        # 星期去重并按升序——「周一三五」和「三五周一」是同一条规则，
+        # 存成两种写法会让对账永远判成「远端漂移」。
+        self.days_of_week = sorted(set(self.days_of_week))
+
+        # 归一化：规则落库前就是**唯一形态**——与客户端 `RepeatRule.normalized()`
+        # 同一套（daily/weekly 的 interval_days 恒为 1、daily/interval 的
+        # days_of_week 恒空）。
+        # 不归一化的话，「唯一形态」只由客户端保证：第三个客户端（或哪天客户端
+        # 漏了归一化）就能把 `daily + interval_days=5` 存进库里，
+        # 与契约文档「其它类型恒为 1」矛盾。
+        if self.type in ("daily", "weekly"):
+            self.interval_days = 1
+        if self.type in ("daily", "interval"):
+            self.days_of_week = []
+        return self
 
 
 class PlanCreate(BaseModel):
@@ -100,6 +175,23 @@ class PlanCreate(BaseModel):
     # 这里再兜一道：非法格式直接 422，不让它进库。
     time: str = Field(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
     medicines: List[MedicineCreate]
+    # 重复规则。不传就是「每天都吃」——老客户端没有这个字段，语义不变。
+    # PUT 复用本模型，所以修改计划也能整体改重复规则。
+    repeat: RepeatIn = Field(default_factory=RepeatIn)
+
+
+class PlanUpdate(PlanCreate):
+    """`PUT /plans/{id}` 的请求体。
+
+    ⚠️ **多设备护栏**：`base_version` 是客户端**看到**的那个版本号。
+    给了它而服务端已经不是那个版本 → 业务失败
+    （`error_code = "version_conflict"`），**不覆盖**。
+
+    不给 → 与老客户端完全一样（最后写入者赢）。老客户端不懂这个字段，
+    它们的行为一个字都不变。
+    """
+
+    base_version: Optional[int] = None
 
 
 class ConfirmRecord(BaseModel):
@@ -130,13 +222,146 @@ class PlanJsonIn(BaseModel):
     medicines: List[PlanMedicineIn]
 
 
-def business_failure(message):
-    """业务失败的统一响应体。HTTP 仍是 200，与现有接口保持一致。"""
+@dataclass(frozen=True)
+class RepeatRule:
+    """一条计划的重复规则（日期已经是 `date` 对象）。
+
+    判定「某天要不要吃」只有 `doses_on` 这一个入口——
+    客户端照同一套语义实现，两边必须逐条一致。
+    """
+
+    type: str = "daily"
+    days_of_week: Tuple[int, ...] = ()
+    interval_days: int = 1
+    # None = 没有上下限。
+    start_date: Optional[date] = None
+    end_date: Optional[date] = None
+
+    @classmethod
+    def from_row(cls, row) -> "RepeatRule":
+        return cls(
+            type=row["repeat_type"] or "daily",
+            days_of_week=tuple(parse_days(row["repeat_days"])),
+            interval_days=row["repeat_interval_days"] or 1,
+            start_date=parse_iso_date(row["repeat_start_date"]),
+            end_date=parse_iso_date(row["repeat_end_date"]),
+        )
+
+
+def parse_iso_date(value):
+    """把 `YYYY-MM-DD` 解析成 date；空串或非法值返回 None（当作没有边界）。
+
+    库里的值都是写路径校验过的，解析失败只可能是外部改库——
+    那就当作没有边界：**宁可多提醒也不要漏**。
+    """
+    if not value:
+        return None
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def parse_days(value):
+    """把逗号分隔的星期串解成整数列表；空串返回空列表。"""
+    days = []
+    for part in (value or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            days.append(int(part))
+        except ValueError:
+            continue
+    return days
+
+
+def doses_on(rule: RepeatRule, day: date) -> bool:
+    """这一天这条计划要不要吃。
+
+    - 过了 `end_date` 就恒为 False（计划自动过期）。
+    - `weekly` 用 ISO 星期编号（1=周一 … 7=周日），跟 `date.isoweekday()` 一致。
+    - `interval` 按锚点算相位：`(day - start_date).days % interval_days == 0`。
+    - `interval` 没有锚点时兜底为 True——宁可多提醒也不要漏。
+    """
+    if rule.start_date is not None and day < rule.start_date:
+        return False
+    if rule.end_date is not None and day > rule.end_date:
+        return False
+    if rule.type == "weekly":
+        return day.isoweekday() in rule.days_of_week
+    if rule.type == "interval":
+        if rule.start_date is None:
+            return True
+        # 取模的除数兜底为 1：0 会在库里撞上坏数据，不能让它变成 500。
+        interval = rule.interval_days if rule.interval_days >= 1 else 1
+        return (day - rule.start_date).days % interval == 0
+    return True
+
+
+def repeat_columns(repeat: RepeatIn):
+    """把重复规则摊成 plans 表的 5 列。空串 = 没有上下限。"""
+    return (
+        repeat.type,
+        ",".join(str(day) for day in repeat.days_of_week),
+        repeat.interval_days,
+        repeat.start_date or "",
+        repeat.end_date or "",
+    )
+
+
+def repeat_payload(row) -> dict:
+    """计划行里的重复规则，转成响应里的 `repeat` 对象（永远存在）。"""
+    rule = RepeatRule.from_row(row)
     return {
+        "type": rule.type,
+        "days_of_week": list(rule.days_of_week),
+        "interval_days": rule.interval_days,
+        "start_date": rule.start_date.isoformat() if rule.start_date else None,
+        "end_date": rule.end_date.isoformat() if rule.end_date else None,
+    }
+
+
+def plan_version_fields(row):
+    """计划响应里的版本信息。
+
+    - `version`：每次修改 +1，客户端拿它做**乐观并发**（多设备护栏）。
+    - `updated_at`：最后修改时刻（UTC ISO-8601），给人和排查用。
+
+    ⚠️ **只是护栏，不是覆盖语义**：后端**不会**用版本号去覆盖内容
+    （那是服务端 LWW，会静默丢掉老人的编辑）。
+    """
+    return {
+        "version": row["version"] if "version" in row.keys() else 1,
+        "updated_at": row["updated_at"] if "updated_at" in row.keys() else "",
+    }
+
+
+def now_iso():
+    """当前时刻（UTC ISO-8601）。"""
+    return datetime.now().isoformat()
+
+
+def business_failure(message, error_code=None, data=None):
+    """业务失败的统一响应体。HTTP 仍是 200，与现有接口保持一致。
+
+    [error_code] 可选：给客户端一个**机器可读**的失败类别。
+    页面要按失败原因给不同的出路时用 —— 比如「药名对不上」要给
+    「重新拍照」，而网络错误要给「重试」（同一张照片重传）。
+    只给一句中文的话，客户端分不出这两者，
+    就会给错按钮（对着同一张错照片重传一万次）。
+
+    ⚠️ **没给就不出现这个字段**（不是给 null）：
+    契约里多一个恒为 null 的字段没意义，还会让客户端到处判空。
+    """
+    body = {
         "success": False,
         "message": message,
-        "data": None,
+        "data": data,
     }
+    if error_code is not None:
+        body["error_code"] = error_code
+    return body
 
 
 def load_plan_snapshot(plan_id):
@@ -196,13 +421,25 @@ def get_today_plans():
     now = datetime.now()
     today = now.strftime("%Y-%m-%d")
     current_time = now.strftime("%H:%M")
+    # 重复规则按「哪一天」判定，用 date 对象比字符串可靠。
+    today_date = now.date()
     conn = get_connection()
 
     try:
-        # 当前计划没有日期或星期字段，第一版把所有计划视为每天重复。
+        # ⚠️ **三次查询必须在同一个读事务里**。
+        # 计划、当天的记录、下一顿的药物明细——三样东西来自三个不同时刻的话，
+        # 并发写入可能插在中间：计划刚被改成「已完成」，状态却还是旧的 pending。
+        # 那个漂移会让客户端对账判成「远端变了」→ 多推一次 PUT。
+        #
+        # `BEGIN DEFERRED` 不立刻拿写锁，只是开一个读快照；
+        # 读事务在 commit/rollback 时结束。
+        conn.execute("BEGIN DEFERRED")
+
+        # 带上重复规则列，今天不该吃的计划在这里就被滤掉。
         plan_rows = conn.execute(
             """
-            SELECT plan_id, title, time
+            SELECT plan_id, title, time, repeat_type, repeat_days,
+                   repeat_interval_days, repeat_start_date, repeat_end_date
             FROM plans
             ORDER BY time, plan_id
             """
@@ -224,6 +461,11 @@ def get_today_plans():
         unfinished_plans = []
 
         for row in plan_rows:
+            # 今天不该吃的计划（周几没选上 / 还没到起始日 / 已经过期）整条不算。
+            # `plans[]`、`unfinished_plans`、`next_plan` 必须用同一份过滤后的列表——
+            # 否则 next_plan 会挑到一个非服药日的计划（「今天不用吃药，但界面说下一顿是它」）。
+            if not doses_on(RepeatRule.from_row(row), today_date):
+                continue
             status = statuses.get(row["plan_id"], "pending")
             plans.append({
                 "plan_id": row["plan_id"],
@@ -262,10 +504,17 @@ def get_today_plans():
                 "time": next_row["time"],
                 "medicines": [dict(row) for row in medicine_rows],
                 "status": statuses.get(next_row["plan_id"], "pending"),
+                "repeat": repeat_payload(next_row),
             }
     except sqlite3.Error:
         return business_failure("获取失败")
     finally:
+        # 读事务在这里结束。`conn.close()` 对未提交的事务会回滚——
+        # 读事务回滚没有副作用，但显式 commit 更清楚（也避免 SQLite 版本差异）。
+        try:
+            conn.commit()
+        except sqlite3.Error:
+            pass
         conn.close()
 
     return {
@@ -280,26 +529,82 @@ def get_today_plans():
 
 
 @app.get("/plans")
-def get_plans():
+def get_plans(include: str | None = None):
+    """`GET /plans` —— 计划列表。
+
+    `include=medicines` 时**顺带把药物明细带回来**（杀掉客户端的 N+1：
+    以前是「列表 + 每条计划一次详情」，5 台设备 × 10 条计划 = 65 次请求/轮）。
+
+    ⚠️ **不带参数 = 与老契约逐字段一致**（连 `medicines` 键都没有）：
+    老客户端不传这个参数，它不该收到不认识的东西。
+    """
     conn = get_connection()
 
     try:
-        rows = conn.execute(
-            """
-            SELECT plan_id, title, time
-            FROM plans
-            ORDER BY time
-            """
-        ).fetchall()
+        if include == "medicines":
+            # 一条 LEFT JOIN 取全部计划的药物——**不是**每条计划查一次：
+            # 那样只是把 N+1 从客户端搬到服务端。
+            rows = conn.execute(
+                """
+                SELECT p.plan_id, p.title, p.time, p.repeat_type, p.repeat_days,
+                       p.repeat_interval_days, p.repeat_start_date,
+                       p.repeat_end_date, p.version, p.updated_at,
+                       m.medicine_id AS medicine_id,
+                       m.name AS medicine_name,
+                       m.count AS medicine_count,
+                       m.note AS medicine_note,
+                       m.appearance AS medicine_appearance
+                FROM plans p
+                LEFT JOIN medicines m ON m.plan_id = p.plan_id
+                ORDER BY p.time, p.plan_id, m.medicine_id
+                """
+            ).fetchall()
 
-        plans = [
-            {
-                "plan_id": row["plan_id"],
-                "title": row["title"],
-                "time": row["time"],
-            }
-            for row in rows
-        ]
+            plans = []
+            for row in rows:
+                # 同一条计划的多行（每味药一行）合成一项。
+                if not plans or plans[-1]["plan_id"] != row["plan_id"]:
+                    plans.append({
+                        "plan_id": row["plan_id"],
+                        "title": row["title"],
+                        "time": row["time"],
+                        # 重复规则必须出现在列表里：客户端的远端快照是列表 + 详情
+                        # 合并出来的，详情可能取不到（404）。只有详情上有的话，
+                        # 客户端拿到的就是空的。
+                        "repeat": repeat_payload(row),
+                        **plan_version_fields(row),
+                        "medicines": [],
+                    })
+                if row["medicine_id"] is not None:
+                    plans[-1]["medicines"].append({
+                        "medicine_id": row["medicine_id"],
+                        "name": row["medicine_name"],
+                        "count": row["medicine_count"],
+                        "note": row["medicine_note"],
+                        "appearance": row["medicine_appearance"],
+                    })
+        else:
+            rows = conn.execute(
+                """
+                SELECT plan_id, title, time, repeat_type, repeat_days,
+                       repeat_interval_days, repeat_start_date, repeat_end_date,
+                       version, updated_at
+                FROM plans
+                ORDER BY time
+                """
+            ).fetchall()
+
+            plans = [
+                {
+                    "plan_id": row["plan_id"],
+                    "title": row["title"],
+                    "time": row["time"],
+                    "repeat": repeat_payload(row),
+                    # 版本号：客户端用它做乐观并发（多设备护栏）。
+                    **plan_version_fields(row),
+                }
+                for row in rows
+            ]
     except sqlite3.Error:
         return business_failure("获取失败")
     finally:
@@ -318,7 +623,12 @@ def get_plan(plan_id: int):
 
     try:
         plan = conn.execute(
-            "SELECT plan_id, title, time FROM plans WHERE plan_id = ?",
+            """
+            SELECT plan_id, title, time, repeat_type, repeat_days,
+                   repeat_interval_days, repeat_start_date, repeat_end_date,
+                   version, updated_at
+            FROM plans WHERE plan_id = ?
+            """,
             (plan_id,),
         ).fetchone()
         if plan is None:
@@ -350,6 +660,8 @@ def get_plan(plan_id: int):
             "title": plan["title"],
             "time": plan["time"],
             "medicines": [dict(row) for row in medicines],
+            "repeat": repeat_payload(plan),
+            **plan_version_fields(plan),
         },
     }
 
@@ -361,10 +673,13 @@ def create_plan(plan: PlanCreate):
     try:
         cursor = conn.execute(
             """
-            INSERT INTO plans (title, time)
-            VALUES (?, ?)
+            INSERT INTO plans (
+                title, time, repeat_type, repeat_days, repeat_interval_days,
+                repeat_start_date, repeat_end_date, version, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
             """,
-            (plan.title, plan.time),
+            (plan.title, plan.time) + repeat_columns(plan.repeat) + (now_iso(),),
         )
 
         plan_id = cursor.lastrowid
@@ -401,20 +716,56 @@ def create_plan(plan: PlanCreate):
         "success": True,
         "message": "服药计划创建成功",
         "data": {
-            "plan_id": plan_id
+            "plan_id": plan_id,
+            "version": 1,
         }
     }
 
+
 @app.put("/plans/{plan_id}")
-def update_plan(plan_id: int, plan: PlanCreate):
+def update_plan(plan_id: int, plan: PlanUpdate):
     conn = get_connection()
 
     try:
         # 计划字段和药物列表一起提交，任何一步失败都回滚。
         conn.execute("BEGIN IMMEDIATE")
+
+        # ⚠️ **乐观并发护栏**：客户端说它看到的是第 N 版，
+        # 而库里已经是第 M 版（M > N）→ 别的设备在这中间改过。
+        # 这时**不覆盖**：把当前的版本号告诉客户端，让它自己决定。
+        # 不给 base_version → 与老客户端完全一样（最后写入者赢）。
+        if plan.base_version is not None:
+            current = conn.execute(
+                "SELECT version, updated_at FROM plans WHERE plan_id = ?",
+                (plan_id,),
+            ).fetchone()
+            if current is None:
+                return {
+                    "success": False,
+                    "message": "服药计划不存在",
+                    "data": None,
+                }
+            if current["version"] != plan.base_version:
+                conn.rollback()
+                return business_failure(
+                    "计划已在其他设备上修改",
+                    error_code="version_conflict",
+                    data={
+                        "version": current["version"],
+                        "updated_at": current["updated_at"],
+                    },
+                )
+
         cursor = conn.execute(
-            "UPDATE plans SET title = ?, time = ? WHERE plan_id = ?",
-            (plan.title, plan.time, plan_id),
+            """
+            UPDATE plans
+            SET title = ?, time = ?, repeat_type = ?, repeat_days = ?,
+                repeat_interval_days = ?, repeat_start_date = ?, repeat_end_date = ?,
+                version = version + 1, updated_at = ?
+            WHERE plan_id = ?
+            """,
+            (plan.title, plan.time) + repeat_columns(plan.repeat)
+            + (now_iso(), plan_id),
         )
         if cursor.rowcount == 0:
             return {
@@ -445,10 +796,26 @@ def update_plan(plan_id: int, plan: PlanCreate):
     finally:
         conn.close()
 
+    # 改完的版本号 = 原来的 +1。
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT version, updated_at FROM plans WHERE plan_id = ?",
+            (plan_id,),
+        ).fetchone()
+    except sqlite3.Error:
+        row = None
+    finally:
+        conn.close()
+
     return {
         "success": True,
         "message": "服药计划修改成功",
-        "data": {"plan_id": plan_id},
+        "data": {
+            "plan_id": plan_id,
+            "version": row["version"] if row is not None else None,
+            "updated_at": row["updated_at"] if row is not None else None,
+        },
     }
 
 
@@ -643,28 +1010,55 @@ def snooze_record(record: SnoozeRecord):
 
 
 @app.get("/records")
-def get_records():
+def get_records(since_record_id: int | None = None, limit: int | None = None):
+    """`GET /records` —— 服药记录。
+
+    可选查询参数：
+
+    - `since_record_id`：只返回 `record_id` 比它大的记录（增量拉取）。
+    - `limit`：本次最多返回多少条记录。
+
+    ⚠️ **LIMIT 必须按 `record_id` 取，不能按日期取**：
+    按日期排序再 LIMIT 会**跳过**中间的记录——游标一前进，
+    那些记录就永远漏了（老人再也看不到那几天的记录）。
+
+    每条记录都带 `record_id`：客户端拿它当增量游标。
+    """
     conn = get_connection()
 
     try:
-        rows = conn.execute(
-            """
-            SELECT scheduled_date, scheduled_time, plan_title, status, verified
-            FROM records
-            ORDER BY scheduled_date DESC, scheduled_time, record_id
-            """
-        ).fetchall()
+        sql = (
+            "SELECT record_id, scheduled_date, scheduled_time, plan_title, "
+            "status, verified FROM records"
+        )
+        params = []
+        if since_record_id is not None:
+            sql += " WHERE record_id > ?"
+            params.append(since_record_id)
+        # ⚠️ **按 record_id 排序**：增量拉取要的是"接着上次那批往后取"，
+        # 日期排序会把新记录打散，游标就没法用了。
+        sql += " ORDER BY record_id"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
+        rows = conn.execute(sql, params).fetchall()
     except sqlite3.Error:
         return business_failure("获取失败")
     finally:
         conn.close()
 
-    # 日期倒序，每天的记录按计划时间正序，保持接口文档的分组格式。
+    # 输出仍然是「日期倒序，每天的记录按计划时间正序」（老契约不变）：
+    # 先按 (时刻, id) 正序排，再按日期倒序排（排序是稳定的，
+    # 所以同一日期内仍保持时刻正序）。
+    rows = sorted(rows, key=lambda row: (row["scheduled_time"], row["record_id"]))
+    rows = sorted(rows, key=lambda row: row["scheduled_date"], reverse=True)
+
     records = []
     for row in rows:
         if not records or records[-1]["date"] != row["scheduled_date"]:
             records.append({"date": row["scheduled_date"], "records": []})
         records[-1]["records"].append({
+            "record_id": row["record_id"],
             "time": row["scheduled_time"],
             "title": row["plan_title"],
             "status": row["status"],
@@ -903,6 +1297,11 @@ async def verify_image(request: Request):
         return business_failure("识别结果无法解析，请重新拍照")
 
     outcome = compare(plan, judgement)
+    if outcome.fatal_error is not None:
+        # 药名前提失败是硬错误：不是「说不准」，也不是数量差异。
+        # ⚠️ **带上 error_code**：客户端要靠它区分「重新拍照」与「同图重试」——
+        # 药名对不上重传同一张照片，永远过不了。
+        return business_failure(outcome.fatal_error, error_code=ERROR_CODE_NAME_MISMATCH)
 
     return {
         "success": True,

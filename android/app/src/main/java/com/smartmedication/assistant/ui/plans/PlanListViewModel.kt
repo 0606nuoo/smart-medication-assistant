@@ -2,7 +2,7 @@ package com.smartmedication.assistant.ui.plans
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.smartmedication.assistant.data.repo.PlanRepository
+import com.smartmedication.assistant.data.repo.PlanListSource
 import com.smartmedication.assistant.domain.model.LocalPlan
 import com.smartmedication.assistant.ui.components.UiState
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -23,7 +23,7 @@ import kotlinx.coroutines.launch
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class PlanListViewModel(
-    private val repository: PlanRepository,
+    private val repository: PlanListSource,
 ) : ViewModel() {
 
     /**
@@ -47,7 +47,19 @@ class PlanListViewModel(
             repository.plans()
                 .map<List<LocalPlan>, UiState<List<LocalPlan>>> { UiState.Ready(it) }
                 .catch { throwable ->
-                    emit(UiState.Error(throwable.message ?: "读取服药计划失败"))
+                    // ⚠️ **固定的中文文案**：异常原文可能是本地库 JSON 的一角
+                    // （那是**健康数据**：吃的是什么药）。写日志也一样不行——
+                    // 排查用得上的是**异常类型**，不是消息本身。
+                    //
+                    // `android.util.Log` 在 JVM 单测里会抛"未 mock"，
+                    // 所以包一层——日志失败不该把读盘失败也带崩。
+                    runCatching {
+                        android.util.Log.w(
+                            "PlanListViewModel",
+                            "读取服药计划失败：${throwable::class.java.simpleName}",
+                        )
+                    }
+                    emit(UiState.Error("读取服药计划失败"))
                 }
         }
         .stateIn(
@@ -72,7 +84,16 @@ class PlanListViewModel(
     fun delete(planLocalId: Long) {
         viewModelScope.launch {
             runCatching { repository.deletePlan(planLocalId) }
-                .onFailure { _message.value = it.message ?: "删除失败，请稍后重试" }
+                // ⚠️ **固定的中文文案**：异常原文可能带本地库内容（健康数据）。
+                .onFailure {
+                    runCatching {
+                        android.util.Log.w(
+                            "PlanListViewModel",
+                            "删除服药计划失败：${it::class.java.simpleName}",
+                        )
+                    }
+                    _message.value = "删除失败，请稍后重试"
+                }
                 .onSuccess { _message.value = "已删除服药计划" }
         }
     }

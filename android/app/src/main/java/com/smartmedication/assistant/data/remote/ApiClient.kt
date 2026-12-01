@@ -5,6 +5,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -43,8 +44,8 @@ import java.util.logging.Logger
  * 3. 再解业务信封，`success != true` → 失败（后端 `message` 原样带出）。
  * 4. 最后解析 payload；字段缺失或类型漂移 → 收敛成"数据格式不正确"。
  *
- * 这套顺序与 Flutter 版（`legacy/flutter-app/lib/data/api_client.dart`）逐条对应，
- * 那边的注释解释了每一步的坑。
+ * 这套顺序逐条对应 Flutter 时代的客户端，那边的注释解释了每一步的坑；
+ * Flutter 工程已随仓库整理移除，顺序本身照旧保留——**不能改**。
  */
 class ApiClient(
     private val httpClient: OkHttpClient = defaultHttpClient(),
@@ -69,6 +70,7 @@ class ApiClient(
      */
     private val verifyClient: OkHttpClient by lazy {
         httpClient.newBuilder()
+            .connectTimeout(DEFAULT_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .callTimeout(VERIFY_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .readTimeout(VERIFY_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .writeTimeout(VERIFY_WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
@@ -77,21 +79,64 @@ class ApiClient(
 
     // ---------- 读 ----------
 
-    /** `GET /plans/today` */
+    /**
+     * `GET /plans/today`
+     *
+     * **契约完整性保留，生产不用**：本地优先之后首页读的是**本机库**
+     * （「下一顿」由客户端自己算），这个端点只剩契约覆盖的意义——
+     * 它是失败路径（charset 欺骗、超时、畸形 payload、业务失败没 message
+     * 的兜底文案、body 是 JSON 但不是对象）唯一的覆盖点，删了就丢覆盖。
+     */
     suspend fun fetchTodayPlan(): TodayPlanDto =
         envelopeData("GET", "/plans/today", FORMAT_ERROR_TODAY) { element ->
             json.decodeFromJsonElement<TodayPlanDto>(element)
         }
 
     /** `GET /records` */
-    suspend fun fetchRecords(): List<RecordsGroupDto> =
-        envelopeData("GET", "/records", FORMAT_ERROR_RECORDS) { element ->
+    /**
+     * `GET /records` —— 服药记录。
+     *
+     * @param sinceRecordId 只拉比它新的（增量）；null = 全量。
+     * @param limit 本次最多拉多少条（**按 `record_id` 取**，不跳记录）。
+     */
+    suspend fun fetchRecords(
+        sinceRecordId: Long? = null,
+        limit: Int? = null,
+    ): RecordsPage {
+        val query = buildList {
+            if (sinceRecordId != null) add("since_record_id=$sinceRecordId")
+            if (limit != null) add("limit=$limit")
+        }.joinToString("&")
+        val path = if (query.isEmpty()) "/records" else "/records?$query"
+        val groups = envelopeData("GET", path, FORMAT_ERROR_RECORDS) { element ->
             json.decodeFromJsonElement<List<RecordsGroupDto>>(element)
         }
+        // ⚠️ **老后端没有 record_id** → 响应里一条都没有 →
+        // `hasRecordId = false` → 客户端永久走全量（不能拿 0 当游标）。
+        val ids = groups.flatMap { group -> group.records.mapNotNull { it.recordId } }
+        return RecordsPage(
+            groups = groups,
+            hasRecordId = ids.isNotEmpty(),
+            maxRecordId = ids.maxOrNull() ?: 0L,
+        )
+    }
 
     /** `GET /plans` */
-    suspend fun fetchPlans(): List<PlanSummaryDto> =
-        envelopeData("GET", "/plans", FORMAT_ERROR_PLANS) { element ->
+    /**
+     * `GET /plans` —— 计划列表。
+     *
+     * @param includeMedicines 带上 `?include=medicines`：让后端**顺带**把
+     *   药物明细带回来，杀掉 N+1（以前是「列表 + 每条计划一次详情」，
+     *   5 台设备 × 10 条计划 = 65 次请求/轮）。
+     *   ⚠️ **老后端会忽略这个参数**：那时响应里没有 `medicines`，
+     *   调用方要能降级回逐条拉详情（见 SyncEngine）。
+     */
+    suspend fun fetchPlans(includeMedicines: Boolean = false): List<PlanSummaryDto> =
+        envelopeData(
+            "GET",
+            if (includeMedicines) "/plans?include=medicines" else "/plans",
+            FORMAT_ERROR_PLANS,
+        ) { element ->
             json.decodeFromJsonElement<List<PlanSummaryDto>>(element)
         }
 
@@ -108,6 +153,7 @@ class ApiClient(
         title: String,
         time: String,
         medicines: List<MedicineCreateDto>,
+        repeat: RepeatRuleDto = RepeatRuleDto(),
     ): Int = envelopeData(
         "POST",
         "/plans",
@@ -115,6 +161,8 @@ class ApiClient(
             put("title", title)
             put("time", time)
             put("medicines", json.encodeToJsonElement(medicines))
+            // 重复规则**必须一起发**：后端不带这个字段就是「每天都吃」。
+            put("repeat", repeat.toJson())
         },
         formatErrorMessage = FORMAT_ERROR_SAVE,
     ) { element ->
@@ -122,22 +170,38 @@ class ApiClient(
     }
 
     /** `PUT /plans/{planId}` → 计划 id */
+    /**
+     * `PUT /plans/{planId}` → 改完之后的状态。
+     *
+     * @param baseVersion **客户端看到**的那个版本号（乐观并发护栏）。
+     *   给了它而服务端已经不是那个版本 → 业务失败
+     *   （`ApiException.errorCode == "version_conflict"`），**不覆盖**。
+     *   ⚠️ **null = 不带这个字段** → 与老客户端完全一样（最后写入者赢）。
+     *   ⚠️ Json **没开** `encodeDefaults`，所以 null 时这个键压根不出现。
+     */
     suspend fun updatePlan(
         planId: Int,
         title: String,
         time: String,
         medicines: List<MedicineCreateDto>,
-    ): Int = envelopeData(
+        repeat: RepeatRuleDto = RepeatRuleDto(),
+        baseVersion: Int? = null,
+    ): PlanUpdateResultDto = envelopeData(
         "PUT",
         "/plans/$planId",
         body = buildJsonObject {
             put("title", title)
             put("time", time)
             put("medicines", json.encodeToJsonElement(medicines))
+            // PUT 是**全量覆盖**语义：重复规则也整个换掉。
+            put("repeat", repeat.toJson())
+            if (baseVersion != null) {
+                put("base_version", baseVersion)
+            }
         },
         formatErrorMessage = FORMAT_ERROR_SAVE,
     ) { element ->
-        json.decodeFromJsonElement<PlanIdDto>(element).planId
+        json.decodeFromJsonElement<PlanUpdateResultDto>(element)
     }
 
     /** `DELETE /plans/{planId}` */
@@ -355,6 +419,10 @@ class ApiClient(
                 throw ApiException(
                     if (!message.isNullOrEmpty()) message else MESSAGE_REQUEST_FAILED,
                     code,
+                    // 机器可读的失败类别（如「药名对不上」）。
+                    // 页面要按失败原因给不同的出路时靠它 ——
+                    // 「重新拍照」与「同图重试」不能混。
+                    errorCode = envelope?.stringField("error_code"),
                 )
             }
 
@@ -380,6 +448,9 @@ class ApiClient(
      * 释放底层连接。
      *
      * 只由**持有**本客户端的一方在生命周期末尾调用（把 client 借出去的调用方不该关它）。
+     *
+     * **生产用不到**（进程结束自然回收），**测试要靠它**：
+     * 单测里要释放 dispatcher 与连接池，否则线程池挂着不退。
      */
     fun close() {
         httpClient.dispatcher.executorService.shutdown()
@@ -394,8 +465,27 @@ class ApiClient(
         /** multipart 里的文本字段：必须显式声明 charset，中文才不会乱码。 */
         private val TEXT_MEDIA_TYPE = "text/plain; charset=utf-8".toMediaType()
 
-        /** 单次请求的默认等待上限。弱信号下连接可能既不报错也不返回，页面会一直转圈。 */
-        val DEFAULT_TIMEOUT_SECONDS: Long = 15
+        /**
+         * **连接**超时：TCP 握手慢是弱网下的常态（老人常用场景）。
+         *
+         * ⚠️ OkHttp 的默认值里，`connectTimeout` 是 10 秒、`readTimeout` 也是 10 秒，
+         * 而 `callTimeout` 只是总闸——只设总闸的话，「连接成功但迟迟读不到响应」
+         * 会在 10 秒的 readTimeout 上被判成「网络连接失败」，
+         * 可服务器那边其实还在算（拍照核对要十几秒）。
+         *
+         * 所以 connect / read / write 三档都要**显式**给足，
+         * 不能靠 OkHttp 的默认值。
+         */
+        val DEFAULT_CONNECT_TIMEOUT_SECONDS: Long = 15
+
+        /** **读**超时：等服务器响应。 */
+        val DEFAULT_READ_TIMEOUT_SECONDS: Long = 20
+
+        /** **写**超时：发请求体（上传照片）。 */
+        val DEFAULT_WRITE_TIMEOUT_SECONDS: Long = 30
+
+        /** **总**超时：覆盖整个调用（含读响应体）。必须 >= 读超时。 */
+        val DEFAULT_CALL_TIMEOUT_SECONDS: Long = 30
 
         /**
          * 拍照核对的等待上限。
@@ -420,8 +510,14 @@ class ApiClient(
         private const val FORMAT_ERROR_IDENTIFY = "药物识别结果数据格式不正确，请稍后重试"
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
-            // 覆盖整个调用（含读响应体），与 Dart 侧 `.timeout(15s)` 的语义一致。
-            .callTimeout(DEFAULT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            // ⚠️ **四档都要显式设**：只设 callTimeout 的话，readTimeout 仍是
+            // OkHttp 的默认 10 秒——「连上了但迟迟读不到响应」会在 10 秒上
+            // 被判成「网络连接失败」，可服务器那边还在算。
+            .connectTimeout(DEFAULT_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .readTimeout(DEFAULT_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .writeTimeout(DEFAULT_WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            // 总闸：覆盖整个调用（含读响应体），必须 >= 读超时。
+            .callTimeout(DEFAULT_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .build()
 
         /**
@@ -443,3 +539,19 @@ private fun JsonObject.boolField(name: String): Boolean? =
 
 private fun JsonObject.stringField(name: String): String? =
     (this[name] as? JsonPrimitive)?.contentOrNull
+
+/**
+ * 重复规则 → 请求体里的 `repeat` 对象。
+ *
+ * **手写，不走 `encodeToJsonElement`**：ApiClient 的 Json **没开** `encodeDefaults`，
+ * 序列化会把默认值（`days_of_week = []`、`interval_days = 1`、
+ * `start_date = null`）全省掉——请求体的形状就不确定了。
+ * 这里显式写全五个字段，与后端 `repeat_payload` 的形状**一模一样**。
+ */
+private fun RepeatRuleDto.toJson(): JsonObject = buildJsonObject {
+    put("type", type)
+    put("days_of_week", JsonArray(daysOfWeek.map { JsonPrimitive(it) }))
+    put("interval_days", intervalDays)
+    put("start_date", startDate?.let { JsonPrimitive(it) } ?: JsonNull)
+    put("end_date", endDate?.let { JsonPrimitive(it) } ?: JsonNull)
+}

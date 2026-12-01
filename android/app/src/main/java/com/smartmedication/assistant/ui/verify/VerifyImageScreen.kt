@@ -52,11 +52,11 @@ import com.smartmedication.assistant.domain.model.DetectedMedicine
 import com.smartmedication.assistant.domain.model.LocalPlan
 import com.smartmedication.assistant.domain.model.VerifyResult
 import com.smartmedication.assistant.ui.components.BackButton
-import com.smartmedication.assistant.ui.components.LoadErrorView
 import com.smartmedication.assistant.ui.components.SmaButton
 import com.smartmedication.assistant.ui.components.SmaGroupCard
 import com.smartmedication.assistant.ui.components.SmaGroupRow
 import com.smartmedication.assistant.ui.components.SmaOutlinedButton
+import com.smartmedication.assistant.ui.components.SmaDialogButton
 import com.smartmedication.assistant.ui.components.SmaTextButton
 import com.smartmedication.assistant.ui.theme.Dimens
 import com.smartmedication.assistant.ui.theme.LocalSmaExtendedColors
@@ -202,8 +202,14 @@ internal fun VerifyContent(
 
             is VerifyPhase.Working -> WorkingContent()
 
-            is VerifyPhase.Failed -> LoadErrorView(
+            // ⚠️ **不用通用的 LoadErrorView**：那个写死了「加载失败」，
+            // 而药名对不上**不是加载失败**，是「这不是那味药」。
+            is VerifyPhase.Failed -> VerifyFailedContent(
                 message = current.message,
+                // ⚠️ 药名对不上时**不给「重试」**：那是拿同一张照片重传，
+                // 永远过不了。那种失败只能「重新拍照」。
+                canRetry = current.retryable && preview != null,
+                onRetake = onRetake,
                 onRetry = onRetry,
             )
 
@@ -234,7 +240,9 @@ internal fun VerifyContent(
                 Text("这一顿没有照片佐证，记录里会标成「未核对」。确定吗？")
             },
             confirmButton = {
-                TextButton(onClick = {
+                // ⚠️ **确认键用 SmaDialogButton**（56dp）：M3 默认的 40dp
+                // 老人点不准，而这颗「确定」是"不拍照直接记"的唯一出口。
+                SmaDialogButton(onClick = {
                     showSkipConfirm = false
                     onConfirmWithoutVerify()
                 }) {
@@ -250,7 +258,7 @@ internal fun VerifyContent(
     }
 }
 
-/** 本次要比对的计划：标题、时间、药名 × 数量，外观描述用小字灰色。 */
+/** 本次要比对的计划：标题、时间、药名 × 数量。 */
 @Composable
 private fun PlanSummary(plan: LocalPlan?, modifier: Modifier = Modifier) {
     if (plan == null) return
@@ -266,15 +274,6 @@ private fun PlanSummary(plan: LocalPlan?, modifier: Modifier = Modifier) {
                     text = "${medicine.name} × ${medicine.count}",
                     style = MaterialTheme.typography.titleMedium,
                 )
-                val appearance = medicine.appearance
-                if (!appearance.isNullOrBlank()) {
-                    // 外观描述是 AI 识别出来的，写出来让人看得见。
-                    Text(
-                        text = appearance,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
             }
         }
     }
@@ -339,6 +338,12 @@ private fun IdleContent(
     Text(
         text = "请把本次要吃的药摆好，拍下药盒或药片",
         style = MaterialTheme.typography.titleLarge,
+    )
+    Spacer(Modifier.height(Dimens.SpaceSm))
+    Text(
+        text = "如果拍的是药盒或药板，请让显示药名的部分露出来",
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
     Spacer(Modifier.height(Dimens.SpaceLg))
     SmaButton(
@@ -455,7 +460,7 @@ private fun DoneContent(
             medicines.forEachIndexed { index, medicine ->
                 SmaGroupRow(
                     title = "${medicine.name} × ${medicine.count}",
-                    subtitle = medicine.appearance?.takeIf { it.isNotBlank() },
+                    subtitle = null,
                     divider = index < medicines.lastIndex,
                 )
             }
@@ -487,6 +492,62 @@ private fun DoneContent(
         modifier = Modifier.fillMaxWidth(),
     ) {
         Text("返回")
+    }
+}
+
+/**
+ * 核对没通过。
+ *
+ * ⚠️ **不复用 [LoadErrorView]**：那个写死了「加载失败」，而这里可能是
+ * 「照片上的药名与计划不一致」——**不是加载失败，是药不对**。
+ * 说错原因，老人会以为是网络问题在那儿干等。
+ *
+ * **两个按钮都给**：
+ * - 「重新拍照」——药名对不上、照片拍糊了，得换一张；
+ * - 「重试」——网络抖了一下，**不该让老人重新摆药、重拍一遍**
+ *   （照片还在，重试就是拿同一张重传）。
+ *
+ * 只给「重新拍照」会让网络抖一下的老人白摆一次药；
+ * 只给「重试」会让拿错药的人对着同一张照片重传一万次。
+ */
+@Composable
+private fun VerifyFailedContent(
+    message: String,
+    canRetry: Boolean,
+    onRetake: () -> Unit,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(vertical = Dimens.SpaceLg),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Icon(
+            imageVector = Icons.Outlined.Warning,
+            contentDescription = null,
+            modifier = Modifier.size(56.dp),
+            tint = MaterialTheme.colorScheme.error,
+        )
+        Spacer(Modifier.height(Dimens.SpaceMd))
+        Text("核对没通过", style = MaterialTheme.typography.headlineSmall)
+        Spacer(Modifier.height(Dimens.SpaceMd))
+        Text(
+            text = message,
+            style = MaterialTheme.typography.titleMedium,
+            textAlign = TextAlign.Center,
+        )
+        Spacer(Modifier.height(Dimens.SpaceLg))
+        SmaButton(onClick = onRetake, modifier = Modifier.fillMaxWidth()) {
+            Text("重新拍照")
+        }
+        if (canRetry) {
+            Spacer(Modifier.height(Dimens.SpaceMd))
+            SmaOutlinedButton(onClick = onRetry, modifier = Modifier.fillMaxWidth()) {
+                Text("重试")
+            }
+        }
     }
 }
 

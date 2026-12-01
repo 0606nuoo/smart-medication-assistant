@@ -48,16 +48,44 @@
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
-| `SMA_AI_BASE_URL` | `https://api.minimax.cn/v1` | 模型服务地址 |
-| `SMA_AI_API_KEY` | 空 | **空 = 未配置**，此时返回业务失败「AI 识别服务未配置」。**绝不退化成 mock** |
-| `SMA_AI_MODEL` | `MiniMax-M3.1-Flash` | 模型名 |
+| `SMA_AI_BASE_URL` | **无，必填** | 模型服务地址 |
+| `SMA_AI_API_KEY` | **无，必填** | 密钥 |
+| `SMA_AI_MODEL` | **无，必填** | 模型名 |
 | `SMA_AI_TIMEOUT_SECONDS` | 45 | 单次调用超时 |
 | `SMA_AI_MOCK` | 空 | **测试专用**。非空时强制走假实现 |
+
+**前三个全部必填，仓库里不留任何默认地址或默认模型名。**
+缺任意一项都算「未配置」，此时两个 AI 端点返回业务失败
+「AI 识别服务未配置」，**绝不退化成 mock**。
 
 `SMA_AI_MOCK` 的取值：`echo` / `different` / `mismatch` / `extra` / `short` / `unknown`
 ——分别模拟：正常、认成不同的药、片数多一片、有计划外的药、缺一味、认不出。
 
 **API key 绝不进仓库**，异常消息里也不许带 key。
+
+### 模型服务地址由部署方提供
+
+地址、密钥、模型名都由**部署方通过环境变量给**：
+后端自己部署在哪台机器上，就让它去调那台机器能访问到的模型服务。
+仓库里没有兜底值——配了密钥却忘了配地址，**不会**静默打到某个默认地址，
+而是当成未配置，老老实实报「AI 识别服务未配置」。
+
+本机开发走 **magpie 网关**（它同时也是 Responses API 的兼容层，
+`{base_url}/responses` 原样可用）。**下面是示例，按你自己的部署改**：
+
+```bash
+SMA_AI_BASE_URL=http://127.0.0.1:3425/v1 \
+SMA_AI_API_KEY=<magpie 客户端令牌> \
+SMA_AI_MODEL=auto/minimax-m3.1-flash \
+.venv/bin/python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+```
+
+- `SMA_AI_MODEL` 用 **magpie 的路由组** `auto/minimax-m3.1-flash`：
+  某个厂商额度用尽时，magpie 会自动切到别的 provider
+  （例如 MiniMax 中国区 429 时切 OpenRouter），**不会整条 AI 链路跟着挂**。
+- 令牌取 magpie 的客户端令牌（codex 的 `~/.codex/config.toml` 里
+  `experimental_bearer_token` 就是它）。**不要写进仓库**。
+- 其它可用的模型 id 用 `magpie models` 看（形如 `provider/model`）。
 
 ## 测试
 
