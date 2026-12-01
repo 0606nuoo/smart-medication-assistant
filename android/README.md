@@ -64,7 +64,9 @@ cd android
 
 配套条件（缺一同步就不通）：
 
-1. 宿主机 `tailscale up`，且后端绑 `0.0.0.0`（`--host 0.0.0.0`）；
+1. 宿主机 `tailscale up`，且后端**只绑 Tailscale 那个地址**
+   （`./start-backend.sh --host 100.73.24.49`）——
+   绑 `0.0.0.0` 的话，同一校园网里的任何设备都能摸到这个**没有鉴权**的后端；
 2. 防火墙放行隧道口：`sudo ufw allow in on tailscale0 to any port 8000 proto tcp`
    （只对隧道口开放，不对校园网开放）；
 3. 手机装 Tailscale 并登录同一个账号。

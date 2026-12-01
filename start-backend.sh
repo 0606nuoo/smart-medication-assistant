@@ -2,9 +2,21 @@
 # 一键拉起后端（FastAPI + SQLite）。
 #
 # 用法：
-#   ./start-backend.sh                 # 127.0.0.1:8000
-#   ./start-backend.sh --host 0.0.0.0  # 真机联调：局域网可直连
+#   ./start-backend.sh                       # 127.0.0.1:8000（模拟器走 adb reverse）
+#   ./start-backend.sh --host 100.73.24.49   # 真机联调：只听 Tailscale 隧道口
 #   ./start-backend.sh --port 9000
+#
+# ⚠️ **真机联调为什么是 Tailscale 地址，不是 0.0.0.0**：
+# 绑 `0.0.0.0` = **所有网卡**都听着，同一校园网里的任何设备都能摸到这个后端——
+# 而它里面是服药计划与服药记录（健康数据），而且**没有鉴权**。
+# 绑 `100.73.24.49`（Tailscale 地址）就只对 tailnet 里的设备开放，
+# 校园网那一侧完全够不着。
+# 代价：绑了这个地址之后**本机回环（127.0.0.1）不再服务**，
+# 所以模拟器的 `adb reverse` 那条路要改用默认的 127.0.0.1 启动。
+#
+# 手机要能连上这个地址，还需要三样：Tailscale 隧道通、
+# `sudo ufw allow in on tailscale0 to any port 8000 proto tcp`、
+# 手机装 Tailscale 并登同一个账号。
 #
 # 只启动，不装环境：.venv 或依赖缺失时打印可照抄的安装命令后退出。
 # 仓库根的 .venv 解释器可用 SMA_PY 覆盖（特殊场景）。
@@ -92,14 +104,35 @@ if "$PY" -c "import socket,sys;s=socket.socket();s.settimeout(1.0);sys.exit(0 if
     exit 1
 fi
 
+# --- 监听地址在本机上存在吗 ---
+# 绑 Tailscale 地址时，Tailscale 没起就会走到这一步：地址不在本机上，
+# uvicorn 会报一句含糊的 "address not available"。这里提前说清楚。
+if [ "$HOST" != "127.0.0.1" ] && [ "$HOST" != "localhost" ] && [ "$HOST" != "0.0.0.0" ] \
+   && command -v ip >/dev/null 2>&1; then
+    if ! ip -4 addr show 2>/dev/null | grep -q "inet ${HOST}/"; then
+        echo "[错误] 本机没有这个 IP：$HOST" >&2
+        echo "" >&2
+        echo "Tailscale 没起？先跑 'tailscale up'；" >&2
+        echo "当前地址用 'tailscale ip -4' 查（换地址了就把 --host 换成新的）。" >&2
+        exit 1
+    fi
+fi
+
 # --- 启动横幅 ---
 echo "后端启动中…"
 echo "  接口地址  : http://$HOST:$PORT"
 echo "  接口文档  : http://$HOST:$PORT/docs"
-echo "  手机访问  : adb reverse tcp:$PORT tcp:$PORT"
-echo "               然后用 -Psma.apiBaseUrl=http://127.0.0.1:$PORT 重新构建 APK"
-echo "  （模拟器直连 10.0.2.2 在部分机器上 TCP 不通，adb reverse 更可靠；"
-echo "    地址是构建期烧进 APK 的，隧道救不了已装的旧包。）"
+if [ "$HOST" = "127.0.0.1" ] || [ "$HOST" = "localhost" ]; then
+    echo "  手机访问  : adb reverse tcp:$PORT tcp:$PORT"
+    echo "               然后用 -Psma.apiBaseUrl=http://127.0.0.1:$PORT 重新构建 APK"
+    echo "  （模拟器直连 10.0.2.2 在部分机器上 TCP 不通，adb reverse 更可靠；"
+    echo "    地址是构建期烧进 APK 的，隧道救不了已装的旧包。）"
+    echo "  真机联调请改用：./start-backend.sh --host 100.73.24.49"
+else
+    echo "  手机访问  : http://$HOST:$PORT"
+    echo "               （后端只监听这个地址；手机要能连上它，需要 Tailscale 隧道通、"
+    echo "                 ufw 放行 tailscale0、手机装 Tailscale 登同一账号）"
+fi
 # --- AI 配置 ---
 # 三个变量全部必填，缺任何一个都算未配置（见 ai/config.py）。
 # 仓库里不留任何默认地址或默认模型名——只报变量名，不报值。
