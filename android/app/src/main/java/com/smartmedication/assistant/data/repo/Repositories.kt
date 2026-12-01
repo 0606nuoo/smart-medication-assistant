@@ -151,6 +151,7 @@ class RecordRepository(
             delayMinutes = null,
             verified = verified,
             now = now,
+            snoozeUntil = null,
         )
         onRecordsChanged()
         return localId
@@ -161,10 +162,16 @@ class RecordRepository(
      *
      * 状态保持 `PENDING`（"稍后提醒"不是"延迟完成"），
      * 但 [RecordOp.SNOOZE] 记着当初要点哪个接口——补传时才不会推错。
+     *
+     * @param snoozeUntil **推到哪一刻**（epoch millis，**绝对时刻**，本机时钟算的）。
+     *   必须落盘：首页要知道「下一次服药」是 08:10 而不是 08:00，
+     *   手机重启后也要靠它把那次稍后提醒重建出来——
+     *   只存相对量「推迟 10 分钟」是重建不出来的。
      */
     suspend fun snooze(
         plan: LocalPlan,
         delayMinutes: Int,
+        snoozeUntil: Long,
         now: LocalDateTime = LocalDateTime.now(),
     ): Long {
         val localId = upsert(
@@ -175,6 +182,7 @@ class RecordRepository(
             // 还没确认服用，谈不上核对过。
             verified = false,
             now = now,
+            snoozeUntil = snoozeUntil,
         )
         onRecordsChanged()
         return localId
@@ -187,26 +195,18 @@ class RecordRepository(
         delayMinutes: Int?,
         verified: Boolean,
         now: LocalDateTime,
+        snoozeUntil: Long?,
     ): Long {
         var recordId = 0L
         local.mutate { db ->
-            val record = LocalRecordEntity(
-                localId = 0L, // upsert 里会分配
-                planLocalId = plan.localId,
-                remotePlanId = plan.remoteId,
-                titleSnapshot = plan.title,
-                date = now.toLocalDate().toString(),
-                time = plan.time,
+            val record = buildRecordEntity(
+                plan = plan,
                 status = status,
-                syncState = RecordSyncState.PENDING_UPLOAD,
                 op = op,
                 delayMinutes = delayMinutes,
                 verified = verified,
-                confirmTime = if (op == RecordOp.CONFIRM) {
-                    now.format(CONFIRM_TIME_FORMAT)
-                } else {
-                    null
-                },
+                now = now,
+                snoozeUntil = snoozeUntil,
             )
             val updated = LocalDbOps.upsertRecord(db, record)
             recordId = updated.records.first { it.planLocalId == plan.localId && it.date == record.date }
@@ -215,13 +215,56 @@ class RecordRepository(
         }
         return recordId
     }
-
-    companion object {
-        /** 后端 `confirm_time` 的格式：`yyyy-MM-dd HH:mm:ss`。 */
-        private val CONFIRM_TIME_FORMAT: DateTimeFormatter =
-            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
-    }
 }
+
+/**
+ * 造一条服药记录（**纯函数**，抽出来是为了能在 JVM 单测里验）。
+ *
+ * 这一层决定「推延时刻跟不跟着这条记录走」——
+ * 少了它，首页就不知道下一次服药是 08:10 还是 08:00，
+ * 手机重启后那次稍后提醒也重建不出来。
+ *
+ * ## [op] 与其它字段的绑定关系
+ *
+ * - `op = CONFIRM`：**已服用**。`confirmTime` 写上确认时刻；
+ *   `delayMinutes` 与 `snoozeUntil` 都是 null（吃完了就没有「推迟」这回事了）。
+ * - `op = SNOOZE`：**稍后提醒**。状态仍是 `PENDING`（"稍后提醒"不是"延迟完成"）；
+ *   `delayMinutes` 与 `snoozeUntil` 都有值；`confirmTime` 为 null
+ *   （还没确认服用，谈不上核对过）。
+ */
+internal fun buildRecordEntity(
+    plan: LocalPlan,
+    status: DoseStatus,
+    op: RecordOp,
+    delayMinutes: Int?,
+    verified: Boolean,
+    now: LocalDateTime,
+    /** 稍后提醒推到哪一刻（epoch millis）；只有 [RecordOp.SNOOZE] 有值。 */
+    snoozeUntil: Long?,
+): LocalRecordEntity = LocalRecordEntity(
+    localId = 0L, // upsert 里会分配
+    planLocalId = plan.localId,
+    remotePlanId = plan.remoteId,
+    titleSnapshot = plan.title,
+    date = now.toLocalDate().toString(),
+    // 记录里的时刻是**原定**时刻：推延时刻另存在 snoozeUntil 里。
+    time = plan.time,
+    status = status,
+    syncState = RecordSyncState.PENDING_UPLOAD,
+    op = op,
+    delayMinutes = delayMinutes,
+    snoozeUntil = snoozeUntil,
+    verified = verified,
+    confirmTime = if (op == RecordOp.CONFIRM) {
+        now.format(CONFIRM_TIME_FORMAT)
+    } else {
+        null
+    },
+)
+
+/** 后端 `confirm_time` 的格式：`yyyy-MM-dd HH:mm:ss`。 */
+private val CONFIRM_TIME_FORMAT: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
 
 private fun LocalMedicine.toEntity(): LocalMedicineEntity =
     LocalMedicineEntity(

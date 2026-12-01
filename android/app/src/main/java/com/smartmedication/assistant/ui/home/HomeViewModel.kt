@@ -2,7 +2,9 @@ package com.smartmedication.assistant.ui.home
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.smartmedication.assistant.data.prefs.AlarmStateEntry
 import com.smartmedication.assistant.data.sync.SyncStatus
+import com.smartmedication.assistant.domain.DoseTiming
 import com.smartmedication.assistant.domain.TodayPlanner
 import com.smartmedication.assistant.domain.model.LocalDoseRecord
 import com.smartmedication.assistant.domain.model.LocalPlan
@@ -10,13 +12,17 @@ import com.smartmedication.assistant.domain.model.LocalTodayEntry
 import com.smartmedication.assistant.ui.components.UiState
 import com.smartmedication.assistant.ui.components.asResult
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.stateIn
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -37,6 +43,29 @@ data class HomeData(
     val nextDoseDate: LocalDate? = null,
     /** 下一次服药对应的计划；用来显示那天的服药时间。 */
     val nextDosePlan: LocalPlan? = null,
+    /**
+     * 卡片显示的那一顿**现在是几点**。
+     *
+     * 老人点了「10 分钟后提醒」之后，这一顿从 08:00 变成 08:10——
+     * 卡片要显示 **08:10**，并标出「原定 08:00 · 已推迟」。
+     * 判定只有一个入口：[com.smartmedication.assistant.domain.DoseTiming]。
+     */
+    val nextTiming: DoseTiming? = null,
+    /**
+     * **今天已经响过提醒**（或已被处理）的那些计划。
+     *
+     * 这是**与时钟无关**的事实：通知都发了，这一行就一定进得去。
+     *
+     * ⚠️ 「已被处理」也包括**被「稍后提醒」顶替**（排稍后提醒时也会写
+     * `handledDate`）——用户刚自己点过「10 分钟后提醒」，这一行当然进得去。
+     *
+     * 首页的时间闸门（[DoseWindow]）要同时看「列表算出来那天」
+     * 与「点击那一刻的实时时钟」——两个时钟一旦不一致
+     * （系统时间变了、列表是旧的）就会判错，
+     * 于是**刚发了通知的那一行**被说成「还没到 xx 的服药时间」。
+     * 这个集合就是那道误判的兜底。
+     */
+    val remindedPlanIds: Set<Long> = emptySet(),
 )
 
 /**
@@ -57,10 +86,25 @@ class HomeViewModel(
     plans: Flow<List<LocalPlan>>,
     records: Flow<List<LocalDoseRecord>>,
     val syncStatus: StateFlow<SyncStatus>,
+    /**
+     * 闹钟状态表：每个计划排到什么时候、今天响过没有。
+     *
+     * 首页用它算出「今天已经响过提醒」的那些计划（见 [HomeData.remindedPlanIds]），
+     * 让那一行**无视时钟一律进得去**。
+     */
+    alarmState: Flow<Map<Long, AlarmStateEntry>> = flowOf(emptyMap()),
+    /**
+     * **定期重算的触发器**（见 [ticks]）。
+     *
+     * ⚠️ **这是个测试缝**：JVM 单测里 `runTest` 会推进**虚拟时间**，
+     * 一个无限循环的 ticker 会让测试永远跑不完（`runTest` 等的是「没有待办任务了」）。
+     * 单测里传 `flowOf(0L)`——只发一次，等于「不敲」。
+     */
+    ticks: Flow<Long> = defaultTicks(),
 ) : ViewModel() {
 
     /**
-     * 触发重新计算。
+     * 触发重新计算（**手动**敲的那一下）。
      *
      * 本地数据不变时流不会重新发射，但"现在几点"变了——挑下一顿的结果
      * 可能变（虽然大多数时候不变）。回到前台时敲一下，重新算一遍。
@@ -79,6 +123,18 @@ class HomeViewModel(
      */
     private val reload = MutableStateFlow(0)
 
+    /**
+     * 「现在几点」变了就重新算一遍。
+     *
+     * 两条来源合成一条：
+     * - [tick]：手动敲（回到前台）；
+     * - [ticks]：**定期自己敲**——系统时间会被拨动（NTP 校时、用户改时间、
+     *   换时区），而列表里的「今天」是算列表那一刻的时钟。
+     *   时钟一变，列表不跟着变 → 那一行的时刻判定就跟着错
+     *   （「刚发了通知却点不进去」就是从这儿来的）。
+     */
+    private val clock: Flow<Long> = merge(tick, ticks)
+
     val state: StateFlow<UiState<HomeData>> =
         reload
             .flatMapLatest {
@@ -88,12 +144,13 @@ class HomeViewModel(
                 combine(
                     plans.asResult(),
                     records.asResult(),
-                    tick,
-                ) { planResult, recordResult, _ ->
-                    planResult to recordResult
+                    alarmState.asResult(),
+                    clock,
+                ) { planResult, recordResult, alarmResult, _ ->
+                    Triple(planResult, recordResult, alarmResult)
                 }
             }
-            .map { (planResult, recordResult) ->
+            .map { (planResult, recordResult, alarmResult) ->
                 val failure = planResult.exceptionOrNull() ?: recordResult.exceptionOrNull()
                 if (failure != null) {
                     // **固定的中文文案**：异常原文可能是文件路径或系统消息，
@@ -132,6 +189,22 @@ class HomeViewModel(
                             entries = TodayPlanner.todayEntries(planList, recordList, now),
                             nextDoseDate = todayNext?.let { today } ?: futureNext?.second,
                             nextDosePlan = todayNext ?: futureNext?.first,
+                            // 卡片显示的那一顿**现在是几点**：
+                            // 老人点了「10 分钟后提醒」之后，这里给的是 08:10 而不是 08:00。
+                            nextTiming = when {
+                                todayNext != null -> DoseTiming.of(todayNext, recordList, today)
+                                futureNext != null ->
+                                    DoseTiming.of(futureNext.first, recordList, futureNext.second)
+                                else -> null
+                            },
+                            // 「今天已经响过提醒」的那些计划 → 那一行无视时钟一律进得去。
+                            // 读不到闹钟状态不算失败（那只影响这一条兜底），
+                            // 但也不能因此让整个首页变成错误页。
+                            remindedPlanIds = alarmResult
+                                .getOrNull()
+                                .orEmpty()
+                                .filterValues { it.handledDate == TodayPlanner.today(now) }
+                                .keys,
                         ),
                     )
                 }
@@ -155,5 +228,34 @@ class HomeViewModel(
     /** 重新计算「下一顿」（回到前台时调）。 */
     fun refresh() {
         tick.value = System.currentTimeMillis()
+    }
+
+    companion object {
+        /**
+         * 列表重新计算的周期（毫秒）。
+         *
+         * 30 秒：不密到浪费电，又密到「时间被拨动后一分钟内就能看到新的今天」。
+         *
+         * ⚠️ **只重算，不重读本地库** —— 本地数据没变，变的是「现在几点」。
+         */
+        const val CLOCK_TICK_MILLIS = 30_000L
+
+        /**
+         * 默认的**周期时钟源**：每 [CLOCK_TICK_MILLIS] 毫秒发一次。
+         *
+         * ⚠️ **这是个冷流**（每次订阅各敲各的）。首页只订阅一次
+         * （`stateIn` 的上游只有一条），所以实际只有一个在跑。
+         *
+         * ⚠️ **JVM 单测里绝不能直接用它**：`runTest` 推进的是**虚拟时间**，
+         * 一个无限循环的 ticker 会让测试永远跑不完（`runTest` 等的是
+         * 「没有待办任务了」，而这个 ticker 永远还有下一个）。
+         * 单测要传 `flowOf(0L)` —— 只发一次，等于「不敲」。
+         */
+        fun defaultTicks(): Flow<Long> = flow {
+            while (true) {
+                emit(System.currentTimeMillis())
+                delay(CLOCK_TICK_MILLIS)
+            }
+        }
     }
 }

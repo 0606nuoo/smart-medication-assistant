@@ -7,14 +7,18 @@ import com.smartmedication.assistant.domain.model.LocalDoseRecord
 import com.smartmedication.assistant.domain.model.LocalMedicine
 import com.smartmedication.assistant.domain.model.LocalPlan
 import com.smartmedication.assistant.domain.model.RepeatRule
+import com.smartmedication.assistant.ui.components.UiState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -56,8 +60,9 @@ class ReminderViewModelTest {
         online: Boolean,
         actions: DoseActions = FakeDoseActions(),
         records: MutableStateFlow<List<LocalDoseRecord>> = MutableStateFlow(emptyList()),
+        repository: PlanFormRepository = FakePlanRepository(plan),
     ) = ReminderViewModel(
-        planRepository = FakePlanRepository(plan),
+        planRepository = repository,
         doseActions = actions,
         networkMonitor = FakeNetworkMonitor(online),
         snoozeMinutesProvider = { 10 },
@@ -135,6 +140,50 @@ class ReminderViewModelTest {
         // 按本机时区解释会差一个时区）。
         assertTrue(actions.lastTriggerAt in (before + 600_000L)..(after + 600_000L))
     }
+
+    // ---------- 「找不到这条服药计划」是不可重试的失败 ----------
+
+    /**
+     * 计划不存在时给一颗**永远会再失败**的「重试」是错的：
+     * 再点一次还是「找不到这条服药计划」。
+     *
+     * 这条路会走到，是因为**通知栏里那条通知可能已经过期了**
+     * （计划被删了，但通知还挂着）——点进去就是这个页面。
+     */
+    @Test
+    fun `计划不存在时是不可重试的失败态`() = runTest {
+        val vm = viewModel(online = false)
+
+        // 加载一条**不存在的**计划（FakePlanRepository 只回答 plan.localId 那一条）。
+        vm.load(999L)
+
+        // ⚠️ **必须订阅**：plan 是 WhileSubscribed 的 StateFlow，
+        // 没人订阅时上游根本不跑，`.value` 停在初始的 Loading。
+        val state = vm.plan.first { it is UiState.Error }
+        assertTrue("应该是失败态，实际是 $state", state is UiState.Error)
+        val error = state as UiState.Error
+        assertEquals("找不到这条服药计划", error.message)
+        assertFalse(
+            "重试一次还是找不到——那颗「重试」是永远不会成功的按钮",
+            error.retryable,
+        )
+    }
+
+    @Test
+    fun `读盘失败仍然可以重试`() = runTest {
+        val vm = viewModel(online = false, repository = ThrowingPlanRepository())
+
+        vm.load(plan.localId)
+
+        val state = vm.plan.first { it is UiState.Error }
+        assertTrue("应该是失败态，实际是 $state", state is UiState.Error)
+        val error = state as UiState.Error
+        assertEquals("读取服药计划失败", error.message)
+        assertTrue(
+            "读盘失败重试一次可能就好了——那颗「重试」必须留着",
+            error.retryable,
+        )
+    }
 }
 
 /** 假的网络状态。 */
@@ -161,8 +210,28 @@ private class FakePlanRepository(private val plan: LocalPlan) : PlanFormReposito
     ) = throw UnsupportedOperationException("提醒页不改计划")
 }
 
-/** 假的服药动作：只记调用，不碰本地库与闹钟。 */
-private class FakeDoseActions(
+/** 读盘失败的假仓库：模拟 DataStore 抛 IOException。 */
+private class ThrowingPlanRepository : PlanFormRepository {
+    override suspend fun plan(localId: Long): LocalPlan? =
+        throw java.io.IOException("读盘失败")
+
+    override suspend fun createPlan(
+        title: String,
+        time: String,
+        medicines: List<LocalMedicine>,
+        repeat: RepeatRule,
+    ): Long = throw UnsupportedOperationException("提醒页不建计划")
+
+    override suspend fun updatePlan(
+        localId: Long,
+        title: String,
+        time: String,
+        medicines: List<LocalMedicine>,
+        repeat: RepeatRule,
+    ) = throw UnsupportedOperationException("提醒页不改计划")
+}
+
+/** 假的服药动作：只记调用，不碰本地库与闹钟。 */private class FakeDoseActions(
     private val failConfirm: Boolean = false,
 ) : DoseActions {
 

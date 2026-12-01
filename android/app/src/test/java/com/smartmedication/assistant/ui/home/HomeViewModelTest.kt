@@ -1,6 +1,8 @@
 package com.smartmedication.assistant.ui.home
 
+import com.smartmedication.assistant.data.prefs.AlarmStateEntry
 import com.smartmedication.assistant.data.sync.SyncStatus
+import com.smartmedication.assistant.domain.DoseStatus
 import com.smartmedication.assistant.domain.model.LocalDoseRecord
 import com.smartmedication.assistant.domain.model.LocalMedicine
 import com.smartmedication.assistant.domain.model.LocalPlan
@@ -22,11 +24,13 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.io.IOException
 import java.time.LocalDate
+import java.time.ZoneId
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -62,10 +66,15 @@ class HomeViewModelTest {
     private fun viewModel(
         plans: Flow<List<LocalPlan>>,
         records: Flow<List<LocalDoseRecord>> = flowOf(emptyList()),
+        alarmState: Flow<Map<Long, AlarmStateEntry>> = flowOf(emptyMap()),
     ) = HomeViewModel(
         plans = plans,
         records = records,
         syncStatus = MutableStateFlow(SyncStatus()),
+        alarmState = alarmState,
+        // ⚠️ **不能用默认的周期 ticker**：`runTest` 推进虚拟时间，
+        // 无限循环的 ticker 会让测试永远跑不完。只发一次 = 「不敲」。
+        ticks = flowOf(0L),
     )
 
     /** 等状态走到内容态。 */
@@ -190,5 +199,160 @@ class HomeViewModelTest {
         assertEquals("今天不是服药日就不该有下一顿", null, data.nextPlan)
         assertEquals("下一次应该在下一次该吃的星期", tomorrow, data.nextDoseDate)
         assertEquals("下一次应该还能看到计划时间", "08:00", data.nextDosePlan?.time)
+    }
+
+    // ---------- 已经响过提醒的那一顿 ----------
+
+    /**
+     * 「这一顿今天已经响过提醒」是**与时钟无关**的事实。
+     *
+     * 闸门（[com.smartmedication.assistant.domain.DoseWindow]）要同时看
+     * 「列表算出来那天」与「点击那一刻的实时时钟」——两个时钟一旦不一致
+     * （系统时间变了、列表是旧的）就会判错，
+     * 于是**刚发了通知的那一行**被说成「还没到 xx 的服药时间」。
+     *
+     * 首页靠这个集合绕开那类误判。
+     */
+    @Test
+    fun `今天已经响过提醒的计划进 remindedPlanIds`() = runTest {
+        val today = LocalDate.now().toString()
+        val vm = viewModel(
+            plans = flowOf(listOf(plan)),
+            alarmState = flowOf(
+                mapOf(
+                    1L to AlarmStateEntry(
+                        scheduledTime = "08:00",
+                        nextTriggerAt = 0L,
+                        handledDate = today,
+                    ),
+                ),
+            ),
+        )
+
+        val data = (vm.awaitReady() as UiState.Ready).data
+
+        assertTrue("响过提醒的计划要能查到", 1L in data.remindedPlanIds)
+    }
+
+    @Test
+    fun `昨天响过的计划不算今天响过`() = runTest {
+        val yesterday = LocalDate.now().minusDays(1).toString()
+        val vm = viewModel(
+            plans = flowOf(listOf(plan)),
+            alarmState = flowOf(
+                mapOf(
+                    1L to AlarmStateEntry(
+                        scheduledTime = "08:00",
+                        nextTriggerAt = 0L,
+                        handledDate = yesterday,
+                    ),
+                ),
+            ),
+        )
+
+        val data = (vm.awaitReady() as UiState.Ready).data
+
+        assertFalse("昨天响过的不算今天响过", 1L in data.remindedPlanIds)
+    }
+
+    // ---------- 稍后提醒：这一顿的时刻被推走了 ----------
+
+    /**
+     * 老人点了「10 分钟后提醒」之后，首页得让他看见**推到几点**。
+     *
+     * 不显示的话，界面说 08:00、闹钟 08:10 响——两句话打架，
+     * 老人不知道该按哪个时间准备。
+     */
+    @Test
+    fun `推延之后首页显示推延后的时间`() = runTest {
+        val today = LocalDate.now()
+        val records = flowOf(
+            listOf(
+                LocalDoseRecord(
+                    localId = 1L,
+                    planLocalId = plan.localId,
+                    titleSnapshot = plan.title,
+                    date = today.toString(),
+                    time = plan.time,
+                    status = DoseStatus.PENDING,
+                    delayMinutes = 10,
+                    snoozeUntil = today.atTime(8, 10)
+                        .atZone(ZoneId.systemDefault())
+                        .toInstant()
+                        .toEpochMilli(),
+                )
+            )
+        )
+        val vm = viewModel(plans = flowOf(listOf(plan)), records = records)
+
+        val data = (vm.awaitReady() as UiState.Ready).data
+
+        val entry = data.entries.single()
+        assertEquals("08:00", entry.time)
+        assertEquals("08:10", entry.delayedTime)
+        assertEquals("08:10", data.nextTiming?.effectiveTime)
+        assertTrue("卡片要标出这是推迟过的", data.nextTiming?.delayed == true)
+        assertEquals("原定时刻也要留着", "08:00", data.nextTiming?.scheduledTime)
+    }
+
+    @Test
+    fun `没推延时首页不标推迟`() = runTest {
+        val vm = viewModel(plans = flowOf(listOf(plan)))
+
+        val data = (vm.awaitReady() as UiState.Ready).data
+
+        assertNull(data.entries.single().delayedTime)
+        assertFalse(data.nextTiming?.delayed == true)
+    }
+
+    // ---------- 周期 ticker：不能泄漏 ----------
+
+    /**
+     * **重试之后不能多出一个 ticker**。
+     *
+     * 周期 ticker 是**冷流**：每次被订阅就起一个循环。
+     * `reload.flatMapLatest { … }` 在重试时会**重新订阅**整条链——
+     * 若旧的那次订阅没被取消，就会有**两个 ticker 同时在跑**，
+     * 每一个都把整个首页重算一遍（白耗电），而且越点越糟。
+     *
+     * 这条测试用「同时活着的订阅数」把它钉住：**稳态下只有一个**。
+     *
+     * ⚠️ **只断言稳态**：取消旧订阅是异步的，
+     * 「新的已经起来、旧的还没取消完」那一瞬有两个是正常的（毫秒级），
+     * 拿它当断言会变成一条会偶发红的假测试。
+     */
+    @Test
+    fun `重试之后周期 ticker 不会多出一份`() = runTest {
+        var active = 0
+        val ticks = flow {
+            active++
+            try {
+                emit(System.currentTimeMillis())
+                // 一直挂着，直到被取消（不发新值，也不占虚拟时间）。
+                kotlinx.coroutines.awaitCancellation()
+            } finally {
+                active--
+            }
+        }
+        val vm = HomeViewModel(
+            plans = flowOf(listOf(plan)),
+            records = flowOf(emptyList()),
+            syncStatus = MutableStateFlow(SyncStatus()),
+            alarmState = flowOf(emptyMap()),
+            ticks = ticks,
+        )
+
+        vm.awaitReady()
+        assertEquals("首帧一个 ticker", 1, active)
+
+        // 重试 = 重新订阅整条链（换上游）
+        vm.retry()
+        vm.awaitReady()
+
+        assertEquals(
+            "重试后旧的那份 ticker 必须被取消，不能两份同时跑",
+            1,
+            active,
+        )
     }
 }

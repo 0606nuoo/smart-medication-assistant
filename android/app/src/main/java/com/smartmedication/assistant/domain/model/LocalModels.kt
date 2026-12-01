@@ -69,6 +69,17 @@ data class LocalDoseRecord(
     val confirmedAt: Long? = null,
     /** 稍后提醒的分钟数。 */
     val delayMinutes: Int? = null,
+    /**
+     * 稍后提醒**推到哪一刻**（epoch millis）。
+     *
+     * 只在「待完成」的稍后提醒记录上有值；确认服用后那条记录被改写，
+     * 这个值自然就没了。
+     *
+     * ⚠️ **只在本机**：后端镜像里没有这个字段（后端那个 `next_reminder_time`
+     * 是服务端本地时间的裸字符串，按本机时区解释会差一个时区），
+     * 所以它**不进远端镜像**，也不参与任何远端比对。
+     */
+    val snoozeUntil: Long? = null,
     /** 本次服药是否经过拍照核对。false = 走了例外入口（或老数据）。 */
     val verified: Boolean = false,
 )
@@ -85,7 +96,15 @@ const val UNKNOWN_PLAN_LOCAL_ID = 0L
 data class LocalTodayEntry(
     val planLocalId: Long,
     val title: String,
-    /** `HH:mm`。 */
+    /** `HH:mm`（**原定**时刻）。 */
     val time: String,
     val status: DoseStatus,
+    /**
+     * 推延后的时刻（`HH:mm`）；null = 没推延。
+     *
+     * 「稍后提醒」把这一顿推到了几点（08:00 → 08:10）。
+     * 界面显示的是这个时刻，`time` 留着原定时刻好让用户知道
+     * 「原来是几点」。
+     */
+    val delayedTime: String? = null,
 )

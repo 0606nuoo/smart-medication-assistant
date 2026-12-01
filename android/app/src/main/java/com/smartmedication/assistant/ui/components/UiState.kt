@@ -18,7 +18,25 @@ import kotlinx.coroutines.flow.map
  */
 sealed interface UiState<out T> {
     data object Loading : UiState<Nothing>
-    data class Error(val message: String) : UiState<Nothing>
+
+    /**
+     * 失败。
+     *
+     * @param message 给老人看的中文原因，原样透出。
+     * @param retryable **再试一次有没有可能成功**。
+     *
+     *   默认 true（大多数失败是读盘/网络，重试有意义）。
+     *
+     *   ⚠️ **false 时界面不许给「重试」**——
+     *   一颗**永远会再失败**的「重试」比没有还糟：
+     *   老人点了它，界面一点变化都没有，于是以为 App 坏了。
+     *
+     *   典型的 false：「找不到这条服药计划」——
+     *   计划已经被删了（通知还挂在通知栏里），再读一百次还是找不到。
+     *   那时该给的是「返回」。
+     */
+    data class Error(val message: String, val retryable: Boolean = true) : UiState<Nothing>
+
     data class Ready<T>(val data: T) : UiState<T>
 }
 

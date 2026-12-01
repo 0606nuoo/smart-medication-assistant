@@ -85,7 +85,12 @@ fun SmaApp(
     LaunchedEffect(planLocalIdToOpen) {
         if (planLocalIdToOpen > 0L) {
             onPlanOpened()
-            navController.navigate("reminder/$planLocalIdToOpen")
+            navController.navigate("reminder/$planLocalIdToOpen") {
+                // ⚠️ **连点不叠页**：老人点两下（或者连点两条通知）
+                // 不该在返回栈里叠两个提醒页。
+                // 同一条计划重复点 → 已经在栈顶就不再压一层。
+                launchSingleTop = true
+            }
         }
     }
 
@@ -130,7 +135,10 @@ fun SmaApp(
                         // 首页的入口是「今日服药计划」的**行**（带时间闸门），
                         // 这里只负责把本地 id 换成路由。
                         onOpenReminder = { planLocalId ->
-                            navController.navigate("reminder/$planLocalId")
+                            navController.navigate("reminder/$planLocalId") {
+                                // 同上：连点计划行不叠两个提醒页。
+                                launchSingleTop = true
+                            }
                         },
                         onOpenPlans = { navController.navigate(ROUTE_PLANS) },
                         onOpenSettings = { navController.navigate(ROUTE_SETTINGS) },

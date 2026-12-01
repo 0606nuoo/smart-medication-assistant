@@ -18,7 +18,8 @@ class DoseWindowTest {
         planTime: String,
         now: String,
         date: LocalDate = today,
-    ) = DoseWindow.stateOf(planTime, date, LocalDateTime.parse(now))
+        alreadyReminded: Boolean = false,
+    ) = DoseWindow.stateOf(planTime, date, LocalDateTime.parse(now), alreadyReminded)
 
     // ---------- 窗口内 ----------
 
@@ -31,18 +32,27 @@ class DoseWindowTest {
     }
 
     @Test
-    fun `提前半小时整可以进`() {
+    fun `提前十分钟整可以进`() {
         assertEquals(
             DoseWindowState.WITHIN,
-            state("08:00", "2026-12-01T07:30"),
+            state("08:00", "2026-12-01T07:50"),
         )
     }
 
     @Test
-    fun `提前三十一分还没到`() {
+    fun `提前十一分钟还没到`() {
         assertEquals(
             DoseWindowState.TOO_EARLY,
-            state("08:00", "2026-12-01T07:29"),
+            state("08:00", "2026-12-01T07:49"),
+        )
+    }
+
+    @Test
+    fun `提前半小时还没到`() {
+        // 窗口只有提前 10 分钟：07:30 点进去是「还没到 08:00 的服药时间」。
+        assertEquals(
+            DoseWindowState.TOO_EARLY,
+            state("08:00", "2026-12-01T07:30"),
         )
     }
 
@@ -54,23 +64,93 @@ class DoseWindowTest {
         )
     }
 
-    // ---------- 过了窗口 ----------
+    // ---------- 过了窗口：到点之后一直进得去 ----------
 
     @Test
-    fun `晚一小时整算过了`() {
-        // ⚠️ 与 isMissed 判漏服同刻：恰好 +60 分就已经是「待确认」了。
-        // 窗口若把这一分还算「可进」，列表上写着「待确认」的行却能点进去。
+    fun `晚一小时整还能进`() {
+        // ⚠️ **不能挡**。
+        // 「待确认」（过了 +60 分仍没确认）的唯一解药就是打开提醒页，
+        // 闸门若在 +60 分整把它挡在门外 → 状态说「待确认」、入口说「不许进」，
+        // 两个语义打架，而且是个死胡同。
         assertEquals(
-            DoseWindowState.TOO_LATE,
+            DoseWindowState.WITHIN,
             state("08:00", "2026-12-01T09:00"),
         )
     }
 
     @Test
-    fun `晚了一小时零一分算过了`() {
+    fun `晚了一小时零一分还能进`() {
         assertEquals(
-            DoseWindowState.TOO_LATE,
+            DoseWindowState.WITHIN,
             state("08:00", "2026-12-01T09:01"),
+        )
+    }
+
+    @Test
+    fun `到点后一小时内一定能进`() {
+        // **「到点后一小时内一定能进提醒页」这条保证的钉子。**
+        listOf(
+            "2026-12-01T08:00",
+            "2026-12-01T08:30",
+            "2026-12-01T08:59",
+            "2026-12-01T09:00",
+            "2026-12-01T09:30",
+        ).forEach { now ->
+            assertEquals(
+                "到点后却进不去：$now",
+                DoseWindowState.WITHIN,
+                state("08:00", now),
+            )
+        }
+    }
+
+    @Test
+    fun `晚了很久也能进`() {
+        // 「晚了」从不构成拒绝服务的理由——老人忘了、饭后才吃都很常见。
+        // 挡住 = 替老人断言「这一顿不用吃了」，那是一句假事实。
+        assertEquals(
+            DoseWindowState.WITHIN,
+            state("08:00", "2026-12-01T20:00"),
+        )
+    }
+
+    // ---------- 已经响过提醒：无视时刻一律放行 ----------
+
+    @Test
+    fun `这一顿今天已经响过提醒 无论几点都进得去`() {
+        // ⚠️ **这条是「刚发了通知却点不进去」那条路的兜底**。
+        // 闸门要同时看「列表算出来那天」与「点击那一刻的实时时钟」，
+        // 两个时钟只要不一致（系统时间变了、列表是旧的），就会判错。
+        // 而「这一顿今天已经响过」是**与时钟无关**的事实：
+        // 通知都发了，这一行就一定进得去。
+        assertEquals(
+            DoseWindowState.WITHIN,
+            state(
+                planTime = "08:00",
+                now = "2026-12-01T07:00",
+                alreadyReminded = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `已经响过提醒时 列表日期过期仍然作废`() {
+        // ⚠️ **「响过了」不能盖过「这一行属于过去的日子」**。
+        //
+        // 列表停在昨天 + 这一顿昨天响过 → 放行的话，提醒页会按**当前**日期
+        // （今天）写服药记录、并把**今天**这一顿标记成已处理 →
+        // **今天的药被静默跳过**（记录还记错了日期）。
+        //
+        // 所以过期判定排在 `alreadyReminded` **前面**：宁可拒绝，不能记错。
+        // 列表每 30 秒自己重算一次（周期 tick），过期的行很快就会换掉。
+        assertEquals(
+            DoseWindowState.EXPIRED,
+            state(
+                planTime = "08:00",
+                now = "2026-12-02T00:20",
+                date = LocalDate.of(2026, 12, 1),
+                alreadyReminded = true,
+            ),
         )
     }
 
@@ -112,7 +192,7 @@ class DoseWindowTest {
         )
         assertEquals(
             DoseWindowState.WITHIN,
-            state("9:00", "2026-12-01T08:45"),
+            state("9:00", "2026-12-01T08:50"),
         )
     }
 
@@ -134,7 +214,7 @@ class DoseWindowTest {
     }
 
     @Test
-    fun `跨零点 列表还是昨天时 锚昨天判晚了半小时仍可进`() {
+    fun `跨零点 列表还是昨天时 那一行作废`() {
         // 前台跨零点没重算：列表还是昨天，这一行是昨天 23:50，
         // 现在 00:20 是晚了 30 分钟。
         // ⚠️ 但**日期已经过去了** —— 提醒页会按今天写记录，
@@ -167,38 +247,19 @@ class DoseWindowTest {
     }
 
     @Test
-    fun `列表停在昨天时那一行作废`() {
-        // App 停在前台跨过零点，列表还停在昨天。
-        // 点昨天 23:50 那行 —— 提醒页会按**今天**写记录，
-        // 昨天那顿就被记到今天，今天 23:50 那顿又被跳过。
-        // 所以过期日期的行直接作废（宁可拒绝，不能记错日期）。
-        assertEquals(
-            DoseWindowState.EXPIRED,
-            state(
-                planTime = "23:50",
-                now = "2026-12-02T00:20",
-                date = LocalDate.of(2026, 12, 1),
-            ),
-        )
-    }
-
-    @Test
-    fun `列表日期等于今天时不算过期`() {
+    fun `列表日期在未来时 放行`() {
+        // 列表日期比今天还晚 → **时钟被拨过 / 列表算错了**，这份列表不可信。
+        //
+        // ⚠️ 这一条是「刚发了通知却点不进去」那条链的关键一环：
+        // 列表是用旧时钟算出来的（那天更晚），闸门却拿新时钟比 →
+        // 时刻对不上 → 一句「还没到 12:46 的服药时间」，
+        // 而这一行的通知**刚刚才发过**。
+        //
+        // 放行而不是作废：作废（EXPIRED）只留给「列表停在**过去**」——
+        // 那时点进去会把昨天那顿记到今天，是记错日期。
+        // 列表来自**未来**时点进去，记录按**当前**（用户以为的）今天写，是对的。
         assertEquals(
             DoseWindowState.WITHIN,
-            state(
-                planTime = "08:00",
-                now = "2026-12-01T08:00",
-                date = LocalDate.of(2026, 12, 1),
-            ),
-        )
-    }
-
-    @Test
-    fun `列表日期在未来时不算过期`() {
-        // 列表日期比今天还晚（时钟被调过之类）→ 不作废，按时刻判。
-        assertEquals(
-            DoseWindowState.TOO_EARLY,
             state(
                 planTime = "08:00",
                 now = "2026-12-01T07:00",
@@ -210,15 +271,16 @@ class DoseWindowTest {
     // ---------- 常量关系 ----------
 
     @Test
-    fun `晚六十分钟与漏服宽限期同值但各自独立`() {
-        // 钉住这个关系：数值必须一致（否则列表写「待确认」的行还能点进去），
-        // 但不能是同一个引用（否则两个语义被绑死）。
-        assertEquals(60, DoseWindow.LATE_MINUTES)
+    fun `漏服宽限期仍是六十分钟`() {
+        // 闸门不再有晚侧，但**漏服宽限期**还是 60 分钟
+        // （「待确认」的判定时刻，界面上的状态标签靠它）。
         assertEquals(60, TodayPlanner.MISSED_DOSE_GRACE_MINUTES)
     }
 
     @Test
-    fun `提前三十分钟`() {
-        assertEquals(30, DoseWindow.EARLY_MINUTES)
+    fun `提前十分钟`() {
+        // 窗口只有提前 10 分钟：提前半小时就点进去，老人看到的是
+        // 「还没到 08:00 的服药时间」——一句挡路的话。
+        assertEquals(10, DoseWindow.EARLY_MINUTES)
     }
 }

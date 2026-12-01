@@ -149,6 +149,28 @@ class SettingsStore(private val context: Context) {
         }
     }
 
+    /**
+     * 闹钟状态的**流**版本。
+     *
+     * 给首页用：它要「今天响过提醒」的那些计划，好让那一行
+     * **无视时钟一律进得去**（见 `HomeData.remindedPlanIds`）。
+     *
+     * ⚠️ **只读**：版本不对（旧格式的键是远端 id）时返回空表，
+     * 但**不在这里做清理**——清理要写盘，由 [alarmState] 那条写路径去做。
+     * 这里是给界面看的读路径，不该有副作用。
+     */
+    fun alarmStateFlow(): Flow<Map<Long, AlarmStateEntry>> =
+        context.settingsDataStore.data.map { prefs ->
+            val version = prefs[Keys.ALARM_STATE_VERSION] ?: 0
+            if (version < ALARM_STATE_VERSION) return@map emptyMap()
+            val raw = prefs[Keys.ALARM_STATE] ?: return@map emptyMap()
+            runCatching {
+                SettingsStore.json.decodeFromString<Map<String, AlarmStateEntry>>(raw).mapKeys {
+                    it.key.toLongOrNull() ?: -1L
+                }.filterKeys { it >= 0L }
+            }.getOrElse { emptyMap() }
+        }
+
     companion object {
         /**
          * 闹钟状态表用的 Json。

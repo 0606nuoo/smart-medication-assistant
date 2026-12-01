@@ -101,8 +101,21 @@ class ReminderViewModel(
      * 而状态是拿（可能是空的）记录算的 → 又变成「待完成」= 假终态。
      *
      * 所以失败单独记在这里：**只有用户点「重试」才清**。
+     *
+     * ⚠️ **带 retryable**：读盘失败可以重试（重试一次可能就好了），
+     * 而「找不到这条服药计划」**重试多少次都没用**——
+     * 界面若还给它一颗「重试」，老人点了毫无反应，
+     * 以为 App 坏了（比没有那颗按钮更糟）。
      */
-    private val _localError = MutableStateFlow<String?>(null)
+    private val _localError = MutableStateFlow<LocalError?>(null)
+
+    /**
+     * 一次失败：文案 + 「再试一次有没有可能成功」。
+     *
+     * 单独一个类型而不是两个流：文案与 retryable **必须一起出现**——
+     * 分开记就会出现「文案说找不到，但 retryable 是 true」的错配。
+     */
+    private data class LocalError(val message: String, val retryable: Boolean)
 
     /**
      * 对外的计划状态：**本地库读不出来时，失败态优先**。
@@ -112,7 +125,7 @@ class ReminderViewModel(
      */
     val plan: StateFlow<UiState<LocalPlan>> =
         combine(_plan, _localError) { planState, error ->
-            if (error != null) UiState.Error(error) else planState
+            if (error != null) UiState.Error(error.message, error.retryable) else planState
         }.stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(5_000),
@@ -181,7 +194,7 @@ class ReminderViewModel(
                     // 本地库读盘失败（DataStore 抛 IOException）。
                     // 不能崩，也不能装作"没有记录"——那会让这一顿显示成"待完成"，
                     // 老人可能因此再吃一次药。失败态优先，一直挂到用户点「重试」。
-                    _localError.value = "读取服药记录失败"
+                    _localError.value = LocalError("读取服药记录失败", retryable = true)
                 }
             }
         }
@@ -199,11 +212,15 @@ class ReminderViewModel(
                 // 本地库读盘失败（DataStore 抛 IOException）。
                 // 不能让它变成未捕获异常——崩了就没法重试了。
                 // 失败写进 _localError（失败态优先），不写 _plan。
-                _localError.value = "读取服药计划失败"
+                _localError.value = LocalError("读取服药计划失败", retryable = true)
                 return@launch
             }
             if (plan == null) {
-                _localError.value = "找不到这条服药计划"
+                // ⚠️ **不可重试**：这条计划不在本地库里了（多半是被删了，
+                // 而通知栏里那条通知还挂着）。
+                // 再读一百次还是「找不到」——
+                // 给一颗永远失败的重试按钮，老人点了会以为 App 坏了。
+                _localError.value = LocalError("找不到这条服药计划", retryable = false)
                 return@launch
             }
             currentPlan = plan

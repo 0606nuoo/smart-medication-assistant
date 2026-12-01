@@ -26,6 +26,7 @@ import com.smartmedication.assistant.domain.DoseStatus
 import com.smartmedication.assistant.domain.model.LocalPlan
 import com.smartmedication.assistant.ui.theme.Dimens
 import com.smartmedication.assistant.ui.components.BackButton
+import com.smartmedication.assistant.ui.components.ErrorExit
 import com.smartmedication.assistant.ui.components.LoadErrorView
 import com.smartmedication.assistant.ui.components.LoadingView
 import com.smartmedication.assistant.ui.components.SmaButton
@@ -115,7 +116,15 @@ fun ReminderScreen(
 
             is UiState.Error -> LoadErrorView(
                 message = current.message,
-                onRetry = { viewModel.retry() },
+                // 「找不到这条服药计划」重试多少次都没用——
+                // 那时给一颗永远失败的重试按钮，老人点了会以为 App 坏了。
+                // 改成一颗「返回」。
+                // ⚠️ 出路**必须二选一**：既不能重试又没有按钮 = 死胡同。
+                exit = if (current.retryable) {
+                    ErrorExit.Retry { viewModel.retry() }
+                } else {
+                    ErrorExit.Back { onBack() }
+                },
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(padding),

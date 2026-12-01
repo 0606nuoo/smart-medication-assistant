@@ -69,6 +69,8 @@ class VerifyImageViewModelTest {
 
     private fun viewModel(
         phase: VerifyPhase? = null,
+        loadPlanLocalId: Long = plan.localId,
+        load: Boolean = true,
     ): VerifyImageViewModel {
         val vm = VerifyImageViewModel(
             planProvider = { localId -> if (localId == plan.localId) plan else null },
@@ -85,7 +87,7 @@ class VerifyImageViewModelTest {
             // 上传那一步是真的打到不可达端口上。
             photoCompressor = { bytes -> CompressedImage(bytes, "image/jpeg", 1, 1) },
         )
-        vm.load(plan.localId)
+        if (load) vm.load(loadPlanLocalId)
         // 直接把阶段摆到位：网络调用不是那一组用例要验的东西。
         if (phase != null) vm.setPhaseForTest(phase)
         return vm
@@ -159,6 +161,44 @@ class VerifyImageViewModelTest {
         assertEquals(1, completer.cancelSnoozeCalls)
         assertEquals(1, completer.markHandledCalls)
         assertTrue(vm.completed.value)
+    }
+
+    /**
+     * 计划还没加载到时点「无法核对，直接标记已服用」——
+     * **不能静默**。
+     *
+     * 静默返回的话，老人点了那颗按钮，界面毫无反应：
+     * 「点了没反应」比「明确失败」难懂得多（他不知道刚才那一下到底算不算）。
+     */
+    @Test
+    fun `计划还没加载到时例外入口不能静默`() = runTest {
+        // load = false：模拟「计划还在读，界面已经能点了」。
+        val vm = viewModel(load = false)
+
+        vm.confirmWithoutVerify()
+
+        assertEquals("没计划就不能写记录", 0, completer.confirmCalls)
+        assertFalse("也不该发「完成」信号", vm.completed.value)
+        val phase = vm.phase.value
+        assertTrue("要点一下就得看到失败，实际是 $phase", phase is VerifyPhase.Failed)
+        assertEquals(
+            "还没加载好，请稍后再试",
+            (phase as VerifyPhase.Failed).message,
+        )
+    }
+
+    @Test
+    fun `计划还没加载到时确认已服用也不能静默`() = runTest {
+        val vm = viewModel(load = false)
+
+        vm.confirmTaken()
+
+        assertEquals(0, completer.confirmCalls)
+        assertFalse(vm.completed.value)
+        assertTrue(
+            "要点一下就得看到失败，实际是 ${vm.phase.value}",
+            vm.phase.value is VerifyPhase.Failed,
+        )
     }
 
     // ---------- 断网场景 ----------

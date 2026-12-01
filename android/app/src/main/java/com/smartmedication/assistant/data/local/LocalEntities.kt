@@ -106,6 +106,18 @@ data class LocalRecordEntity(
     val op: RecordOp = RecordOp.CONFIRM,
     /** snooze 的延迟分钟数（[op] 为 SNOOZE 时有效）。 */
     val delayMinutes: Int? = null,
+    /**
+     * snooze **推到哪一刻**（epoch millis，本机时钟）。
+     *
+     * ⚠️ **只在本机，不进远端镜像**：后端有 `next_reminder_time`，
+     * 但那是服务端本地时间的裸字符串，按本机时区解释会差一个时区；
+     * 而且这一顿到底推到几点，是**这台设备上发生的事**，不是远端该知道的事实。
+     *
+     * 有了它，首页才知道「下一次服药」是 08:10 而不是 08:00，
+     * 重启手机后也才能把那次稍后提醒**重建**出来
+     * （系统闹钟表在重启后是空的，只存相对量「推迟 10 分钟」是重建不出来的）。
+     */
+    val snoozeUntil: Long? = null,
     /** 确认时间 `yyyy-MM-dd HH:mm:ss`（用户点了「已服用」的时刻）。 */
     val confirmTime: String? = null,
     /**

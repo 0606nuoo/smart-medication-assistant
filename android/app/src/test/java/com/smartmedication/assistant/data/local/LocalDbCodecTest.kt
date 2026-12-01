@@ -2,6 +2,7 @@ package com.smartmedication.assistant.data.local
 
 import com.smartmedication.assistant.domain.DoseStatus
 import com.smartmedication.assistant.domain.PlanSyncState
+import com.smartmedication.assistant.domain.RecordOp
 import com.smartmedication.assistant.domain.RecordSyncState
 import com.smartmedication.assistant.domain.model.RepeatRule
 import com.smartmedication.assistant.domain.model.RepeatType
@@ -251,6 +252,43 @@ class LocalDbCodecTest {
 
         assertNull(decoded.plans.single().medicines.single().photoPath)
         assertFalse(decoded.records.single().verified)
+    }
+
+    @Test
+    fun `推延时刻能编码再解码回来`() {
+        val db = LocalDb(
+            records = listOf(
+                LocalRecordEntity(
+                    localId = 1L,
+                    planLocalId = 1L,
+                    date = "2026-12-01",
+                    time = "08:00",
+                    status = DoseStatus.PENDING,
+                    op = RecordOp.SNOOZE,
+                    delayMinutes = 10,
+                    snoozeUntil = 1_763_000_000_000L,
+                )
+            ),
+        )
+
+        val decoded = LocalStore.decode(LocalStore.encode(db))
+
+        assertEquals(1_763_000_000_000L, decoded.records.single().snoozeUntil)
+    }
+
+    @Test
+    fun `旧库里没有推延时刻 解码成空而不是报错`() {
+        // 推延时刻是纯增量字段：老库的 JSON 没有这个 key，解码成 null 就行，
+        // 不需要迁移，也不需要升 schemaVersion（老记录 = 没有推迟过）。
+        val raw = """
+            {"schemaVersion":1,"nextLocalId":1,"records":[
+             {"localId":1,"planLocalId":1,"date":"2026-12-01","time":"08:00","status":"pending"}],
+             "plans":[{"localId":1,"title":"早间服药","time":"08:00","syncState":"SYNCED"}]}
+        """.trimIndent()
+
+        val decoded = LocalStore.decode(raw)
+
+        assertNull(decoded.records.single().snoozeUntil)
     }
 
     @Test

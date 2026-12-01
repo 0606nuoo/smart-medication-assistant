@@ -26,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.smartmedication.assistant.domain.model.RecordsGroup
+import com.smartmedication.assistant.ui.components.ErrorExit
 import com.smartmedication.assistant.ui.components.LoadErrorView
 import com.smartmedication.assistant.ui.components.LoadingView
 import com.smartmedication.assistant.ui.components.SmaGroupCard
@@ -82,7 +83,7 @@ internal fun RecordsSheetContent(
 
         is UiState.Error -> LoadErrorView(
             message = current.message,
-            onRetry = onRetry,
+            exit = ErrorExit.Retry(onRetry),
             modifier = modifier.fillMaxWidth(),
         )
 

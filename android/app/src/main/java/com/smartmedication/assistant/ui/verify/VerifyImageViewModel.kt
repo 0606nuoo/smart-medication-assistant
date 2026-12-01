@@ -276,7 +276,13 @@ class VerifyImageViewModel(
      * 判断依据：结果存在、判定一致、且不需要人工确认。
      */
     suspend fun confirmTaken() {
-        val plan = _plan.value ?: return
+        val plan = _plan.value
+        if (plan == null) {
+            // ⚠️ **不能静默**：静默的话老人点了那颗按钮，界面毫无反应，
+            // 他不知道刚才那一下到底算不算（这比明确失败难懂得多）。
+            _phase.value = VerifyPhase.Failed("还没加载好，请稍后再试")
+            return
+        }
         val current = _phase.value
         if (current !is VerifyPhase.Done) return
         if (!current.result.matched || current.result.needsManualConfirmation) return
@@ -290,7 +296,13 @@ class VerifyImageViewModel(
      * 但记录里要留痕：这一顿**没有照片佐证**。
      */
     suspend fun confirmWithoutVerify() {
-        val plan = _plan.value ?: return
+        val plan = _plan.value
+        if (plan == null) {
+            // ⚠️ **不能静默**（同上）：给一句明确的话，
+            // 而不是让老人对着一个毫无反应的界面发呆。
+            _phase.value = VerifyPhase.Failed("还没加载好，请稍后再试")
+            return
+        }
         finish(plan, verified = false)
     }
 

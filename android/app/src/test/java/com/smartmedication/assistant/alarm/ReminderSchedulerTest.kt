@@ -54,11 +54,28 @@ class ReminderSchedulerTest {
         // 客户端必须对齐，否则界面显示要吃药却永远等不到通知。
         val now = LocalDateTime.of(2026, 11, 4, 8, 0, 30)
         val next = at("08:00", null, now)
-        assertEquals(LocalDateTime.of(2026, 11, 4, 8, 1, 0), next)
+        // ⚠️ **是 08:00 本身，不是 08:01**。
+        // 这一顿的时刻就是 08:00:00——已经过去 30 秒了，
+        // 排一个过去的时刻 = 系统立刻触发 = **立刻提醒**。
+        // 原来这里排的是 08:01（下一分钟整点），
+        // 那把"这一顿的时刻"换成了"下一分钟的时刻"，
+        // 于是 08:00 那一顿被改排到 08:01 —— **晚一分钟的根因**。
+        assertEquals(LocalDateTime.of(2026, 11, 4, 8, 0, 0), next)
         // 必须是**今天**：明天排这一顿就等于把今天的药跳过了。
         assertEquals(2026, next?.year)
         assertEquals(11, next?.monthValue)
         assertEquals(4, next?.dayOfMonth)
+    }
+
+    @Test
+    fun `触发时刻的秒与毫秒恒为零`() {
+        // 排出来的时刻必须精确落在 HH:mm:00.000——
+        // 秒数不为零就意味着闹钟会晚那么几秒/几十秒才响。
+        val now = LocalDateTime.of(2026, 11, 4, 8, 0, 30)
+        val millis = ReminderScheduler.computeNextTrigger("08:00", null, now)!!
+        val at = java.time.Instant.ofEpochMilli(millis).atZone(zone).toLocalDateTime()
+        assertEquals(0, at.second)
+        assertEquals(0, at.nano)
     }
 
     @Test
@@ -98,10 +115,20 @@ class ReminderSchedulerTest {
     }
 
     @Test
-    fun `触发时刻一定在将来`() {
+    fun `还没到点时触发时刻一定在将来`() {
         val now = LocalDateTime.of(2026, 11, 4, 7, 30)
         val millis = ReminderScheduler.computeNextTrigger("08:00", null, now)!!
         assertTrue(millis > now.atZone(zone).toInstant().toEpochMilli())
+    }
+
+    @Test
+    fun `落在当前这一分钟里时 排的是过去的时刻 让它立刻响`() {
+        // 「过去的时刻」在当前这一分钟里是**正确**的表达：
+        // 系统收到一个过去的闹钟会立刻触发 → 提醒立刻发出。
+        // ⚠️ 这与「已过整分钟 → 找下一个服药日」是两条不同的分支，别混。
+        val now = LocalDateTime.of(2026, 11, 4, 8, 0, 30)
+        val millis = ReminderScheduler.computeNextTrigger("08:00", null, now)!!
+        assertTrue(millis < now.atZone(zone).toInstant().toEpochMilli())
     }
 
     // ---------- 排到几点 ----------
@@ -109,11 +136,40 @@ class ReminderSchedulerTest {
     private val nowMillis = LocalDateTime.of(2026, 11, 4, 7, 30)
         .atZone(zone).toInstant().toEpochMilli()
 
+    /**
+     * 解包 [ReminderScheduler.TriggerDecision]。
+     *
+     * 绝大多数用例要的是"排到几点"；真出 [ReminderScheduler.TriggerDecision.Keep]
+     * 时直接让断言失败——那些用例要排闹钟，不许"别动"。
+     */
+    private fun resolveAt(
+        entry: AlarmStateEntry?,
+        planTime: String,
+        candidate: Long,
+        nowMillis: Long,
+        handledToday: Boolean = false,
+        repeatKey: String = "",
+    ): Long {
+        val decision = ReminderScheduler.resolveTrigger(
+            entry = entry,
+            planTime = planTime,
+            candidate = candidate,
+            nowMillis = nowMillis,
+            handledToday = handledToday,
+            repeatKey = repeatKey,
+        )
+        assertTrue(
+            "期望排闹钟，实际是「别动」：$decision",
+            decision is ReminderScheduler.TriggerDecision.Schedule,
+        )
+        return (decision as ReminderScheduler.TriggerDecision.Schedule).atMillis
+    }
+
     @Test
     fun `没排过就按新算的排`() {
         assertEquals(
             nowMillis + 1000,
-            ReminderScheduler.resolveTrigger(null, "08:00", nowMillis + 1000, nowMillis, false),
+            resolveAt(null, "08:00", nowMillis + 1000, nowMillis),
         )
     }
 
@@ -122,7 +178,7 @@ class ReminderSchedulerTest {
         val entry = AlarmStateEntry(scheduledTime = "08:00", nextTriggerAt = nowMillis + 60_000)
         assertEquals(
             nowMillis + 1000,
-            ReminderScheduler.resolveTrigger(entry, "09:00", nowMillis + 1000, nowMillis, false),
+            resolveAt(entry, "09:00", nowMillis + 1000, nowMillis),
         )
     }
 
@@ -131,7 +187,7 @@ class ReminderSchedulerTest {
         val entry = AlarmStateEntry(scheduledTime = "08:00", nextTriggerAt = nowMillis - 1000)
         assertEquals(
             nowMillis + 1000,
-            ReminderScheduler.resolveTrigger(entry, "08:00", nowMillis + 1000, nowMillis, false),
+            resolveAt(entry, "08:00", nowMillis + 1000, nowMillis),
         )
     }
 
@@ -140,7 +196,7 @@ class ReminderSchedulerTest {
         val entry = AlarmStateEntry(scheduledTime = "08:00", nextTriggerAt = nowMillis + 600_000)
         assertEquals(
             nowMillis + 1000,
-            ReminderScheduler.resolveTrigger(entry, "08:00", nowMillis + 1000, nowMillis, false),
+            resolveAt(entry, "08:00", nowMillis + 1000, nowMillis),
         )
     }
 
@@ -150,7 +206,7 @@ class ReminderSchedulerTest {
         val entry = AlarmStateEntry(scheduledTime = "08:00", nextTriggerAt = nowMillis + 60_000)
         assertEquals(
             nowMillis + 60_000,
-            ReminderScheduler.resolveTrigger(entry, "08:00", nowMillis + 600_000, nowMillis, false),
+            resolveAt(entry, "08:00", nowMillis + 600_000, nowMillis),
         )
     }
 
@@ -165,7 +221,7 @@ class ReminderSchedulerTest {
             .atZone(zone).toInstant().toEpochMilli()
         assertEquals(
             candidate,
-            ReminderScheduler.resolveTrigger(entry, "08:00", candidate, nowMillis, true),
+            resolveAt(entry, "08:00", candidate, nowMillis, handledToday = true),
         )
     }
 
@@ -188,8 +244,237 @@ class ReminderSchedulerTest {
         // 补回今天这一顿（较早的那个），而不是推到明天。
         assertEquals(
             nowMillis + 1_800_000,
-            ReminderScheduler.resolveTrigger(entry, "08:00", candidate, nowMillis, false),
+            resolveAt(entry, "08:00", candidate, nowMillis),
         )
+    }
+
+    // ---------- 刚响过的那一顿：不许再排一次 ----------
+
+    /**
+     * **「同一顿响两次」的钉子。**
+     *
+     * 08:00:00 的闹钟响了 → 进程被拉起 → [ReminderScheduler.rescheduleAll]
+     * 与「响铃后的收尾」并发跑。重排算出来的新时刻 = **同一刻的 08:00:00**
+     * （已经过去 30 毫秒），若把它再 `set` 一次，
+     * 系统收到一个过去的闹钟会**立刻再触发一次** → 同一顿响两次 →
+     * 通知 id 相同 → 后一条覆盖前一条 → 老人看到「晚了一分钟」。
+     *
+     * 所以：状态里排的就是这一顿的时刻、且它刚刚响过 → **别动它**。
+     * 这一顿的收尾（撤今天这一顿、排下一个服药日、写 handledDate）
+     * 由响铃那条链路负责，两边不抢。
+     */
+    @Test
+    fun `刚响过的那一顿 重排不许再排一次`() {
+        val firedAt = LocalDateTime.of(2026, 11, 4, 8, 0, 0)
+            .atZone(zone).toInstant().toEpochMilli()
+        val justAfter = firedAt + 30
+        // 指纹与计划一致（规则没变）——响铃那条链路写进去的就是这个指纹。
+        val entry = AlarmStateEntry(
+            scheduledTime = "08:00",
+            nextTriggerAt = firedAt,
+            repeatKey = RepeatRule().key(),
+        )
+
+        val decision = ReminderScheduler.resolveTrigger(
+            entry = entry,
+            planTime = "08:00",
+            candidate = firedAt,
+            nowMillis = justAfter,
+            handledToday = false,
+            repeatKey = RepeatRule().key(),
+        )
+
+        assertEquals(
+            ReminderScheduler.TriggerDecision.Keep,
+            decision,
+        )
+    }
+
+    @Test
+    fun `刚响过很久之后 按新算的排——系统闹钟表被清空时也要能补上`() {
+        // 「刚响过」的窗口只有一分钟。过了这一分钟，
+        // 状态里的时刻就可能只是**残留**（系统里的闹钟被重启清掉了），
+        // 这时必须按新算的排，否则今天这一顿永远排不上。
+        val firedAt = LocalDateTime.of(2026, 11, 4, 8, 0, 0)
+            .atZone(zone).toInstant().toEpochMilli()
+        val muchLater = firedAt + 120_000
+        val entry = AlarmStateEntry(scheduledTime = "08:00", nextTriggerAt = firedAt)
+        val candidate = LocalDateTime.of(2026, 11, 5, 8, 0)
+            .atZone(zone).toInstant().toEpochMilli()
+
+        assertEquals(
+            candidate,
+            resolveAt(entry, "08:00", candidate, muchLater),
+        )
+    }
+
+    @Test
+    fun `没排过且正落在这一分钟里 排这一顿 让它立刻响`() {
+        // 从没排过 + 计划时刻就在当前这一分钟内 → 排这一顿的时刻。
+        // 系统收到一个过去的闹钟会立刻触发 → 立刻提醒。
+        val now = LocalDateTime.of(2026, 11, 4, 8, 0, 30)
+            .atZone(zone).toInstant().toEpochMilli()
+        val candidate = LocalDateTime.of(2026, 11, 4, 8, 0, 0)
+            .atZone(zone).toInstant().toEpochMilli()
+
+        assertEquals(
+            candidate,
+            resolveAt(null, "08:00", candidate, now),
+        )
+    }
+
+    @Test
+    fun `已排的是别的时刻且正落在这一分钟里 按这一顿排`() {
+        // 状态与实际不一致（老状态、规则改过又改回…）→ 以这一顿为准。
+        val now = LocalDateTime.of(2026, 11, 4, 8, 0, 30)
+            .atZone(zone).toInstant().toEpochMilli()
+        val candidate = LocalDateTime.of(2026, 11, 4, 8, 0, 0)
+            .atZone(zone).toInstant().toEpochMilli()
+        val entry = AlarmStateEntry(scheduledTime = "08:00", nextTriggerAt = nowMillis + 600_000)
+
+        assertEquals(
+            candidate,
+            resolveAt(entry, "08:00", candidate, now),
+        )
+    }
+
+    // ---------- 刚响过的那一顿：别再排它，但**下一个服药日必须排上** ----------
+
+    /**
+     * ⚠️ **这条是「同一顿响两次」那条修法的代价，必须盯住。**
+     *
+     * 「刚响过的那一顿」不许再 `set`（否则系统立刻再触发一次 = 响两次）。
+     * 但**不能就这么什么也不排**：
+     *
+     * - 这一顿的收尾（撤今天这一顿、排下一个服药日、写 handledDate）
+     *   原本由响铃那条链路（`markHandledToday`）负责；
+     * - 而那条链路**不一定跑得到**——系统闹钟表被清空时
+     *   （手机在服药时刻后**重启** / 应用被强停 / 应用更新）
+     *   压根**没有广播来唤醒它**。
+     *
+     * 不排的话：这条计划**系统里一个闹钟都没有** → 明天也不响 →
+     * 「重启手机后再也不提醒」。本地状态却还写着「已排 08:00」，
+     * 看上去一切正常——这是最难查的一种坏。
+     */
+    @Test
+    fun `刚响过的那一顿之后 这条计划仍然有闹钟——下一个服药日必须排上`() {
+        val firedAt = LocalDateTime.of(2026, 11, 4, 8, 0, 0)
+            .atZone(zone).toInstant().toEpochMilli()
+        val now = LocalDateTime.of(2026, 11, 4, 8, 0, 30)
+        val entry = AlarmStateEntry(
+            scheduledTime = "08:00",
+            nextTriggerAt = firedAt,
+            repeatKey = RepeatRule().key(),
+        )
+
+        val schedule = ReminderScheduler.planSchedule(entry, snapshot(), now)
+
+        assertEquals(
+            "下一个服药日（明天 08:00）必须排上",
+            LocalDateTime.of(2026, 11, 5, 8, 0),
+            java.time.Instant.ofEpochMilli(schedule!!.triggerAt!!)
+                .atZone(zone).toLocalDateTime(),
+        )
+    }
+
+    @Test
+    fun `刚响过的那一顿之后 状态里记下今天已处理`() {
+        // 不记的话下一轮重排又会把今天这一顿当成「还没处理」→ 又排一次。
+        val firedAt = LocalDateTime.of(2026, 11, 4, 8, 0, 0)
+            .atZone(zone).toInstant().toEpochMilli()
+        val now = LocalDateTime.of(2026, 11, 4, 8, 0, 30)
+        val entry = AlarmStateEntry(
+            scheduledTime = "08:00",
+            nextTriggerAt = firedAt,
+            repeatKey = RepeatRule().key(),
+        )
+
+        val schedule = ReminderScheduler.planSchedule(entry, snapshot(), now)
+
+        assertEquals("2026-11-04", schedule!!.entry.handledDate)
+    }
+
+    @Test
+    fun `刚响过的那一顿 排的是下一个服药日 不是今天这一顿`() {
+        // 排今天这一顿（一个刚过去的时刻）= 系统立刻再触发 = 响两次。
+        val firedAt = LocalDateTime.of(2026, 11, 4, 8, 0, 0)
+            .atZone(zone).toInstant().toEpochMilli()
+        val now = LocalDateTime.of(2026, 11, 4, 8, 0, 30)
+        val entry = AlarmStateEntry(
+            scheduledTime = "08:00",
+            nextTriggerAt = firedAt,
+            repeatKey = RepeatRule().key(),
+        )
+
+        val schedule = ReminderScheduler.planSchedule(entry, snapshot(), now)
+
+        assertTrue(
+            "排的必须是将来的时刻（今天这一顿已经响过了）",
+            schedule!!.triggerAt!! > now.atZone(zone).toInstant().toEpochMilli(),
+        )
+    }
+
+    @Test
+    fun `规则改了但排的还是同一顿的时刻 且刚响过 不重发通知`() {
+        // 规则改了、但按新规则算出来的还是**今天这一顿的时刻**（比如把
+        // 「每周一三五」改成「周一三五」，相位没变）→ 那还是**同一顿**，
+        // 不该再响一次（通知 id 相同 → 后一条覆盖前一条）。
+        // 规则变了要重排的是**下一个服药日**。
+        val firedAt = LocalDateTime.of(2026, 11, 4, 8, 0, 0)
+            .atZone(zone).toInstant().toEpochMilli()
+        val now = LocalDateTime.of(2026, 11, 4, 8, 0, 30)
+        val entry = AlarmStateEntry(
+            scheduledTime = "08:00",
+            nextTriggerAt = firedAt,
+            repeatKey = weekly(1, 3, 5).key(),
+        )
+
+        val decision = ReminderScheduler.resolveTrigger(
+            entry = entry,
+            planTime = "08:00",
+            candidate = firedAt,
+            nowMillis = now.atZone(zone).toInstant().toEpochMilli(),
+            handledToday = false,
+            repeatKey = weekly(1, 3).key(),
+        )
+
+        assertEquals(
+            "同一顿不该再排一次",
+            ReminderScheduler.TriggerDecision.Keep,
+            decision,
+        )
+    }
+
+    // ---------- handledDate：只进不退 ----------
+
+    @Test
+    fun `handledDate 只进不退——旧值不能被空值覆盖`() {
+        // ⚠️ 「今天这一顿已经处理过」是一个**只能被推进**的事实。
+        // 重排拿旧快照写回、把它覆盖成 null，是「响过铃又被改排」
+        // 那条链上的最后一环 —— 之后每次重排都会以为今天还没处理。
+        assertEquals(
+            "2026-11-04",
+            ReminderScheduler.mergeHandledDate("2026-11-04", null),
+        )
+    }
+
+    @Test
+    fun `handledDate 取较晚的那个`() {
+        assertEquals(
+            "2026-11-05",
+            ReminderScheduler.mergeHandledDate("2026-11-04", "2026-11-05"),
+        )
+        assertEquals(
+            "2026-11-05",
+            ReminderScheduler.mergeHandledDate("2026-11-05", "2026-11-04"),
+        )
+    }
+
+    @Test
+    fun `handledDate 只有一个非空时取那个`() {
+        assertEquals("2026-11-04", ReminderScheduler.mergeHandledDate("2026-11-04", null))
+        assertEquals("2026-11-04", ReminderScheduler.mergeHandledDate(null, "2026-11-04"))
+        assertNull(ReminderScheduler.mergeHandledDate(null, null))
     }
 
     // ---------- 重复规则：下一个服药日 ----------
@@ -253,7 +538,7 @@ class ReminderSchedulerTest {
     }
 
     @Test
-    fun `今天不是服药日 且时刻已过 排到的是将来`() {
+    fun `今天不是服药日 且时刻已过 排的是将来`() {
         // 排出来的时刻一定在将来——过去时刻的闹钟会立刻触发。
         val tuesday = LocalDateTime.of(2026, 11, 3, 9, 0)
         val millis = ReminderScheduler.computeNextTrigger("08:00", null, tuesday, weekly(3))!!
@@ -306,7 +591,9 @@ class ReminderSchedulerTest {
         val now = LocalDateTime.of(2026, 11, 4, 8, 0, 30)
         val next = at("08:00", null, now, weekly(1, 3, 5))
 
-        assertEquals(LocalDateTime.of(2026, 11, 4, 8, 1, 0), next)
+        // ⚠️ 与「每天」分支**完全一致**：是这一顿的时刻 08:00，不是 08:01。
+        // 两个分支不一致的话，同一条规则在不同 type 下会排出不同的时刻。
+        assertEquals(LocalDateTime.of(2026, 11, 4, 8, 0, 0), next)
     }
 
     @Test
@@ -357,12 +644,11 @@ class ReminderSchedulerTest {
 
         assertEquals(
             candidate,
-            ReminderScheduler.resolveTrigger(
+            resolveAt(
                 entry = entry,
                 planTime = "08:00",
                 candidate = candidate,
                 nowMillis = nowMillis,
-                handledToday = false,
                 repeatKey = weekly(1, 3).key(),
             ),
         )
@@ -384,12 +670,11 @@ class ReminderSchedulerTest {
 
         assertEquals(
             candidate,
-            ReminderScheduler.resolveTrigger(
+            resolveAt(
                 entry = entry,
                 planTime = "08:00",
                 candidate = candidate,
                 nowMillis = nowMillis,
-                handledToday = false,
                 repeatKey = newRule.key(),
             ),
         )
@@ -405,12 +690,11 @@ class ReminderSchedulerTest {
         )
         assertEquals(
             nowMillis + 60_000,
-            ReminderScheduler.resolveTrigger(
+            resolveAt(
                 entry = entry,
                 planTime = "08:00",
                 candidate = nowMillis + 600_000,
                 nowMillis = nowMillis,
-                handledToday = false,
                 repeatKey = rule.key(),
             ),
         )
@@ -422,12 +706,11 @@ class ReminderSchedulerTest {
         val entry = AlarmStateEntry(scheduledTime = "08:00", nextTriggerAt = nowMillis + 60_000)
         assertEquals(
             nowMillis + 600_000,
-            ReminderScheduler.resolveTrigger(
+            resolveAt(
                 entry = entry,
                 planTime = "08:00",
                 candidate = nowMillis + 600_000,
                 nowMillis = nowMillis,
-                handledToday = false,
                 repeatKey = RepeatRule().key(),
             ),
         )
@@ -442,6 +725,70 @@ class ReminderSchedulerTest {
     }
 
     // ---------- 响完之后续排 ----------
+
+    // ---------- 稍后提醒顶替了这一顿 ----------
+
+    /**
+     * 「稍后提醒」是**顶替**这一顿的每日闹钟，不是追加一个。
+     *
+     * 重建路径（进程重启 / 强停之后重排）也必须守这条：
+     * 每日闹钟若还落在被顶替的那一顿上 → 每日闹钟与稍后提醒各响一次 →
+     * **同一顿药两次通知** → 老人可能因此吃两次药。
+     */
+    @Test
+    fun `这一顿被稍后提醒顶替时 每日闹钟排到下一个服药日`() {
+        val plan = snapshot()
+        val pending = PendingSnooze(
+            plan = plan,
+            triggerAt = LocalDateTime.of(2026, 11, 4, 8, 5)
+                .atZone(zone).toInstant().toEpochMilli(),
+            occurrenceDate = "2026-11-04",
+        )
+        val now = LocalDateTime.of(2026, 11, 4, 7, 55)
+
+        // ⚠️ **状态表是空的**（解码失败 / 被清空）——这正是最危险的那种情况：
+        // 没有 handledDate，每日闹钟会排到今天 08:00，跟稍后提醒撞车。
+        val schedule = ReminderScheduler.planSchedule(
+            entry = null,
+            plan = plan,
+            now = now,
+            pendingSnooze = pending,
+        )
+
+        assertEquals(
+            "被顶替的这一顿不能再排每日闹钟（下一个服药日 08:00）",
+            LocalDateTime.of(2026, 11, 5, 8, 0),
+            java.time.Instant.ofEpochMilli(schedule!!.triggerAt!!)
+                .atZone(zone).toLocalDateTime(),
+        )
+        assertEquals("2026-11-04", schedule.entry.handledDate)
+    }
+
+    @Test
+    fun `昨天的稍后提醒不影响今天的每日闹钟`() {
+        val plan = snapshot()
+        val pending = PendingSnooze(
+            plan = plan,
+            triggerAt = LocalDateTime.of(2026, 11, 4, 8, 5)
+                .atZone(zone).toInstant().toEpochMilli(),
+            occurrenceDate = "2026-11-03",
+        )
+        val now = LocalDateTime.of(2026, 11, 4, 7, 55)
+
+        val schedule = ReminderScheduler.planSchedule(
+            entry = null,
+            plan = plan,
+            now = now,
+            pendingSnooze = pending,
+        )
+
+        assertEquals(
+            "今天这一顿没被顶替，闹钟照旧排今天",
+            LocalDateTime.of(2026, 11, 4, 8, 0),
+            java.time.Instant.ofEpochMilli(schedule!!.triggerAt!!)
+                .atZone(zone).toLocalDateTime(),
+        )
+    }
 
     private fun snapshot(repeat: RepeatRule = RepeatRule()) = PlanSnapshot(
         localId = 1L,

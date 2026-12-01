@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.smartmedication.assistant.domain.model.LocalPlan
 import com.smartmedication.assistant.ui.components.BackButton
+import com.smartmedication.assistant.ui.components.ErrorExit
 import com.smartmedication.assistant.ui.components.LoadErrorView
 import com.smartmedication.assistant.ui.components.LoadingView
 import com.smartmedication.assistant.ui.components.SmaGroupCard
@@ -151,7 +152,7 @@ private fun PlanListContent(
         is UiState.Error -> {
             LoadErrorView(
                 message = current.message,
-                onRetry = onRetry,
+                exit = ErrorExit.Retry(onRetry),
                 modifier = modifier.fillMaxSize(),
             )
             return

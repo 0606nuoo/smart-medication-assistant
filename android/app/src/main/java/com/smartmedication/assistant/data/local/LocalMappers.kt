@@ -37,6 +37,7 @@ internal fun LocalRecordEntity.toDomain(): LocalDoseRecord = LocalDoseRecord(
     status = status,
     confirmedAt = confirmTime?.let { parseConfirmTime(it) },
     delayMinutes = delayMinutes,
+    snoozeUntil = snoozeUntil,
     verified = verified,
 )
 

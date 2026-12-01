@@ -27,6 +27,7 @@ import com.smartmedication.assistant.domain.model.RecordsGroup
 import com.smartmedication.assistant.domain.model.DetectedMedicine
 import com.smartmedication.assistant.domain.model.MedicineDifference
 import com.smartmedication.assistant.domain.model.VerifyResult
+import com.smartmedication.assistant.ui.components.ErrorExit
 import com.smartmedication.assistant.ui.components.LoadErrorView
 import com.smartmedication.assistant.ui.components.UiState
 import com.smartmedication.assistant.ui.home.HomeContent
@@ -345,7 +346,7 @@ class ScreensTest {
             SmaTheme {
                 LoadErrorView(
                     message = "网络连接失败，请检查网络后重试",
-                    onRetry = {},
+                    exit = ErrorExit.Retry {},
                 )
             }
         }
@@ -471,9 +472,15 @@ class ScreensTest {
         assertEquals("还没到 08:00 的服药时间", message)
     }
 
-    /** 已经过了时间就点 → 不进提醒页，弹另一句提示。 */
+    /**
+     * 过了时间就点 → **照样进提醒页**。
+     *
+     * ⚠️ **闸门没有晚侧**：「晚了」从不构成拒绝服务的理由。
+     * 而且「待确认」（过了 +60 分还没确认）的唯一解药就是打开提醒页——
+     * 挡在门外就是一句没人能执行的提示（状态说「待确认」、入口说「不许进」）。
+     */
     @Test
-    fun 过了时间点计划行不进去只弹提示() {
+    fun 过了时间点计划行照样进提醒页() {
         var openedId: Long? = null
         var message: String? = null
         composeRule.setContent {
@@ -497,8 +504,79 @@ class ScreensTest {
         }
 
         composeRule.onNodeWithTag("plan-row-7").performClick()
-        assertEquals(null, openedId)
-        assertEquals("已经过了 08:00 的服药时间，请打开通知栏里的提醒", message)
+        assertEquals(7L, openedId)
+        assertEquals(null, message)
+    }
+
+    /**
+     * 过了很久（+90 分）点 → **照样进提醒页**。
+     *
+     * 这一条钉的是「到点之后一直进得去」这条保证的界面侧。
+     */
+    @Test
+    fun 过了很久点计划行照样进提醒页() {
+        var openedId: Long? = null
+        composeRule.setContent {
+            SmaTheme {
+                HomeContent(
+                    state = UiState.Ready(
+                        HomeData(
+                            date = "2026-12-01",
+                            nextPlan = null,
+                            entries = listOf(
+                                LocalTodayEntry(7L, "早间服药", "08:00", DoseStatus.PENDING)
+                            ),
+                        )
+                    ),
+                    onRetry = {},
+                    onOpenReminder = { openedId = it },
+                    now = { LocalDateTime.parse("2026-12-01T09:30") },
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("plan-row-7").performClick()
+        assertEquals(7L, openedId)
+    }
+
+    /**
+     * 这一顿今天响过提醒 → **无视时刻一律进得去**。
+     *
+     * 这是「刚发了通知却点不进去」那条路的兜底：
+     * 闸门要同时看「列表算出来那天」与「点击那一刻的实时时钟」，
+     * 两个时钟一旦不一致（系统时间被拨过）就会误判成「还没到 xx 的服药时间」——
+     * 而通知刚刚才发过。
+     */
+    @Test
+    fun 已经响过提醒的计划行无视时刻进得去() {
+        var openedId: Long? = null
+        var message: String? = null
+        composeRule.setContent {
+            SmaTheme {
+                HomeContent(
+                    state = UiState.Ready(
+                        HomeData(
+                            date = "2026-12-01",
+                            nextPlan = null,
+                            entries = listOf(
+                                LocalTodayEntry(7L, "早间服药", "08:00", DoseStatus.PENDING)
+                            ),
+                            remindedPlanIds = setOf(7L),
+                        )
+                    ),
+                    onRetry = {},
+                    onOpenReminder = { openedId = it },
+                    onNotify = { message = it },
+                    // 列表的日期与真实时钟对不上（时钟被拨过）→
+                    // 没有 alreadyReminded 的话这里会误判成「还没到」。
+                    now = { LocalDateTime.parse("2026-12-01T07:00") },
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("plan-row-7").performClick()
+        assertEquals(7L, openedId)
+        assertEquals(null, message)
     }
 
     /** 计划行可点 —— 老人得知道整行能点。 */

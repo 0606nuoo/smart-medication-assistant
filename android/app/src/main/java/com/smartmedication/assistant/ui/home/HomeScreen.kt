@@ -31,10 +31,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.smartmedication.assistant.data.sync.SyncStatus
+import com.smartmedication.assistant.domain.DoseTiming
 import com.smartmedication.assistant.domain.DoseWindow
 import com.smartmedication.assistant.domain.DoseWindowState
 import com.smartmedication.assistant.domain.TimeFormat
 import com.smartmedication.assistant.domain.model.LocalPlan
+import com.smartmedication.assistant.ui.components.ErrorExit
 import com.smartmedication.assistant.ui.components.LoadErrorView
 import com.smartmedication.assistant.ui.components.LoadingView
 import com.smartmedication.assistant.ui.components.SmaChevron
@@ -162,7 +164,7 @@ internal fun HomeContent(
 
         is UiState.Error -> LoadErrorView(
             message = current.message,
-            onRetry = onRetry,
+            exit = ErrorExit.Retry(onRetry),
             modifier = modifier.fillMaxSize(),
         )
 
@@ -225,6 +227,7 @@ private fun TodayContent(
                 next = today.nextPlan,
                 nextDate = today.nextDoseDate,
                 nextDosePlan = today.nextDosePlan,
+                nextTiming = today.nextTiming,
             )
         }
 
@@ -241,36 +244,57 @@ private fun TodayContent(
                     )
                 } else {
                     today.entries.forEachIndexed { index, entry ->
+                        // ⚠️ **显示的是「生效时刻」**：这一顿被推迟过就显示推迟后的
+                        // （08:10），原定时刻放在副标题里（「原定 08:00 · 已推迟」）。
+                        val entryTime = displayDoseTime(entry.time, entry.delayedTime)
                         SmaGroupRow(
-                            title = "${entry.time}  ${entry.title}",
-                            subtitle = null,
+                            title = "$entryTime  ${entry.title}",
+                            subtitle = delayedHint(entry.time, entry.delayedTime),
                             icon = Icons.Outlined.Medication,
                             iconBackground = MaterialTheme.colorScheme.primaryContainer,
                             iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
                             divider = index != today.entries.lastIndex,
                             testTag = "plan-row-${entry.planLocalId}",
                             // 点计划行 = 进这一条的服药提醒页。
-                            // 但只在**这一顿的时间窗口内**才进得去
-                            // （提前 30 分钟 ~ 晚 60 分钟，见 DoseWindow）。
-                            // 窗外点了不动，只弹一句提示——
-                            // 老人早到/晚到都不该被挡在「该吃药」这件事之外。
+                            //
+                            // 只在**这一顿的时间窗口内**才进得去
+                            // （提前 10 分钟，见 DoseWindow）——
+                            // 窗外点了不动，只弹一句提示。
+                            //
+                            // ⚠️ **闸门看的是「生效时刻」**：这一顿被推迟到 08:10，
+                            // 就按 08:10 开窗——按原定的 08:00 判，
+                            // 老人会在 08:00 之前被放进去（或被挡住），跟闹钟对不上。
+                            //
+                            // ⚠️ **到点之后一直进得去**，没有「晚侧」闸门：
+                            // 「晚了」从不构成拒绝服务的理由；
+                            // 而「待确认」（过了 +60 分还没确认）的唯一解药
+                            // 就是打开提醒页 —— 挡在门外就是一句没人能执行的提示。
+                            //
+                            // ⚠️ **这一顿今天响过提醒 → 无视时刻一律放行**：
+                            // 通知都发了，这一行就一定进得去。
+                            // 闸门要同时看「列表算出来那天」与「点击那一刻的实时时钟」，
+                            // 两个时钟一旦不一致（系统时间被拨过）就会误判成
+                            // 「还没到 xx 的服药时间」—— 而通知刚刚才发过。
                             onClick = {
-                                when (DoseWindow.stateOf(entry.time, listDate, now())) {
+                                val alreadyReminded =
+                                    entry.planLocalId in today.remindedPlanIds
+                                when (
+                                    DoseWindow.stateOf(
+                                        planTime = entryTime,
+                                        date = listDate,
+                                        now = now(),
+                                        alreadyReminded = alreadyReminded,
+                                    )
+                                ) {
                                     DoseWindowState.WITHIN -> onOpenReminder(entry.planLocalId)
 
                                     DoseWindowState.TOO_EARLY ->
-                                        onNotify("还没到 ${entry.time} 的服药时间")
-
-                                    // ⚠️ 「已经过了」容易被读成「今天不用吃了」——
-                                    // 那是一句假事实。这一顿照样能吃，
-                                    // 所以把路指出来：通知栏里那条提醒还在。
-                                    DoseWindowState.TOO_LATE ->
-                                        onNotify("已经过了 ${entry.time} 的服药时间，请打开通知栏里的提醒")
+                                        onNotify("还没到 $entryTime 的服药时间")
 
                                     // 列表停在昨天（App 停在前台跨了零点）。
                                     // 放进去的话，昨天那顿会被记到今天。
                                     DoseWindowState.EXPIRED ->
-                                        onNotify("这一顿已经过期了，请重新打开首页")
+                                        onNotify("这一顿已经过期了，正在更新")
                                 }
                             },
                             trailing = {
@@ -373,6 +397,7 @@ private fun NextDoseCard(
     next: LocalPlan?,
     nextDate: LocalDate?,
     nextDosePlan: LocalPlan?,
+    nextTiming: DoseTiming?,
 ) {
     val displayedPlan = next ?: nextDosePlan
     if (displayedPlan == null) {
@@ -421,13 +446,29 @@ private fun NextDoseCard(
             // 时间不合法时不能留白——空白看着像"没加载出来"，
             // 其实是这个计划的时间有问题（后端不校验 time，客户端表单会拦）。
             // 说清楚比留白强。
-            if (TimeFormat.isValid(displayedPlan.time)) {
-                Text(displayedPlan.time, style = MaterialTheme.typography.displaySmall)
+            //
+            // ⚠️ **显示的是「生效时刻」**：老人点了「10 分钟后提醒」，
+            // 这一顿已经是 08:10 了 —— 显示 08:00 就是跟闹钟对着干。
+            val scheduledTime = nextTiming?.scheduledTime ?: displayedPlan.time
+            val delayedTime = nextTiming
+                ?.takeIf { it.delayed }
+                ?.effectiveTime
+            val displayTime = displayDoseTime(scheduledTime, delayedTime)
+            if (TimeFormat.isValid(displayTime)) {
+                Text(displayTime, style = MaterialTheme.typography.displaySmall)
             } else {
                 Text(
                     "时间未设置",
                     style = MaterialTheme.typography.headlineSmall,
                     color = MaterialTheme.colorScheme.error,
+                )
+            }
+            // 推迟过就把原定时刻摆出来：老人一眼知道「不是我记错了，是我自己推迟的」。
+            delayedHint(scheduledTime, delayedTime)?.let { hint ->
+                Spacer(Modifier.height(Dimens.SpaceXs))
+                Text(
+                    text = hint,
+                    style = MaterialTheme.typography.titleMedium,
                 )
             }
             Spacer(Modifier.height(Dimens.SpaceMd))

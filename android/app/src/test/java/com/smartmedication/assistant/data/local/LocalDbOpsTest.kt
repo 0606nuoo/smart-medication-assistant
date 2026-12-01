@@ -211,6 +211,78 @@ class LocalDbOpsTest {
     }
 
     @Test
+    fun `确认服用改写同一条记录时推延时刻被清掉`() {
+        // 稍后提醒把这一顿推到 08:10；老人后来点了「已服用」→
+        // 同一条记录被改写，「推迟」这件事就此结束，
+        // 首页不该再显示「已推迟 08:10」。
+        var db = LocalDb()
+        db = LocalDbOps.upsertRecord(
+            db,
+            LocalRecordEntity(
+                localId = 0L,
+                planLocalId = 1L,
+                date = "2026-11-15",
+                time = "08:00",
+                status = DoseStatus.PENDING,
+                op = RecordOp.SNOOZE,
+                delayMinutes = 10,
+                snoozeUntil = 1_763_000_000_000L,
+            ),
+        )
+        db = LocalDbOps.upsertRecord(
+            db,
+            LocalRecordEntity(
+                localId = 0L,
+                planLocalId = 1L,
+                date = "2026-11-15",
+                time = "08:00",
+                status = DoseStatus.COMPLETED,
+                op = RecordOp.CONFIRM,
+            ),
+        )
+
+        assertEquals(1, db.records.size)
+        assertNull("吃完就没有推延时刻了", db.records.single().snoozeUntil)
+    }
+
+    @Test
+    fun `二次稍后提醒覆盖上一次的推延时刻`() {
+        // 07:55 点「10 分钟后提醒」→ 08:05；08:00 又点一次「10 分钟后提醒」→ 08:10。
+        // 第二次的推延时刻是**重新算的绝对时刻**，不是「上一次的 + 10 分钟」。
+        var db = LocalDb()
+        db = LocalDbOps.upsertRecord(
+            db,
+            LocalRecordEntity(
+                localId = 0L,
+                planLocalId = 1L,
+                date = "2026-12-01",
+                time = "08:00",
+                status = DoseStatus.PENDING,
+                op = RecordOp.SNOOZE,
+                delayMinutes = 10,
+                snoozeUntil = 1_763_000_000_000L,
+            ),
+        )
+        db = LocalDbOps.upsertRecord(
+            db,
+            LocalRecordEntity(
+                localId = 0L,
+                planLocalId = 1L,
+                date = "2026-12-01",
+                time = "08:00",
+                status = DoseStatus.PENDING,
+                op = RecordOp.SNOOZE,
+                delayMinutes = 10,
+                snoozeUntil = 1_763_000_600_000L,
+            ),
+        )
+
+        assertEquals("同一天同一条计划只有一条记录", 1, db.records.size)
+        assertEquals(1_763_000_600_000L, db.records.single().snoozeUntil)
+        assertEquals(RecordOp.SNOOZE, db.records.single().op)
+    }
+
+    @Test
     fun `不同日期的记录互不影响`() {
         var db = LocalDb()
         db = LocalDbOps.upsertRecord(

@@ -188,7 +188,7 @@ class AppContainer(context: Context) {
      * "删了计划还在响"都是必然的。闹钟链路里没有网络。
      */
     suspend fun rescheduleAlarms() {
-        ReminderSync.rescheduleFromLocal(appContext, localStore, settingsStore)
+        ReminderSync.rescheduleFromLocal(reminderScheduler, localStore)
     }
 
     /**
@@ -220,6 +220,9 @@ class SmaViewModelFactory(private val container: AppContainer) : ViewModelProvid
                 plans = container.localStore.plans,
                 records = container.localStore.records,
                 syncStatus = container.syncEngine.status,
+                // 闹钟状态：首页用它算「今天已经响过提醒」的那些计划，
+                // 好让那一行无视时钟一律进得去。
+                alarmState = container.settingsStore.alarmStateFlow(),
             )
 
         modelClass.isAssignableFrom(RecordsViewModel::class.java) ->
@@ -291,7 +294,9 @@ private class AppDoseActions(
     }
 
     override suspend fun snooze(plan: LocalPlan, delayMinutes: Int, triggerAt: Long) {
-        records.snooze(plan, delayMinutes)
+        // ⚠️ **推延时刻要落盘**（`snoozeUntil = triggerAt`）：
+        // 首页靠它显示「下一次服药 08:10」，重启后也靠它重建那次稍后提醒。
+        records.snooze(plan, delayMinutes, snoozeUntil = triggerAt)
         // ⚠️ **顶替，不是追加**：scheduleSnooze 内部会撤掉这一顿的每日闹钟，
         // 再把下一个服药日的闹钟排回来——否则同一顿药会响两次。
         scheduler.scheduleSnooze(plan.toAlarmSnapshot(), triggerAt)

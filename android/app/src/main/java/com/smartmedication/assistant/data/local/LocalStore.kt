@@ -6,8 +6,11 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.smartmedication.assistant.alarm.PendingSnooze
 import com.smartmedication.assistant.alarm.PlanSnapshot
+import com.smartmedication.assistant.domain.DoseStatus
 import com.smartmedication.assistant.domain.PlanSyncState
+import com.smartmedication.assistant.domain.RecordOp
 import com.smartmedication.assistant.domain.model.LocalDoseRecord
 import com.smartmedication.assistant.domain.model.LocalPlan
 import kotlinx.coroutines.flow.Flow
@@ -89,6 +92,17 @@ class LocalStore(context: Context) : LocalDbGateway {
      */
     suspend fun alarmSnapshots(): List<PlanSnapshot> =
         toAlarmSnapshots(snapshot().plans)
+
+    /**
+     * 还没到期的「稍后提醒」。
+     *
+     * 系统闹钟表在重启 / 强停 / 应用更新之后是空的 → 那次稍后提醒会丢。
+     * 推延时刻落了盘，这里就能把它**重建**出来（见 [toPendingSnoozes]）。
+     */
+    suspend fun pendingSnoozes(now: Long = System.currentTimeMillis()): List<PendingSnooze> {
+        val current = snapshot()
+        return toPendingSnoozes(plans = current.plans, records = current.records, now = now)
+    }
 
     /**
      * 解析本地库。
@@ -180,3 +194,38 @@ internal fun toAlarmSnapshots(plans: List<LocalPlanEntity>): List<PlanSnapshot> 
                 repeat = it.repeat,
             )
         }
+
+/**
+ * 还没到期的「稍后提醒」——**系统闹钟表被清空后要靠它重建**。
+ *
+ * 手机重启 / 应用被强停 / 应用更新之后，系统里的闹钟全没了。
+ * 只存了相对量「推迟 10 分钟」是重建不出来的（不知道是从哪一刻推的），
+ * 必须有**绝对时刻**（`snoozeUntil`）才能把那次提醒重新排回去。
+ *
+ * ⚠️ **过期的不重建**：那次提醒已经响过了，再排一次 = 同一顿药两次通知。
+ * ⚠️ **没有推延时刻的不重建**：老版本写的记录只有相对量，重建不出来。
+ */
+internal fun toPendingSnoozes(
+    plans: List<LocalPlanEntity>,
+    records: List<LocalRecordEntity>,
+    now: Long,
+): List<PendingSnooze> {
+    // 复用排闹钟用的那份快照映射：**PlanSnapshot 只有一处构造**，
+    // 不用在这里把 localId/title/time/medicines/repeat 再抄一遍。
+    // 顺带把墓碑（待删除的计划）滤掉——计划已经删了，提醒不该再响。
+    val plansById = toAlarmSnapshots(plans).associateBy { it.localId }
+    return records
+        // 只有「稍后提醒」的待完成记录才对应一次待发的提醒。
+        .filter { it.op == RecordOp.SNOOZE && it.status == DoseStatus.PENDING }
+        .mapNotNull { record ->
+            val triggerAt = record.snoozeUntil ?: return@mapNotNull null
+            if (triggerAt <= now) return@mapNotNull null
+            val plan = plansById[record.planLocalId] ?: return@mapNotNull null
+            PendingSnooze(
+                plan = plan,
+                triggerAt = triggerAt,
+                // 这一顿归属的那一天：用来判断「被顶替的是不是今天这一顿」。
+                occurrenceDate = record.date,
+            )
+        }
+}

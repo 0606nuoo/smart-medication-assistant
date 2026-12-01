@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.CircularProgressIndicator
@@ -40,14 +41,40 @@ fun LoadingView(modifier: Modifier = Modifier) {
 }
 
 /**
- * 加载失败。三块内容缺一不可：失败标题、原因、重试按钮。
+ * 失败态的**出路**。
+ *
+ * ⚠️ **「不可重试」与「没有出路」不能同时成立**——
+ * 一个既不能重试、又一颗按钮都没有的错误页是**死胡同**：
+ * 老人停在那里，除了杀进程没有别的办法。
+ *
+ * 用类型把这件事钉死：出路要么是 [Retry]（再试一次），
+ * 要么是 [Back]（走人）——**不可能两者都没有**。
+ */
+sealed interface ErrorExit {
+    /** 再试一次（读盘失败这类，重试一次可能就好了）。 */
+    data class Retry(val onRetry: () -> Unit) : ErrorExit
+
+    /**
+     * 走人（计划被删了这类，重试一百次也是这个结果）。
+     *
+     * 一颗永远会再失败的重试按钮比没有还糟——老人点了它界面毫无反应，
+     * 于是以为 App 坏了。
+     */
+    data class Back(val onBack: () -> Unit) : ErrorExit
+}
+
+/**
+ * 加载失败。三块内容缺一不可：失败标题、原因、出路按钮。
  *
  * [message] 已经是能直接给老人看的中文，原样透出，不要再包一层。
+ *
+ * @param exit 这条路走得出去吗：[ErrorExit.Retry] 给「重试」，
+ *   [ErrorExit.Back] 给「返回」。**两者必居其一**——见 [ErrorExit]。
  */
 @Composable
 fun LoadErrorView(
     message: String,
-    onRetry: () -> Unit,
+    exit: ErrorExit,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -72,11 +99,23 @@ fun LoadErrorView(
             textAlign = TextAlign.Center,
         )
         Spacer(Modifier.height(Dimens.SpaceLg))
-        // 「重试」是老人唯一的补救入口，必须够大——原来只有 M3 默认的 40dp。
-        SmaButton(onClick = onRetry) {
-            Icon(Icons.Outlined.Refresh, contentDescription = null)
-            Spacer(Modifier.size(Dimens.SpaceSm))
-            Text("重试")
+        when (exit) {
+            is ErrorExit.Retry -> {
+                // 「重试」是老人唯一的补救入口，必须够大——原来只有 M3 默认的 40dp。
+                SmaButton(onClick = exit.onRetry) {
+                    Icon(Icons.Outlined.Refresh, contentDescription = null)
+                    Spacer(Modifier.size(Dimens.SpaceSm))
+                    Text("重试")
+                }
+            }
+            is ErrorExit.Back -> {
+                // 重试没用（重试一百次还是这个结果）→ 给一条真正走得出去的路。
+                SmaButton(onClick = exit.onBack) {
+                    Icon(Icons.Outlined.ArrowBack, contentDescription = null)
+                    Spacer(Modifier.size(Dimens.SpaceSm))
+                    Text("返回")
+                }
+            }
         }
     }
 }

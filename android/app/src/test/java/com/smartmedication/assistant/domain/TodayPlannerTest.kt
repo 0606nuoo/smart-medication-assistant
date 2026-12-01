@@ -10,6 +10,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.LocalDateTime
+import java.time.ZoneId
 
 /**
  * 客户端挑"下一顿"的规则。
@@ -45,6 +46,24 @@ class TodayPlannerTest {
         date = date,
         time = time,
         status = status,
+    )
+
+    /** 稍后提醒留下的记录：推到 [target] 那一刻。 */
+    private fun snoozeRecord(
+        planLocalId: Long,
+        date: String,
+        time: String,
+        target: LocalDateTime,
+        status: DoseStatus = DoseStatus.PENDING,
+    ) = LocalDoseRecord(
+        localId = planLocalId * 100 + 7,
+        planLocalId = planLocalId,
+        titleSnapshot = "服药",
+        date = date,
+        time = time,
+        status = status,
+        delayMinutes = 10,
+        snoozeUntil = target.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli(),
     )
 
     @Test
@@ -419,6 +438,73 @@ class TodayPlannerTest {
                 at(7, 0),
             ).map { it.planLocalId },
         )
+    }
+
+    // ---------- 稍后提醒：这一顿的时刻被推走了 ----------
+
+    /**
+     * 老人点了「10 分钟后提醒」之后，这一顿的真实时刻就变了。
+     *
+     * 列表、卡片、闸门、漏服判定**全都得用同一个时刻**，
+     * 否则界面说 08:00、闹钟 08:10 响、状态在 09:00 就报「待确认」。
+     */
+    @Test
+    fun `推延之后这一顿显示推延的时刻`() {
+        val entries = TodayPlanner.todayEntries(
+            listOf(plan(1, "早", "08:00")),
+            listOf(snoozeRecord(1, TODAY, "08:00", at(8, 10))),
+            at(8, 0),
+        )
+
+        val entry = entries.single()
+        assertEquals("原定时刻不变", "08:00", entry.time)
+        assertEquals("推延后的时刻要单独给出来", "08:10", entry.delayedTime)
+    }
+
+    @Test
+    fun `推延之后按推延的时刻排序`() {
+        // 08:00 那一顿推到 08:10，08:05 那一顿不动 →
+        // 列表顺序应该按 08:05、08:10 排（界面上显示的也是这两个时刻）。
+        val plans = listOf(plan(1, "早", "08:00"), plan(2, "午", "08:05"))
+        val records = listOf(snoozeRecord(1, TODAY, "08:00", at(8, 10)))
+
+        val entries = TodayPlanner.todayEntries(plans, records, at(8, 0))
+
+        assertEquals(listOf(2L, 1L), entries.map { it.planLocalId })
+    }
+
+    @Test
+    fun `推延之后下一顿按推延的时刻挑`() {
+        // 08:12 时：08:05 那一顿已经过了，08:00 那一顿推到 08:10 也过了 →
+        // 回选**生效时刻最早**的那一顿（08:05），而不是原定时刻最早的（08:00）。
+        val plans = listOf(plan(1, "早", "08:00"), plan(2, "午", "08:05"))
+        val records = listOf(snoozeRecord(1, TODAY, "08:00", at(8, 10)))
+
+        val next = TodayPlanner.nextDose(plans, records, at(8, 12))
+
+        assertEquals(2L, next?.localId)
+    }
+
+    @Test
+    fun `推延之后漏服从推延的时刻起算`() {
+        val records = listOf(snoozeRecord(1, TODAY, "08:00", at(8, 10)))
+
+        // 08:00 + 60 分钟 = 09:00 就报「待确认」的话，
+        // 08:10 的提醒**还没响**就说漏服——那时候药还没提醒呢。
+        val before = TodayPlanner.todayEntries(
+            listOf(plan(1, "早", "08:00")),
+            records,
+            at(9, 0),
+        )
+        assertEquals(DoseStatus.PENDING, before.single().status)
+
+        // 08:10 + 60 分钟 = 09:10：这一整分钟才算漏服。
+        val after = TodayPlanner.todayEntries(
+            listOf(plan(1, "早", "08:00")),
+            records,
+            at(9, 10),
+        )
+        assertEquals(DoseStatus.UNCONFIRMED, after.single().status)
     }
 
     private fun at(hour: Int, minute: Int, second: Int = 0) =

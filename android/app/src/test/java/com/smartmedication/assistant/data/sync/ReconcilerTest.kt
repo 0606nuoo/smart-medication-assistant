@@ -647,6 +647,35 @@ class ReconcilerTest {
     }
 
     @Test
+    fun `远端记录不会清掉本机的推延时刻`() {
+        // 推延时刻**只在本机**（后端镜像里没有这个字段）。
+        // 远端把这条记录拉回来时，本机的「推到 08:10」必须原样保住——
+        // 弄丢了，首页就又显示成原定的 08:00，跟闹钟对着干。
+        val merge = Reconciler.mergeRecords(
+            local = listOf(
+                record(
+                    syncState = RecordSyncState.PENDING_UPLOAD,
+                    date = "2026-11-15",
+                    time = "08:00",
+                    snoozeUntil = 1_763_000_000_000L,
+                )
+            ),
+            remote = listOf(
+                RecordsGroup(
+                    date = "2026-11-15",
+                    records = listOf(
+                        DoseRecord(time = "08:00", title = "早间服药", status = DoseStatus.PENDING),
+                    ),
+                )
+            ),
+            plans = listOf(localPlan(remoteId = 7)),
+            nextLocalId = 20L,
+        )
+
+        assertEquals(1_763_000_000_000L, merge.records.single().snoozeUntil)
+    }
+
+    @Test
     fun `远端记录按名称快照反查本地计划`() {
         // /records 不带 plan_id：挂不上本地计划的话，
         // 别的设备已经吃过的药，本机仍会算进"下一顿"——老人会再吃一次。
@@ -752,6 +781,7 @@ class ReconcilerTest {
         date: String = "2026-11-15",
         time: String = "08:00",
         title: String? = "早间服药",
+        snoozeUntil: Long? = null,
     ) = LocalRecordEntity(
         localId = 10L,
         planLocalId = 1L,
@@ -760,5 +790,6 @@ class ReconcilerTest {
         time = time,
         status = DoseStatus.COMPLETED,
         syncState = syncState,
+        snoozeUntil = snoozeUntil,
     )
 }
