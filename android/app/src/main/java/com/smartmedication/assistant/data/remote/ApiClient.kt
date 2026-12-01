@@ -70,6 +70,7 @@ class ApiClient(
      */
     private val verifyClient: OkHttpClient by lazy {
         httpClient.newBuilder()
+            .connectTimeout(DEFAULT_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .callTimeout(VERIFY_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .readTimeout(VERIFY_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .writeTimeout(VERIFY_WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
@@ -415,8 +416,27 @@ class ApiClient(
         /** multipart 里的文本字段：必须显式声明 charset，中文才不会乱码。 */
         private val TEXT_MEDIA_TYPE = "text/plain; charset=utf-8".toMediaType()
 
-        /** 单次请求的默认等待上限。弱信号下连接可能既不报错也不返回，页面会一直转圈。 */
-        val DEFAULT_TIMEOUT_SECONDS: Long = 15
+        /**
+         * **连接**超时：TCP 握手慢是弱网下的常态（老人常用场景）。
+         *
+         * ⚠️ OkHttp 的默认值里，`connectTimeout` 是 10 秒、`readTimeout` 也是 10 秒，
+         * 而 `callTimeout` 只是总闸——只设总闸的话，「连接成功但迟迟读不到响应」
+         * 会在 10 秒的 readTimeout 上被判成「网络连接失败」，
+         * 可服务器那边其实还在算（拍照核对要十几秒）。
+         *
+         * 所以 connect / read / write 三档都要**显式**给足，
+         * 不能靠 OkHttp 的默认值。
+         */
+        val DEFAULT_CONNECT_TIMEOUT_SECONDS: Long = 15
+
+        /** **读**超时：等服务器响应。 */
+        val DEFAULT_READ_TIMEOUT_SECONDS: Long = 20
+
+        /** **写**超时：发请求体（上传照片）。 */
+        val DEFAULT_WRITE_TIMEOUT_SECONDS: Long = 30
+
+        /** **总**超时：覆盖整个调用（含读响应体）。必须 >= 读超时。 */
+        val DEFAULT_CALL_TIMEOUT_SECONDS: Long = 30
 
         /**
          * 拍照核对的等待上限。
@@ -441,8 +461,14 @@ class ApiClient(
         private const val FORMAT_ERROR_IDENTIFY = "药物识别结果数据格式不正确，请稍后重试"
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
-            // 覆盖整个调用（含读响应体），与 Dart 侧 `.timeout(15s)` 的语义一致。
-            .callTimeout(DEFAULT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            // ⚠️ **四档都要显式设**：只设 callTimeout 的话，readTimeout 仍是
+            // OkHttp 的默认 10 秒——「连上了但迟迟读不到响应」会在 10 秒上
+            // 被判成「网络连接失败」，可服务器那边还在算。
+            .connectTimeout(DEFAULT_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .readTimeout(DEFAULT_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .writeTimeout(DEFAULT_WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            // 总闸：覆盖整个调用（含读响应体），必须 >= 读超时。
+            .callTimeout(DEFAULT_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .build()
 
         /**

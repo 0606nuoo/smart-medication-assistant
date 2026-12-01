@@ -13,6 +13,36 @@ import com.smartmedication.assistant.domain.model.RepeatRule
 import com.smartmedication.assistant.domain.model.UNKNOWN_PLAN_LOCAL_ID
 
 /**
+ * 记录的**匹配键**：日期 + 规范化时刻 + 名称快照。
+ *
+ * ⚠️ **时间两边都规范化**：后端不校验 `time`，远端可能是 `"9:00"`，
+ * 本地是 `"09:00"`，不规范化就会把同一件事当成两条。
+ */
+private data class RecordKey(
+    val date: String,
+    val time: String,
+    val title: String?,
+)
+
+/**
+ * 计划的**身份键**。
+ *
+ * 用来判「这两条是不是同一条计划」——标题 + 规范化时刻 + 药物清单。
+ *
+ * ⚠️ **不含 repeat**：repeat 是**内容**不是身份。
+ * 拿 repeat 判身份会出事：本地待创建的是「每周一三五」，远端有一条
+ * 标题/时间/药物完全相同但 repeat 是「每天」的 → 不认领 → 走 POST
+ * → **建出第二条同名计划 → 两条都排闹钟 → 一天响两次 → 老人吃两次药**。
+ *
+ * 「认领不比 repeat，对账要比 repeat」——这两件事语义不同，别混。
+ */
+private data class PlanIdentityKey(
+    val title: String,
+    val time: String,
+    val medicines: List<LocalMedicineEntity>,
+)
+
+/**
  * 冲突策略。
  *
  * 默认 [LOCAL_WINS]：本地是事实来源，后端是镜像。
@@ -246,11 +276,14 @@ object Reconciler {
 
         // 远端有、本地没有 → 导入。
         val importedPlanIds = mutableListOf<Long>()
+        // ⚠️ **用集合判定，不用线性扫**：
+        // 原来每条远端计划都要 `adopted.any { ... }` 扫一遍本地——O(远端 × 本地)。
+        val adoptedRemoteIds = adopted.mapNotNull { it.remoteId }.toSet()
         for (remotePlan in remote) {
             if (remotePlan.remoteId in matchedRemoteIds) continue
             // 本地已经有同一 remoteId 的行（上面循环里没匹配上说明它不是 SYNCED 状态，
             // 比如 PENDING_DELETE），那就不重复导入。
-            if (adopted.any { it.remoteId == remotePlan.remoteId }) continue
+            if (remotePlan.remoteId in adoptedRemoteIds) continue
 
             val imported = LocalPlanEntity(
                 localId = nextId++,
@@ -326,19 +359,23 @@ object Reconciler {
         // 删一条会把另一条的远端也删掉。
         val takenRemoteIds = local.mapNotNull { it.remoteId }.toSet()
 
+        // ⚠️ **身份键**（判的是「身份」，不是「内容」）：
+        // 标题 + 规范化时刻 + 药物清单（两边都过投影，忽略只有本机有的参考照片）。
+        //
+        // ⚠️ **绝不能把 repeat 放进身份键**：
+        // 认领判的是「这条是不是同一条计划」，而 repeat 是**内容**。
+        // 拿了 repeat 比身份：本地待创建的是「每周一三五」，远端有一条
+        // 标题/时间/药物完全相同但 repeat 是「每天」的 → 不认领 → 走 POST
+        // → **建出第二条同名计划 → 两条都排闹钟 → 一天响两次 → 老人吃两次药**。
+        // 「认领不比 repeat，对账要比 repeat」——这两件事语义不同，别混。
+        val remoteByIdentity = remote.associateBy { it.identityKey() }
+
         return local.map { plan ->
         if (plan.remoteId != null || plan.syncState != PlanSyncState.PENDING_CREATE) {
             plan
         } else {
-            val match = remote.firstOrNull { candidate ->
-                candidate.remoteId !in takenRemoteIds &&
-                    candidate.title == plan.title &&
-                    LocalDbOps.normalizeTime(candidate.time) ==
-                    LocalDbOps.normalizeTime(plan.time) &&
-                    // 参考照片只在本机，比对时忽略（两边都过投影）。
-                    candidate.medicines.map { it.syncComparable() } ==
-                    plan.medicines.map { it.syncComparable() }
-            }
+            val match = remoteByIdentity[plan.identityKey()]
+                ?.takeIf { it.remoteId !in takenRemoteIds }
             if (match == null) {
                 plan
             } else {
@@ -347,6 +384,24 @@ object Reconciler {
         }
         }
     }
+
+    /**
+     * 计划的**身份键**：标题 + 规范化时刻 + 药物清单（过投影）。
+     *
+     * ⚠️ **不含 repeat**——理由见 [adoptMatchingRemote] 的注释。
+     */
+    private fun LocalPlanEntity.identityKey(): PlanIdentityKey = PlanIdentityKey(
+        title = title,
+        time = LocalDbOps.normalizeTime(time),
+        medicines = medicines.map { it.syncComparable() },
+    )
+
+    /** 远端计划的身份键。字段与本地一致，药物也过同一个投影。 */
+    private fun RemotePlanSnapshot.identityKey(): PlanIdentityKey = PlanIdentityKey(
+        title = title,
+        time = LocalDbOps.normalizeTime(time),
+        medicines = medicines.map { it.syncComparable() },
+    )
 
     /**
      * 要推给后端的记录操作。
@@ -397,7 +452,6 @@ object Reconciler {
         plans: List<LocalPlanEntity> = emptyList(),
         nextLocalId: Long = local.maxOfOrNull { it.localId + 1 } ?: 1L,
     ): RecordMerge {
-        var merged = local
         var nextId = nextLocalId
 
         // `/records` 不带 plan_id：按**名称快照**反查本地计划。
@@ -407,44 +461,73 @@ object Reconciler {
             plan.title.takeIf { it.isNotBlank() }?.let { it to plan.localId }
         }.toMap()
 
+        // ⚠️ **用索引查找，不用线性扫**。
+        //
+        // 原来每条远端记录都要 `merged.firstOrNull { ... }` 扫一遍本地，
+        // 而且追加用的是 `merged = merged + 新记录`——每次都**拷贝整个列表**。
+        // 1000 条记录时是 50 万次拷贝 + 100 万次比较，每轮同步都跑一遍。
+        //
+        // 索引保留「**第一个**匹配的记录」这个语义（`firstOrNull` 就是这个意思）。
+        val index = LinkedHashMap<RecordKey, LocalRecordEntity>()
+        for (record in local) {
+            index.putIfAbsent(record.recordKey(), record)
+        }
+        /** 这一轮导入的新记录（按遇到顺序追加到末尾）。 */
+        val imported = mutableListOf<LocalRecordEntity>()
+        /** 判定为「其实早就上传成功了」的记录：就地标成已同步。 */
+        val toMarkSynced = mutableSetOf<Long>()
+
         for (group in remote) {
             for (remoteRecord in group.records) {
                 val remoteTime = LocalDbOps.normalizeTime(remoteRecord.time)
-                val key = Triple(group.date, remoteTime, remoteRecord.title)
-                val existing = merged.firstOrNull {
-                    Triple(it.date, LocalDbOps.normalizeTime(it.time), it.titleSnapshot) == key
-                }
-                merged = when {
-                    existing == null -> merged + LocalRecordEntity(
-                        localId = nextId++,
-                        planLocalId = remoteRecord.title?.let { localIdByTitle[it] }
-                            ?: UNKNOWN_PLAN_ID,
-                        remotePlanId = null,
-                        titleSnapshot = remoteRecord.title,
-                        date = group.date,
-                        time = remoteTime,
-                        status = remoteRecord.status,
-                        verified = remoteRecord.verified,
-                        syncState = RecordSyncState.SYNCED,
-                        op = RecordOp.CONFIRM,
-                    )
+                val key = RecordKey(group.date, remoteTime, remoteRecord.title)
+                val existing = index[key]
+                when {
+                    existing == null -> {
+                        val newRecord = LocalRecordEntity(
+                            localId = nextId++,
+                            planLocalId = remoteRecord.title?.let { localIdByTitle[it] }
+                                ?: UNKNOWN_PLAN_ID,
+                            remotePlanId = null,
+                            titleSnapshot = remoteRecord.title,
+                            date = group.date,
+                            time = remoteTime,
+                            status = remoteRecord.status,
+                            verified = remoteRecord.verified,
+                            syncState = RecordSyncState.SYNCED,
+                            op = RecordOp.CONFIRM,
+                        )
+                        imported += newRecord
+                        index[key] = newRecord
+                    }
 
                     existing.syncState == RecordSyncState.PENDING_UPLOAD ->
                         // 其实已经上传过了：就地标记成已同步，别再推一遍。
-                        merged.map {
-                            if (it.localId == existing.localId) {
-                                it.copy(syncState = RecordSyncState.SYNCED)
-                            } else {
-                                it
-                            }
-                        }
+                        toMarkSynced += existing.localId
 
-                    else -> merged
+                    else -> Unit
                 }
             }
         }
+
+        // ⚠️ **一次拼完**：原来每条都重建一次整个列表（O(n²) 的拷贝）。
+        val merged = local.map { record ->
+            if (record.localId in toMarkSynced) {
+                record.copy(syncState = RecordSyncState.SYNCED)
+            } else {
+                record
+            }
+        } + imported
+
         return RecordMerge(records = merged, nextLocalId = nextId)
     }
+
+    /** 记录的**匹配键**：日期 + 规范化时刻 + 名称快照。 */
+    private fun LocalRecordEntity.recordKey(): RecordKey = RecordKey(
+        date = date,
+        time = LocalDbOps.normalizeTime(time),
+        title = titleSnapshot,
+    )
 
     /** 导入的远端记录不知道属于哪个本地计划（`/records` 不带 plan_id）。 */
     const val UNKNOWN_PLAN_ID = UNKNOWN_PLAN_LOCAL_ID

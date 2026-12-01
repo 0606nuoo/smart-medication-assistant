@@ -63,8 +63,13 @@ class AppContainer(context: Context) {
 
     val apiClient: ApiClient = ApiClient(httpClient)
 
-    /** **本地库**：计划与记录的事实来源。 */
-    val localStore: LocalStore = LocalStore(appContext)
+    /**
+     * **本地库**：计划与记录的事实来源。
+     *
+     * ⚠️ **scope 传的是 `appScope`（IO 调度器）**：整库 JSON 解码是重活，
+     * 在主线程做会掉帧——老人点一次「已服用」，界面就卡一下。
+     */
+    val localStore: LocalStore = LocalStore(appContext, appScope)
 
     /** 本地设置与闹钟状态。 */
     val settingsStore: SettingsStore = SettingsStore(appContext)

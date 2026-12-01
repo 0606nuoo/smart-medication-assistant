@@ -49,9 +49,24 @@ class HomeScreenGuardTest {
         )
     }
 
+    /**
+     * 首页要有「开启提醒」的入口。
+     *
+     * 通知权限改成**上下文触发**之后（不再一进 App 就弹系统框），
+     * 未授权时 `NotificationHelper.showReminder` 会**静默跳过**——
+     * 老人开了 App 也收不到提醒，整个 App 就没用了。
+     * 所以这个入口是「不弹窗」的必要配套，不是可选项。
+     */
     @Test
-    fun `服药记录排在今日服药计划与服药计划之间`() {
-        val today = source.indexOf("header = \"今日服药计划\"")
+    fun `首页要有开启提醒的入口`() {
+        assertTrue(
+            "首页要有「开启提醒」入口：通知没授权时通知会被静默跳过",
+            source.contains("开启提醒"),
+        )
+    }
+
+    @Test
+    fun `服药记录排在今日服药计划与服药计划之间`() {        val today = source.indexOf("header = \"今日服药计划\"")
         val records = source.indexOf("title = \"服药记录\"")
         val plans = source.indexOf("title = \"服药计划\"")
 

@@ -368,7 +368,9 @@ private fun RepeatDatePickerDialog(
             DatePicker(state = state)
         },
         confirmButton = {
-            TextButton(
+            // ⚠️ **确认键用 SmaDialogButton**（56dp）：M3 默认的 40dp
+            // 老人点不准，而这颗「确定」是选日期的唯一出口。
+            SmaDialogButton(
                 onClick = {
                     state.selectedDateMillis?.let { millis ->
                         onConfirm(millis.toLocalDate())

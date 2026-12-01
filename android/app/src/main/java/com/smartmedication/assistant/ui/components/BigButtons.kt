@@ -25,6 +25,41 @@ import androidx.compose.ui.unit.dp
 val BigButtonMinHeight = 64.dp
 
 /**
+ * 对话框里**确认**键的最小高度：56dp。
+ *
+ * ⚠️ **不是 64dp**：AGENTS 明说过「对话框里的按钮不套 64dp（会变成怪物）」——
+ * 弹窗本来就矮，64dp 的按钮会把内容挤出去。
+ * ⚠️ **也不能是 M3 默认的 40dp**：那太小，老人点不准。
+ *
+ * 折中取 56dp：比 64 小得多（弹窗撑得住），比 40 大一截（手指甲盖那么大）。
+ */
+val DialogButtonMinHeight = 56.dp
+
+/**
+ * 对话框里的**确认**键。
+ *
+ * 只给**确认**动作用（「确定」「删除」「保存」）——
+ * 取消键仍用默认的 `TextButton`：一个弹窗里两颗都是 56dp 会显得笨重，
+ * 而「取消」不是老人必须点准的那颗。
+ */
+@Composable
+internal fun SmaDialogButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    colors: ButtonColors = ButtonDefaults.textButtonColors(),
+    content: @Composable RowScope.() -> Unit,
+) {
+    TextButton(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = modifier.heightIn(min = DialogButtonMinHeight),
+        colors = colors,
+        content = content,
+    )
+}
+
+/**
  * 主按钮（实心）。
  *
  * 统一 [BigButtonMinHeight]，免得每处自己写 `.height(64.dp)`——

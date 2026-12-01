@@ -9,12 +9,14 @@ import com.smartmedication.assistant.domain.model.RepeatRule
 import com.smartmedication.assistant.domain.model.RepeatType
 import com.smartmedication.assistant.domain.DoseStatus
 import com.smartmedication.assistant.domain.PlanSyncState
+import com.smartmedication.assistant.domain.RecordOp
 import com.smartmedication.assistant.domain.RecordSyncState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.system.measureTimeMillis
 
 /**
  * 对账的规则表，逐条钉住。
@@ -773,6 +775,101 @@ class ReconcilerTest {
             "其实早就上传成功了，别再推一遍",
             RecordSyncState.SYNCED,
             merge.records.single().syncState,
+        )
+    }
+
+    // ---------- 规模护栏：不能是 O(n²) ----------
+
+    /**
+     * 一个会**数遍历次数**的列表。
+     *
+     * ⚠️ **为什么数次数而不是数时间**：墙钟时间受机器与 JIT 影响，同一份代码
+     * 在 CI 与本机可能差好几倍；「扫了多少个元素」是确定的。
+     *
+     * O(n²) 的实现扫的元素数是 n²/2 量级，n=1000 时是 50 万；
+     * 索引实现只扫 n 个。断言的是**量级**，不是精确值。
+     */
+    private class CountingList<T>(private val items: List<T>) : List<T> by items {
+        var scanned = 0
+            private set
+
+        override fun iterator(): Iterator<T> = object : Iterator<T> {
+            private val delegate = items.iterator()
+            override fun hasNext() = delegate.hasNext()
+            override fun next(): T {
+                scanned += 1
+                return delegate.next()
+            }
+        }
+    }
+
+    @Test
+    fun `认领远端计划不是平方复杂度`() {
+        // 1000 条本地待创建计划 + 1000 条远端计划。
+        // 原来每一行都要线性扫一遍远端（1000 × 1000 = 100 万次遍历）。
+        val local = (1..1000).map { i ->
+            localPlan(localId = i.toLong(), title = "计划 $i", time = "08:00")
+        }
+        val remote = (1..1000).map { i ->
+            remotePlan(remoteId = i, title = "计划 $i", time = "08:00")
+        }
+        val counting = CountingList(remote)
+
+        Reconciler.adoptMatchingRemote(local, counting)
+
+        assertTrue(
+            "认领不该是平方复杂度：扫了 ${counting.scanned} 个元素，" +
+                "1000 条时平方实现要扫约 100 万个",
+            counting.scanned < 100_000,
+        )
+    }
+
+    @Test
+    fun `合并记录不是平方复杂度`() {
+        // 1000 条本地记录 + 1000 条远端记录。
+        // 原来每条远端记录都要线性扫一遍本地（1000 × 1000 = 100 万次遍历），
+        // 而且追加用的是 `merged = merged + 新记录`——每次都拷贝整个列表。
+        //
+        // ⚠️ **只数入参的遍历是不够的**：`merged = merged + 新记录` 与
+        // `merged.map { }` 每次都**重建**整个列表，那些拷贝不经过入参，
+        // 数不到。所以这里用**墙钟**给一个宽松的护栏：
+        // 平方实现在 1000 条时要拷贝约 50 万个元素，索引实现几乎不拷。
+        //
+        // 阈值给得很宽（2 秒）：机器慢一点也不会误报，
+        // 而平方实现比线性实现慢两个数量级，噪声抓不住那种差距。
+        val local = (1..1000).map { i ->
+            LocalRecordEntity(
+                localId = i.toLong(),
+                planLocalId = 1L,
+                titleSnapshot = "已有 $i",
+                date = "2026-11-01",
+                time = "08:00",
+                status = DoseStatus.COMPLETED,
+                syncState = RecordSyncState.SYNCED,
+                op = RecordOp.CONFIRM,
+            )
+        }
+        val remote = (1..1000).map { i ->
+            RecordsGroup(
+                date = "2026-11-01",
+                records = listOf(
+                    DoseRecord(
+                        time = "08:00",
+                        title = "远端 $i",
+                        status = DoseStatus.COMPLETED,
+                        verified = false,
+                    )
+                ),
+            )
+        }
+
+        val elapsed = measureTimeMillis {
+            Reconciler.mergeRecords(local, remote)
+        }
+
+        assertTrue(
+            "合并记录不该是平方复杂度：1000 条花了 ${elapsed}ms",
+            elapsed < 2_000,
         )
     }
 

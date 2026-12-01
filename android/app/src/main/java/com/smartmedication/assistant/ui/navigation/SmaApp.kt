@@ -1,9 +1,5 @@
 package com.smartmedication.assistant.ui.navigation
 
-import android.Manifest
-import android.os.Build
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
@@ -17,7 +13,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -27,7 +22,6 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
-import com.smartmedication.assistant.alarm.NotificationHelper
 import com.smartmedication.assistant.di.AppContainer
 import com.smartmedication.assistant.di.SmaViewModelFactory
 import com.smartmedication.assistant.ui.home.HomeScreen
@@ -90,21 +84,12 @@ fun SmaApp(
                 // 不该在返回栈里叠两个提醒页。
                 // 同一条计划重复点 → 已经在栈顶就不再压一层。
                 launchSingleTop = true
+                // ⚠️ **返回栈重置到首页**：老人是在通知栏里看到「该吃药了」
+                // 才点进来的——他脑子里是「回到 App 看看」，不是「回到我刚才
+                // 在看的设置页」。不重置的话，返回键会把他送回刚才那个页，
+                // 多绕一圈。
+                popUpTo(ROUTE_HOME) { inclusive = false }
             }
-        }
-    }
-
-    // 首次进入就问一次通知权限：这个 App 的全部价值就在"到点提醒"，
-    // 没有通知权限等于没有 App。拒绝也不影响使用（设置页里还能再开）。
-    val context = LocalContext.current
-    val notificationPermissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { }
-    LaunchedEffect(Unit) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            !NotificationHelper.areNotificationsEnabled(context)
-        ) {
-            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
 
@@ -141,6 +126,9 @@ fun SmaApp(
                             }
                         },
                         onOpenPlans = { navController.navigate(ROUTE_PLANS) },
+                        // 首页空态那颗「添加服药计划」：直达**新建**表单，
+                        // 不用先去计划列表页再点「新建」。
+                        onCreatePlan = { navController.navigate("plan_form?planLocalId=-1") },
                         onOpenSettings = { navController.navigate(ROUTE_SETTINGS) },
                         // 提示条走**全局那一个**（见上面的 SnackbarHost）——
                         // 首页不要自己再挂一个。

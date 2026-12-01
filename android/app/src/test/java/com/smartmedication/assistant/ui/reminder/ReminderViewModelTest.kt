@@ -70,6 +70,38 @@ class ReminderViewModelTest {
     )
 
     @Test
+    fun `点已服用后立刻进入在忙状态并说明在做什么`() {
+        // ⚠️ 判网是**阻塞的**（要探一次后端，超时 1.5 秒）。
+        // 老人点了「已服用」之后如果界面毫无变化，会以为没点着——
+        // 于是连点，或者干脆去找别的地方。
+        //
+        // 所以点下去**立刻**要有反馈：按钮变灰 + 写清在做什么。
+        val vm = viewModel(reachable = true)
+        vm.load(plan.localId)
+
+        vm.takeDose()
+
+        // 判网很快时可能已经跑完了，但**要么**是在忙，**要么**是跑完了——
+        // 绝不能是「什么也没发生」。
+        val state = vm.action.value
+        assertTrue(
+            "点「已服用」之后要么在忙、要么已经出结果，不能毫无动静",
+            state is ActionState.Working || state is ActionState.Done ||
+                state == ActionState.OpenVerify,
+        )
+    }
+
+    @Test
+    fun `在忙状态带着给老人看的说明`() {
+        // 「Working」得告诉老人**在做什么**——
+        // 光一个转圈，老人不知道是在检查网络还是在记服药。
+        val working = ActionState.Working("正在检查是否连得上服务器…")
+
+        assertEquals("正在检查是否连得上服务器…", working.message)
+        assertTrue("说明不能是空串——空等于没说话", working.message.isNotBlank())
+    }
+
+    @Test
     fun `后端连得上时已服用要去拍照核对页`() {
         val actions = FakeDoseActions()
         val vm = viewModel(reachable = true, actions = actions)

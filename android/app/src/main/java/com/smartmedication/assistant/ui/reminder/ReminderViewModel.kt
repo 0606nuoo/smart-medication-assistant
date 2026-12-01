@@ -30,7 +30,19 @@ import java.time.LocalDateTime
  */
 sealed interface ActionState {
     data object Idle : ActionState
-    data object Working : ActionState
+
+    /**
+     * 正在做一件**要等**的事。
+     *
+     * ⚠️ **带一句给老人看的说明**：判网（探后端）是阻塞的，最坏要等 1.5 秒。
+     * 老人点了「已服用」之后如果界面毫无变化，会以为**没点着**——
+     * 于是连点，或者干脆去找别的地方。
+     *
+     * 光一个转圈也不够：老人不知道是在「检查网络」还是在「记录服药」。
+     *
+     * @param message 说清**在做什么**，不是「请稍候」那种空话。
+     */
+    data class Working(val message: String) : ActionState
 
     /** 点「已服用」而且**有网** → 该进拍照核对页了。 */
     data object OpenVerify : ActionState
@@ -290,14 +302,14 @@ class ReminderViewModel(
      * 别卡住主线程：老人点一下按钮界面就冻住，等于告诉他「App 死了」。
      */
     fun takeDose() {
-        if (_action.value == ActionState.Working) return
+        if (_action.value is ActionState.Working) return
         val plan = currentPlan
         if (plan == null) {
             // 没加载到计划就不猜：宁可让用户点重试，也不能记到错的计划头上。
             _action.value = ActionState.Failed("还没加载好，请稍后再试")
             return
         }
-        runActionState {
+        runActionState(workingMessage = "正在检查是否连得上服务器…") {
             if (backendConnectivity.canReach()) {
                 ActionState.OpenVerify
             } else {
@@ -321,7 +333,7 @@ class ReminderViewModel(
      * 状态保持"待完成"（"稍后提醒"不是"延迟完成"），
      * 闹钟按**本机时钟**排：`now + 延迟`。
      */
-    fun snooze() = runAction {
+    fun snooze() = runAction(workingMessage = "正在安排稍后提醒…") {
         // 文案是**给老人看的**：这句会原样显示出来，
         // 别写"还没有加载到计划"那种给开发者看的话。
         val plan = currentPlan ?: error("还没加载好，请稍后再试")
@@ -342,8 +354,11 @@ class ReminderViewModel(
         "将在 $minutes 分钟后再次提醒"
     }
 
-    private fun runAction(block: suspend () -> String) {
-        runActionState { ActionState.Done(block()) }
+    private fun runAction(
+        workingMessage: String = "正在处理…",
+        block: suspend () -> String,
+    ) {
+        runActionState(workingMessage) { ActionState.Done(block()) }
     }
 
     /**
@@ -352,10 +367,15 @@ class ReminderViewModel(
      * 「Working」那一位是必须的：判网（探后端）是阻塞的，
      * 老人点下去之后到出结果之间要有个「在忙」的姿态，
      * 不然按钮看着像没点着。
+     *
+     * @param workingMessage 在忙时给老人看的说明（说清**在做什么**）。
      */
-    private fun runActionState(block: suspend () -> ActionState) {
-        if (_action.value == ActionState.Working) return
-        _action.value = ActionState.Working
+    private fun runActionState(
+        workingMessage: String = "正在处理…",
+        block: suspend () -> ActionState,
+    ) {
+        if (_action.value is ActionState.Working) return
+        _action.value = ActionState.Working(workingMessage)
         viewModelScope.launch {
             _action.value = try {
                 block()

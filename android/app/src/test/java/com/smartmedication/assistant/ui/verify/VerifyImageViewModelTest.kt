@@ -71,6 +71,9 @@ class VerifyImageViewModelTest {
         phase: VerifyPhase? = null,
         loadPlanLocalId: Long = plan.localId,
         load: Boolean = true,
+        photoCompressor: suspend (ByteArray) -> CompressedImage = { bytes ->
+            CompressedImage(bytes, "image/jpeg", 1, 1)
+        },
     ): VerifyImageViewModel {
         val vm = VerifyImageViewModel(
             planProvider = { localId -> if (localId == plan.localId) plan else null },
@@ -85,7 +88,7 @@ class VerifyImageViewModelTest {
             // JVM 单测里 android.graphics 是桩，压图只会得到 "not mocked"——
             // 那样测的就不是「断网」，而是「桩」。这里原样透传，
             // 上传那一步是真的打到不可达端口上。
-            photoCompressor = { bytes -> CompressedImage(bytes, "image/jpeg", 1, 1) },
+            photoCompressor = photoCompressor,
         )
         if (load) vm.load(loadPlanLocalId)
         // 直接把阶段摆到位：网络调用不是那一组用例要验的东西。
@@ -257,6 +260,64 @@ class VerifyImageViewModelTest {
         val second = vm.preview.value
 
         assertArrayEquals("重试不该换照片", first, second)
+    }
+
+    @Test
+    fun `重试不重新压缩照片`() = runTest {
+        // ⚠️ 压缩一张 12MP 照片要 0.3–1 秒 CPU + 约 17MB 内存峰值。
+        // 网络抖一下老人点「重试」，重新压一遍就是白等那 0.3–1 秒——
+        // 而照片**根本没变**，压出来的字节必然一模一样。
+        //
+        // 建计划那条链路早就缓存了压缩结果（`PlanFormViewModel`），
+        // 核对这条链路漏了。补上。
+        var compressCalls = 0
+        val vm = viewModel(
+            photoCompressor = { bytes ->
+                compressCalls += 1
+                CompressedImage(bytes, "image/jpeg", 1, 1)
+            },
+        )
+
+        vm.onPhotoBytesForTest(byteArrayOf(7, 8, 9))
+        vm.awaitTerminalPhase()
+        assertEquals("第一次要压一次", 1, compressCalls)
+
+        vm.retry()
+        vm.awaitTerminalPhase()
+
+        assertEquals(
+            "重试不该重新压缩——照片没变，压出来必然一模一样，" +
+                "白等那 0.3–1 秒 CPU 和 17MB 内存峰值",
+            1,
+            compressCalls,
+        )
+    }
+
+    /**
+     * 失败文案是**固定的中文**，不是异常原文。
+     *
+     * ⚠️ 后端给的**业务失败**原文要保留（那是给老人看的中文），
+     * 但兜底那条 `catch (e: Exception)` 不许把异常消息透出去——
+     * 消息里可能带着本地库 JSON 的一角（**健康数据**）。
+     */
+    @Test
+    fun `兜底失败时给固定的中文文案而不是异常原文`() = runTest {
+        val vm = viewModel(
+            photoCompressor = { bytes ->
+                throw IllegalStateException("坏 JSON：{\"title\":\"降压药\"}")
+            },
+        )
+
+        vm.onPhotoBytesForTest(byteArrayOf(7, 8, 9))
+        val phase = vm.awaitTerminalPhase()
+
+        assertTrue("应该是失败态，实际是 $phase", phase is VerifyPhase.Failed)
+        val message = (phase as VerifyPhase.Failed).message
+        assertEquals("识别失败，请稍后重试", message)
+        assertFalse(
+            "异常原文可能带本地库内容（健康数据），不能透给老人",
+            message.contains("降压药"),
+        )
     }
 
     /**

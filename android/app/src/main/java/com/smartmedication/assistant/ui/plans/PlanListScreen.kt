@@ -41,6 +41,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.smartmedication.assistant.domain.model.LocalPlan
+import com.smartmedication.assistant.ui.components.SmaDialogButton
 import com.smartmedication.assistant.ui.components.BackButton
 import com.smartmedication.assistant.ui.components.ErrorExit
 import com.smartmedication.assistant.ui.components.LoadErrorView
@@ -114,7 +115,9 @@ fun PlanListScreen(
             confirmButton = {
                 // 破坏性动作要用 error 色——同一行的删除图标就是红的，
                 // 按钮却是默认色，不一致。
-                TextButton(
+                // ⚠️ **确认键用 SmaDialogButton**（56dp）：M3 默认的 40dp
+                // 老人点不准——而「删除」点不中还算好，**点歪了就麻烦了**。
+                SmaDialogButton(
                     onClick = {
                         viewModel.delete(target.localId)
                         pendingDelete = null

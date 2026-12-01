@@ -10,11 +10,23 @@ from pathlib import Path
 _DEFAULT_DB_PATH = Path(__file__).resolve().parent / "medication.db"
 DB_PATH = Path(os.environ.get("SMA_DB_PATH") or _DEFAULT_DB_PATH)
 
+# 写锁忙等多久（秒）。
+# SQLite 只有一个写者：多设备同时同步时撞锁是**必然**的，不是异常。
+# 等一会儿比立刻报错好——立刻报错会让那一轮同步直接失败，
+# 那个待同步项就一直挂着（「N 项待同步」降不下来）。
+BUSY_TIMEOUT_SECONDS = 10
+
 
 def get_connection():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=BUSY_TIMEOUT_SECONDS)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    # ⚠️ **busy_timeout 必须在每个连接上设**：SQLite 是单写者，
+    # 多设备同时同步时必然撞写锁。默认不等待（立刻报 "database is locked"）
+    # 会让那一轮同步直接失败——那个待同步项就一直挂着。
+    # `timeout=` 参数已经设了同一个值，这里显式再设一次 PRAGMA 是为了
+    # 「读到这个值」也成立（测试要断言它不是 0）。
+    conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_SECONDS * 1000}")
     return conn
 
 
@@ -184,6 +196,37 @@ def init_db():
             WHERE plan_title IS NULL
               AND plan_id IN (SELECT plan_id FROM plans)
             """
+        )
+
+        # ---------- 业务索引 ----------
+        #
+        # ⚠️ **这三张表原先一个业务索引都没有**（只有 INTEGER PRIMARY KEY
+        # 自带的 rowid 索引）。没有它们，下面这些查询全是全表扫描：
+        # - `medicines WHERE plan_id = ?`（GET /plans/{id} 的药物明细，
+        #   同步里**每条计划**都要跑一次）
+        # - `records WHERE scheduled_date = ?`（/plans/today 找今天的记录）
+        # - `records WHERE plan_id = ? AND scheduled_date = ?`
+        # - `plans ORDER BY time`（GET /plans）
+        #
+        # 数据量小的时候看不出来；记录攒到几千条以后，
+        # 「每设备每轮同步都拉一遍」会把扫描代价乘上设备数。
+        #
+        # `IF NOT EXISTS` 让这段**幂等**：init_db 在模块顶层被调用
+        # （reload、多 worker 并发启动都会跑），重复建索引会直接报错。
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_medicines_plan_id "
+            "ON medicines(plan_id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_records_plan_date "
+            "ON records(plan_id, scheduled_date)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_records_scheduled_date "
+            "ON records(scheduled_date)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_plans_time ON plans(time)"
         )
 
         conn.commit()

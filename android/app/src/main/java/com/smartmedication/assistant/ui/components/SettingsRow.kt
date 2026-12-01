@@ -25,6 +25,8 @@ internal fun SmaSettingsRow(
     subtitle: String? = null,
     divider: Boolean = true,
     onClick: (() -> Unit)? = null,
+    /** 这一行现在能不能点（置 false 会变淡且不可点）。 */
+    enabled: Boolean = true,
     trailing: @Composable (RowScope.() -> Unit)? = null,
 ) {
     val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
@@ -37,6 +39,7 @@ internal fun SmaSettingsRow(
         iconTint = Color(entry.tint),
         divider = divider,
         onClick = onClick,
+        enabled = enabled,
         trailing = trailing,
         modifier = modifier,
     )

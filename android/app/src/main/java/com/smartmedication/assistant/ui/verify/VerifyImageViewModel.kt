@@ -128,6 +128,20 @@ class VerifyImageViewModel(
     private val _preview = MutableStateFlow<ByteArray?>(null)
     val preview: StateFlow<ByteArray?> = _preview.asStateFlow()
 
+    /**
+     * 上一张照片的**压缩结果**。
+     *
+     * ⚠️ **重试时直接复用**：压一张 12MP 照片要 0.3–1 秒 CPU + 约 17MB 内存峰值。
+     * 网络抖一下老人点「重试」，照片**根本没变**——重新压一遍压出来的字节
+     * 必然一模一样，纯属白等。
+     *
+     * 建计划那条链路早就这么做了（`PlanFormViewModel` 的 `lastCompressed`），
+     * 核对这条链路漏了。补上。
+     *
+     * 换照片时（[reset]）要清掉——不然会拿上一张的压缩结果去核对新照片。
+     */
+    private var lastCompressed: CompressedImage? = null
+
     /** 正在识别。 */
     val busy: StateFlow<Boolean> = _phase
         .map { it is VerifyPhase.Working }
@@ -184,6 +198,8 @@ class VerifyImageViewModel(
     private suspend fun processPhotoBytes(bytes: ByteArray) {
         // 照片先留着：后面失败时还能重传，不用重拍。
         _preview.value = bytes
+        // 换了一张照片 → 上一张的压缩结果作废。
+        lastCompressed = null
         verify(bytes)
     }
 
@@ -222,6 +238,8 @@ class VerifyImageViewModel(
     /** 重新拍照：清掉照片回到"还没拍照"。 */
     fun reset() {
         _preview.value = null
+        // 换照片了 → 上一张的压缩结果作废。
+        lastCompressed = null
         _phase.value = VerifyPhase.Idle
     }
 
@@ -229,6 +247,9 @@ class VerifyImageViewModel(
      * 压缩 + 上传 + 识别。
      *
      * 压缩在 [ImageCompressor] 内部已经切到 IO 线程了，这里不重复切。
+     *
+     * ⚠️ **压缩结果会被缓存**（[lastCompressed]）：重试时照片没变，
+     * 重新压一遍压出来的字节必然一模一样——白等 0.3–1 秒 CPU 与 17MB 内存峰值。
      */
     private suspend fun verify(bytes: ByteArray) {
         val plan = _plan.value
@@ -237,7 +258,10 @@ class VerifyImageViewModel(
             return
         }
         _phase.value = try {
-            val compressed = photoCompressor(bytes)
+            // ⚠️ **缓存命中就别再压**：照片没变，压出来必然一样。
+            val compressed = lastCompressed ?: photoCompressor(bytes).also {
+                lastCompressed = it
+            }
             VerifyPhase.Done(verifyRepository.verify(plan, compressed, loadReferences(plan)))
         } catch (e: ApiException) {
             // 失败提示用后端返回的中文原文，不要自己编。
@@ -248,7 +272,22 @@ class VerifyImageViewModel(
                 retryable = e.errorCode != ERROR_CODE_NAME_MISMATCH,
             )
         } catch (e: Exception) {
-            VerifyPhase.Failed(e.message ?: "识别失败，请稍后重试")
+            // ⚠️ **固定的中文文案**：异常原文可能是本地库 JSON 的一角
+            // （那是**健康数据**：吃的是什么药）。写日志也一样不行——
+            // 排查用得上的是**异常类型**，不是消息本身。
+            //
+            // ⚠️ 上面的 `ApiException` 分支**保留后端原文**：那是后端给老人的
+            // 中文业务失败（「药名对不上」之类），不是异常原文。
+            //
+            // `android.util.Log` 在 JVM 单测里会抛"未 mock"，
+            // 所以包一层——日志失败不该把核对失败也带崩。
+            runCatching {
+                android.util.Log.w(
+                    "VerifyImageViewModel",
+                    "拍照核对失败：${e::class.java.simpleName}",
+                )
+            }
+            VerifyPhase.Failed("识别失败，请稍后重试")
         }
     }
 

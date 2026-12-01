@@ -1,5 +1,11 @@
 package com.smartmedication.assistant.ui.home
 
+import android.Manifest
+import android.content.Intent
+import android.os.Build
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -9,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.EditCalendar
@@ -26,10 +33,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.smartmedication.assistant.alarm.NotificationHelper
 import com.smartmedication.assistant.data.sync.SyncStatus
 import com.smartmedication.assistant.domain.DoseTiming
 import com.smartmedication.assistant.domain.DoseWindow
@@ -40,6 +50,7 @@ import com.smartmedication.assistant.ui.components.ErrorExit
 import com.smartmedication.assistant.ui.components.LoadErrorView
 import com.smartmedication.assistant.ui.components.LoadingView
 import com.smartmedication.assistant.ui.components.SmaChevron
+import com.smartmedication.assistant.ui.components.SmaButton
 import com.smartmedication.assistant.ui.components.SmaGroupCard
 import com.smartmedication.assistant.ui.components.SmaGroupRow
 import com.smartmedication.assistant.ui.components.SmaSettingsRow
@@ -90,6 +101,8 @@ fun HomeScreen(
     recordsViewModel: RecordsViewModel,
     onOpenReminder: (Long) -> Unit,
     onOpenPlans: () -> Unit,
+    /** 直接进「新建服药计划」表单。首页空态的那颗按钮用。 */
+    onCreatePlan: () -> Unit = {},
     onOpenSettings: () -> Unit,
     onNotify: (String) -> Unit,
     onSyncNow: () -> Unit = {},
@@ -101,6 +114,29 @@ fun HomeScreen(
     val state by viewModel.state.collectAsStateWithLifecycle()
     val syncStatus by viewModel.syncStatus.collectAsStateWithLifecycle()
     var showRecords by remember { mutableStateOf(false) }
+
+    // 通知权限**不在这里自动弹**了（那是在老人还没看清这个 App 是干什么的
+    // 时候先拦一道墙）。改成上下文触发：首页给一个「开启提醒」的入口，
+    // 老人点了才问。
+    //
+    // ⚠️ **不授权的后果是通知被静默跳过** —— 老人开了 App 也收不到提醒，
+    // 整个 App 就没用了。所以这个入口是「不弹窗」的必要配套。
+    val context = LocalContext.current
+    var notificationsEnabled by remember {
+        mutableStateOf(NotificationHelper.areNotificationsEnabled(context))
+    }
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        // 回调里再问一次：用户可能在系统弹窗里选了「不再询问」，
+        // 那时 `areNotificationsEnabled` 才是真相。
+        notificationsEnabled = NotificationHelper.areNotificationsEnabled(context)
+    }
+    LifecycleResumeEffect(Unit) {
+        // 从系统设置里回来时，权限可能已经变了。
+        notificationsEnabled = NotificationHelper.areNotificationsEnabled(context)
+        onPauseOrDispose { }
+    }
 
     // 回到前台时重新算一遍"下一顿"（本地数据没变，但"现在几点"变了）。
     LifecycleResumeEffect(Unit) {
@@ -119,10 +155,20 @@ fun HomeScreen(
         onRetry = { viewModel.retry() },
         onOpenReminder = onOpenReminder,
         onOpenPlans = onOpenPlans,
+        onCreatePlan = onCreatePlan,
         onOpenSettings = onOpenSettings,
         onOpenRecords = { showRecords = true },
         onNotify = onNotify,
         onSyncNow = onSyncNow,
+        showNotificationPrompt = !notificationsEnabled,
+        onEnableNotifications = {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                // 33 以下没有运行时权限：通知被关掉只能去系统设置里开。
+                openAppNotificationSettings(context)
+            }
+        },
         now = now,
         modifier = Modifier.fillMaxSize(),
     )
@@ -148,6 +194,8 @@ internal fun HomeContent(
     onRetry: () -> Unit,
     onOpenReminder: (Long) -> Unit,
     onOpenPlans: () -> Unit = {},
+    /** 直接进「新建服药计划」表单。首页空态的那颗按钮用。 */
+    onCreatePlan: () -> Unit = {},
     onOpenSettings: () -> Unit = {},
     /** 打开服药记录底部弹层。默认空实现：仪器测试喂状态时不需要它。 */
     onOpenRecords: () -> Unit = {},
@@ -156,6 +204,15 @@ internal fun HomeContent(
     onSyncNow: () -> Unit = {},
     modifier: Modifier = Modifier,
     syncStatus: SyncStatus = SyncStatus(),
+    /**
+     * 要不要显示「开启提醒」的入口。
+     *
+     * ⚠️ 通知权限改成**上下文触发**之后，未授权时通知会被**静默跳过**——
+     * 老人开了 App 也收不到提醒。所以这个入口不是可选项。
+     */
+    showNotificationPrompt: Boolean = false,
+    /** 点「开启提醒」：请求通知权限（33 以下是跳系统设置）。 */
+    onEnableNotifications: () -> Unit = {},
     /** 点击那一刻的当前时刻。注入是为了仪器测试能固定时间。 */
     now: () -> LocalDateTime = { LocalDateTime.now() },
 ) {
@@ -173,10 +230,13 @@ internal fun HomeContent(
             syncStatus = syncStatus,
             onOpenReminder = onOpenReminder,
             onOpenPlans = onOpenPlans,
+            onCreatePlan = onCreatePlan,
             onOpenSettings = onOpenSettings,
             onOpenRecords = onOpenRecords,
             onNotify = onNotify,
             onSyncNow = onSyncNow,
+            showNotificationPrompt = showNotificationPrompt,
+            onEnableNotifications = onEnableNotifications,
             now = now,
             modifier = modifier,
         )
@@ -189,10 +249,13 @@ private fun TodayContent(
     syncStatus: SyncStatus,
     onOpenReminder: (Long) -> Unit,
     onOpenPlans: () -> Unit,
+    onCreatePlan: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenRecords: () -> Unit,
     onNotify: (String) -> Unit,
     onSyncNow: () -> Unit,
+    showNotificationPrompt: Boolean,
+    onEnableNotifications: () -> Unit,
     now: () -> LocalDateTime,
     modifier: Modifier = Modifier,
 ) {
@@ -208,6 +271,15 @@ private fun TodayContent(
         contentPadding = PaddingValues(Dimens.ScreenPadding),
         verticalArrangement = Arrangement.spacedBy(Dimens.SpaceMd),
     ) {
+        // ⚠️ **「开启提醒」放在最上面**：这是整个 App 成立的前提。
+        // 通知没授权时提醒会被静默跳过——老人开了 App 也收不到提醒，
+        // 而这条提示是**唯一**能让他知道这件事的地方。
+        if (showNotificationPrompt) {
+            item {
+                NotificationPromptCard(onEnable = onEnableNotifications)
+            }
+        }
+
         if (syncStatus.pendingCount > 0 || syncStatus.lastError != null) {
             item {
                 SyncStrip(syncStatus = syncStatus, onSyncNow = onSyncNow)
@@ -228,6 +300,7 @@ private fun TodayContent(
                 nextDate = today.nextDoseDate,
                 nextDosePlan = today.nextDosePlan,
                 nextTiming = today.nextTiming,
+                hasPlans = today.hasPlans,
             )
         }
 
@@ -237,11 +310,37 @@ private fun TodayContent(
                 header = "今日服药计划",
             ) {
                 if (today.entries.isEmpty()) {
+                    // ⚠️ **空态要分两种**（「没有计划」≠「今天不是服药日」）：
+                    // 前者给一颗**可点**的「添加服药计划」——
+                    // 原来那行写着「在「服药计划」里添加」却不可点，
+                    // 真正的入口在下面另一张卡：第一次用的老人根本不知道要点哪里。
+                    // 后者不给添加入口（计划已经有了），只说清「下次是几号」。
+                    val emptyState = todayEmptyState(
+                        hasPlans = today.hasPlans,
+                        nextDoseDate = today.nextDoseDate?.toString(),
+                    )
                     SmaGroupRow(
-                        title = "今日暂无计划",
-                        subtitle = "在「服药计划」里添加",
+                        title = todayEmptyTitle(emptyState),
+                        subtitle = todayEmptySubtitle(
+                            emptyState,
+                            today.nextDoseDate?.toString(),
+                        ),
                         divider = false,
                     )
+                    todayEmptyAction(emptyState)?.let { action ->
+                        SmaButton(
+                            onClick = onCreatePlan,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(
+                                    start = Dimens.SpaceMd,
+                                    end = Dimens.SpaceMd,
+                                    bottom = Dimens.SpaceSm,
+                                ),
+                        ) {
+                            Text(action.label)
+                        }
+                    }
                 } else {
                     today.entries.forEachIndexed { index, entry ->
                         // ⚠️ **显示的是「生效时刻」**：这一顿被推迟过就显示推迟后的
@@ -348,6 +447,46 @@ private fun TodayContent(
 }
 
 /**
+ * 「开启提醒」的提示卡。
+ *
+ * 通知权限**不再一进 App 就弹**（那是在老人还没看清这个 App 是干什么的时候
+ * 先拦一道墙）。改成上下文触发，就必须在首页给一个显眼的入口——
+ * 未授权时 `NotificationHelper.showReminder` 会**静默跳过**，
+ * 老人开了 App 也收不到提醒，整个 App 就没用了。
+ */
+@Composable
+private fun NotificationPromptCard(onEnable: () -> Unit) {
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+        ),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(Dimens.SpaceMd),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = notificationPromptTitle(),
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                Text(
+                    text = notificationPromptSubtitle(),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+            Spacer(Modifier.width(Dimens.SpaceMd))
+            SmaButton(onClick = onEnable) {
+                Text(notificationPromptAction())
+            }
+        }
+    }
+}
+
+/**
  * 待同步提示条。
  *
  * 本地优先之后网络出问题**不是**错误页，而是"还有几项没推给后端"。
@@ -398,6 +537,8 @@ private fun NextDoseCard(
     nextDate: LocalDate?,
     nextDosePlan: LocalPlan?,
     nextTiming: DoseTiming?,
+    /** 本地库里有没有计划（区分「没计划」与「今天不是服药日」）。 */
+    hasPlans: Boolean,
 ) {
     val displayedPlan = next ?: nextDosePlan
     if (displayedPlan == null) {
@@ -413,7 +554,7 @@ private fun NextDoseCard(
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Text(
-                    "今日无服药计划",
+                    nextDoseCardTitle(hasPlans),
                     style = MaterialTheme.typography.headlineSmall,
                     textAlign = TextAlign.Center,
                     color = MaterialTheme.colorScheme.onSurface,
@@ -480,6 +621,13 @@ private fun NextDoseCard(
                 )
             }
             // 这里**没有**按钮：入口在下面的「今日服药计划」的行上。
+            // 但要说清楚**去哪点**——否则老人对着这张卡按半天什么也不会发生。
+            Spacer(Modifier.height(Dimens.SpaceSm))
+            Text(
+                text = nextDoseCardGuide(),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+            )
         }
     }
 }
@@ -495,4 +643,15 @@ private fun LocalDate.displayDate(): String {
             "$weekday ${format(DateTimeFormatter.ofPattern("M月d日"))}"
         }
     }
+}
+
+/**
+ * 跳到系统的「应用通知设置」页。
+ *
+ * 33 以下没有运行时通知权限：通知被关掉只能去系统设置里开。
+ */
+private fun openAppNotificationSettings(context: android.content.Context) {
+    val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+        .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+    runCatching { context.startActivity(intent) }
 }

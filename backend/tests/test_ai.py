@@ -488,6 +488,26 @@ class ConfigTests(unittest.TestCase):
         config = load_config({"SMA_AI_TIMEOUT_SECONDS": "not-a-number"})
         self.assertEqual(config.timeout_seconds, 45)
 
+    def test_负数超时退回默认值(self):
+        """负数不是「超时短一点」，是配错了——不能拿它去调 urlopen。"""
+        config = load_config({"SMA_AI_TIMEOUT_SECONDS": "-5"})
+        self.assertEqual(config.timeout_seconds, 45)
+
+    def test_零超时退回默认值(self):
+        """0 秒 = 立刻超时 = 每次请求都失败。配它的人大概想的是「不超时」。"""
+        config = load_config({"SMA_AI_TIMEOUT_SECONDS": "0"})
+        self.assertEqual(config.timeout_seconds, 45)
+
+    def test_nan超时退回默认值(self):
+        """float("nan") 能解析成功，但拿它比大小永远为假 → 超时判断形同虚设。"""
+        config = load_config({"SMA_AI_TIMEOUT_SECONDS": "nan"})
+        self.assertEqual(config.timeout_seconds, 45)
+
+    def test_inf超时退回默认值(self):
+        """无限大的超时 = 永远等下去，老人那一顿就永远等不到结果。"""
+        config = load_config({"SMA_AI_TIMEOUT_SECONDS": "inf"})
+        self.assertEqual(config.timeout_seconds, 45)
+
     def test_缺地址时算未配置(self):
         config = load_config({"SMA_AI_API_KEY": "k", "SMA_AI_MODEL": "m"})
         self.assertFalse(config.configured)

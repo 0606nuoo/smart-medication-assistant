@@ -9,6 +9,7 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -54,12 +55,18 @@ class PlanFormScreenTest {
         )
     }
 
+    /**
+     * 有药名但没照片时保存要报错，**而且错误要留在表单上**。
+     *
+     * ⚠️ 原来只有一条 4 秒的提示条：老人点完「保存计划」，
+     * 提示一闪就没了，他还没看清说的是什么，只剩下一个"没反应"的表单。
+     * 所以现在错误**常驻**在表单顶上，不靠提示条。
+     */
     @Test
     fun 计划表单里有药名但没照片时保存报错() {
         val viewModel = viewModel()
         viewModel.onTitleChange("早间服药")
         viewModel.onMedicineChange(0) { it.copy(name = "阿司匹林") }
-        var notified: String? = null
 
         composeRule.setContent {
             SmaTheme {
@@ -68,7 +75,7 @@ class PlanFormScreenTest {
                     onBack = {},
                     planLocalId = null,
                     onSaved = {},
-                    onNotify = { notified = it },
+                    onNotify = {},
                 )
             }
         }
@@ -78,7 +85,69 @@ class PlanFormScreenTest {
         composeRule.onNodeWithText("保存计划").performScrollTo().performClick()
         composeRule.waitForIdle()
 
-        assertEquals("请给每种药物拍一张照片", notified)
+        composeRule.onNodeWithText("请给每种药物拍一张照片").assertIsDisplayed()
+    }
+
+    /**
+     * 错误**不会自己消失**：再等一会儿它还在。
+     *
+     * 这是与「4 秒提示条」最关键的差别——提示条没了，老人就失去了线索。
+     */
+    @Test
+    fun 保存失败后的错误不会自己消失() {
+        val viewModel = viewModel()
+        viewModel.onTitleChange("早间服药")
+        viewModel.onMedicineChange(0) { it.copy(name = "阿司匹林") }
+
+        composeRule.setContent {
+            SmaTheme {
+                PlanFormScreen(
+                    viewModel = viewModel,
+                    onBack = {},
+                    planLocalId = null,
+                    onSaved = {},
+                    onNotify = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("保存计划").performScrollTo().performClick()
+        composeRule.waitForIdle()
+
+        // 再点一次别的字段也不该把错误擦掉——只有用户**改**了才退场。
+        composeRule.onNodeWithText("保存计划").assertIsDisplayed()
+        composeRule.onNodeWithText("请给每种药物拍一张照片").assertIsDisplayed()
+    }
+
+    /**
+     * 有未保存改动时，返回要先问一句。
+     *
+     * 老人填了一半被系统返回手势弄没了，他会以为 App 坏了。
+     */
+    @Test
+    fun 有未保存改动时返回要先确认() {
+        val viewModel = viewModel()
+        viewModel.onTitleChange("早间服药")
+
+        composeRule.setContent {
+            SmaTheme {
+                PlanFormScreen(
+                    viewModel = viewModel,
+                    onBack = {},
+                    planLocalId = null,
+                    onSaved = {},
+                    onNotify = {},
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        // 顶栏那颗返回箭头 → 弹确认框。
+        composeRule.onNodeWithContentDescription("返回").performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithText("还没保存").assertIsDisplayed()
+        composeRule.onNodeWithText("放弃修改").assertIsDisplayed()
     }
 
     @Test

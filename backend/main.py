@@ -392,6 +392,15 @@ def get_today_plans():
     conn = get_connection()
 
     try:
+        # ⚠️ **三次查询必须在同一个读事务里**。
+        # 计划、当天的记录、下一顿的药物明细——三样东西来自三个不同时刻的话，
+        # 并发写入可能插在中间：计划刚被改成「已完成」，状态却还是旧的 pending。
+        # 那个漂移会让客户端对账判成「远端变了」→ 多推一次 PUT。
+        #
+        # `BEGIN DEFERRED` 不立刻拿写锁，只是开一个读快照；
+        # 读事务在 commit/rollback 时结束。
+        conn.execute("BEGIN DEFERRED")
+
         # 带上重复规则列，今天不该吃的计划在这里就被滤掉。
         plan_rows = conn.execute(
             """
@@ -466,6 +475,12 @@ def get_today_plans():
     except sqlite3.Error:
         return business_failure("获取失败")
     finally:
+        # 读事务在这里结束。`conn.close()` 对未提交的事务会回滚——
+        # 读事务回滚没有副作用，但显式 commit 更清楚（也避免 SQLite 版本差异）。
+        try:
+            conn.commit()
+        except sqlite3.Error:
+            pass
         conn.close()
 
     return {

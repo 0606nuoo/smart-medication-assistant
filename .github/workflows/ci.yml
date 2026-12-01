@@ -51,7 +51,7 @@ jobs:
       - run: python -m pip install -r backend/requirements.txt
       # 必须在仓库根目录跑：测试 import 的是 ai.* 与 backend.*，
       # 仓库没有 pyproject.toml，靠 cwd 进 sys.path。PYTHONPATH: . 是保险。
-      - run: python -m unittest backend.tests.test_api backend.tests.test_ai backend.tests.test_repeat -v
+      - run: python -m unittest backend.tests.test_api backend.tests.test_ai backend.tests.test_repeat backend.tests.test_indexes -v
         env:
           PYTHONPATH: .
 

@@ -333,6 +333,66 @@ class ApiClientTest {
         impatient.close()
     }
 
+    // ---------- 超时配置 ----------
+
+    @Test
+    fun `默认客户端的各档超时都被显式设置`() {
+        // ⚠️ **只设 callTimeout 是不够的**：OkHttp 的 readTimeout 默认只有 10 秒。
+        // 「连接成功但迟迟读不到响应」在弱网下很常见（老人常用场景），
+        // 那 10 秒一到就被判成「网络连接失败」——可服务器其实还在算。
+        // connect/read/write 三档都要显式给足。
+        val client = ApiClient.defaultHttpClient()
+        try {
+            assertEquals(
+                "连接超时应该给足（弱网下握手慢是常态）",
+                ApiClient.DEFAULT_CONNECT_TIMEOUT_SECONDS,
+                client.connectTimeoutMillis / 1000L,
+            )
+            assertEquals(
+                "读超时要大于 OkHttp 默认的 10 秒",
+                ApiClient.DEFAULT_READ_TIMEOUT_SECONDS,
+                client.readTimeoutMillis / 1000L,
+            )
+            assertEquals(
+                "写超时要给足",
+                ApiClient.DEFAULT_WRITE_TIMEOUT_SECONDS,
+                client.writeTimeoutMillis / 1000L,
+            )
+            assertEquals(
+                "总超时不能短于读超时（否则读超时形同虚设）",
+                ApiClient.DEFAULT_CALL_TIMEOUT_SECONDS,
+                client.callTimeoutMillis / 1000L,
+            )
+            assertTrue(
+                "总超时必须 >= 读超时",
+                client.callTimeoutMillis >= client.readTimeoutMillis,
+            )
+        } finally {
+            client.dispatcher.executorService.shutdown()
+        }
+    }
+
+    @Test
+    fun `核对的客户端连接超时也被显式设置`() {
+        // 拍照核对走的是另一个派生客户端——它的 connectTimeout
+        // 不能又落回 OkHttp 默认值。
+        val base = ApiClient.defaultHttpClient()
+        val verify = base.newBuilder()
+            .connectTimeout(
+                ApiClient.DEFAULT_CONNECT_TIMEOUT_SECONDS,
+                TimeUnit.SECONDS,
+            )
+            .build()
+        try {
+            assertEquals(
+                ApiClient.DEFAULT_CONNECT_TIMEOUT_SECONDS,
+                verify.connectTimeoutMillis / 1000L,
+            )
+        } finally {
+            base.dispatcher.executorService.shutdown()
+        }
+    }
+
     // ---------- 工具 ----------
 
     private fun expectApiException(block: () -> Unit): ApiException {

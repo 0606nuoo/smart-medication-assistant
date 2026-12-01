@@ -43,6 +43,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.time.LocalDate
 import java.time.LocalDateTime
 
 /**
@@ -60,7 +61,7 @@ class ScreensTest {
     // ---------- 三态语义 ----------
 
     @Test
-    fun 加载中不得显示今日无服药计划() {
+    fun 加载中不得显示还没有服药计划() {
         composeRule.setContent {
             SmaTheme {
                 HomeContent(state = UiState.Loading, onRetry = {}, onOpenReminder = {})
@@ -68,7 +69,7 @@ class ScreensTest {
         }
 
         composeRule.onNodeWithText("加载中…").assertIsDisplayed()
-        composeRule.onNodeWithText("今日无服药计划").assertDoesNotExist()
+        composeRule.onNodeWithText("还没有服药计划").assertDoesNotExist()
     }
 
     @Test
@@ -87,11 +88,11 @@ class ScreensTest {
         composeRule.onNodeWithText("网络连接失败，请检查网络后重试").assertIsDisplayed()
         composeRule.onNodeWithText("重试").assertIsDisplayed()
         // 失败时更不能出现"今天没有计划"。
-        composeRule.onNodeWithText("今日无服药计划").assertDoesNotExist()
+        composeRule.onNodeWithText("还没有服药计划").assertDoesNotExist()
     }
 
     @Test
-    fun 真的拿到了空数据才显示今日无服药计划() {
+    fun 真的拿到了空数据才显示还没有服药计划() {
         composeRule.setContent {
             SmaTheme {
                 HomeContent(
@@ -108,8 +109,65 @@ class ScreensTest {
             }
         }
 
-        composeRule.onNodeWithText("今日无服药计划").assertIsDisplayed()
+        composeRule.onNodeWithText("还没有服药计划").assertIsDisplayed()
         composeRule.onNodeWithText("加载中…").assertDoesNotExist()
+    }
+
+    /**
+     * 一条计划都没有时，要给一颗**可点**的「添加服药计划」。
+     *
+     * 原来那行写着「在「服药计划」里添加」却**不可点**——
+     * 真正的入口在下面另一张卡，第一次用的老人根本不知道要点哪里。
+     */
+    @Test
+    fun 没有计划时给出添加服药计划的入口() {
+        composeRule.setContent {
+            SmaTheme {
+                HomeContent(
+                    state = UiState.Ready(
+                        HomeData(
+                            date = "2026-11-15",
+                            nextPlan = null,
+                            entries = emptyList(),
+                            hasPlans = false,
+                        )
+                    ),
+                    onRetry = {},
+                    onOpenReminder = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("添加服药计划").assertIsDisplayed()
+    }
+
+    /**
+     * 今天不是服药日 → 说清「今天不用吃」与**下次是几号**，
+     * 但**不给**「添加计划」的入口（计划已经有了）。
+     */
+    @Test
+    fun 今天不是服药日时说清下次是几号且不给添加入口() {
+        composeRule.setContent {
+            SmaTheme {
+                HomeContent(
+                    state = UiState.Ready(
+                        HomeData(
+                            date = "2026-11-15",
+                            nextPlan = null,
+                            entries = emptyList(),
+                            nextDoseDate = LocalDate.of(2026, 12, 2),
+                            hasPlans = true,
+                        )
+                    ),
+                    onRetry = {},
+                    onOpenReminder = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("今天不是服药日").assertIsDisplayed()
+        composeRule.onNodeWithText("下一次服药：12月2日").assertIsDisplayed()
+        composeRule.onNodeWithText("添加服药计划").assertDoesNotExist()
     }
 
     @Test
@@ -287,7 +345,7 @@ class ScreensTest {
                     ),
                     status = DoseStatus.PENDING,
                     snoozeMinutes = 10,
-                    busy = false,
+                    busyMessage = null,
                     onSnooze = {},
                     onTakeDose = {},
                 )
@@ -320,7 +378,7 @@ class ScreensTest {
                     ),
                     status = DoseStatus.PENDING,
                     snoozeMinutes = 10,
-                    busy = false,
+                    busyMessage = null,
                     onSnooze = {},
                     onTakeDose = {},
                 )
@@ -621,7 +679,7 @@ class ScreensTest {
                         ),
                         status = DoseStatus.PENDING,
                         snoozeMinutes = 10,
-                        busy = false,
+                        busyMessage = null,
                         onSnooze = {},
                         onTakeDose = {},
                     )

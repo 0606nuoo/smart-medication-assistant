@@ -574,6 +574,36 @@ class PlanFormViewModelTest {
         )
     }
 
+    /**
+     * 保存失败的文案是**固定的中文**，不是异常原文。
+     *
+     * 异常原文可能是本地库 JSON 的一角（**健康数据**）：
+     * 写着「降压药」「胰岛素」这类内容，不该出现在给老人看的错误提示里。
+     */
+    @Test
+    fun `保存失败时给固定的中文文案而不是异常原文`() = runTest {
+        val vm = viewModel()
+        val oldPath = photoStore.save(byteArrayOf(9, 9, 9))
+        vm.onMedicineChange(0) { it.copy(name = "阿司匹林肠溶片", photoPath = oldPath) }
+        vm.openIdentify(0)
+        vm.identifyAndStore(byteArrayOf(1, 2, 3))
+        vm.confirmIdentify()
+        repository.failCreate = true
+        vm.onTitleChange("早间服药")
+        vm.onTimeChange("08:00")
+
+        vm.save()
+
+        val failed = vm.formState.value
+        assertTrue("保存失败就该是失败态，实际是 $failed", failed is FormState.Failed)
+        val message = (failed as FormState.Failed).message
+        assertEquals("保存失败，请稍后重试", message)
+        assertFalse(
+            "异常原文可能带本地库内容（健康数据），不能透给老人",
+            message.contains("保存失败了"),
+        )
+    }
+
     @Test
     fun `药名对不上时旧照片不会被删掉`() = runTest {
         // ⚠️ 提交被拒 → 这一味药仍然指着**原来那张**照片。
@@ -609,7 +639,110 @@ class PlanFormViewModelTest {
         assertNull("删药物就该删它的照片", photoStore.read(path))
     }
 
+    // ---------- 校验失败后错误**常驻**（不是 4 秒就没了） ----------
+
+    /**
+     * 校验失败后错误要**留在表单上**，直到用户改了东西。
+     *
+     * ⚠️ 原来只有一条 4 秒的提示条：老人点完「保存计划」，
+     * 提示一闪就没了——他还没看清说的是什么，就只剩下一个"没反应"的表单。
+     */
+    @Test
+    fun `校验失败后错误状态不会自己消失`() = runTest {
+        val vm = viewModel()
+
+        vm.save()
+
+        val state = vm.formState.value
+        assertTrue("校验失败就该是失败态，实际是 $state", state is FormState.Invalid)
+        assertEquals("请填写计划名称", (state as FormState.Invalid).message)
+    }
+
+    @Test
+    fun `改了字段之后错误提示消失`() = runTest {
+        val vm = viewModel()
+        vm.save()
+        assertTrue(vm.formState.value is FormState.Invalid)
+
+        vm.onTitleChange("早间服药")
+
+        assertEquals(
+            "用户已经在改了 → 错误提示该退场",
+            FormState.Editing,
+            vm.formState.value,
+        )
+    }
+
+    // ---------- 「有未保存改动」：返回前要问一句 ----------
+
+    @Test
+    fun `刚打开表单什么都不算有未保存改动`() = runTest {
+        val vm = viewModel()
+
+        assertFalse(
+            "什么都没改就不该拦着他走",
+            vm.hasUnsavedChanges.value,
+        )
+    }
+
+    @Test
+    fun `改了标题就算有未保存改动`() = runTest {
+        val vm = viewModel()
+
+        vm.onTitleChange("早间服药")
+
+        assertTrue(
+            "填了东西就走 → 那些内容会白填，老人得重填一遍",
+            vm.hasUnsavedChanges.value,
+        )
+    }
+
+    @Test
+    fun `编辑已有计划时刚加载出来不算有未保存改动`() = runTest {
+        repository.planToLoad = existingPlan()
+        val vm = viewModel()
+        vm.start(existingPlan().localId)
+        // 等加载完成
+        while (vm.loading.value) { kotlinx.coroutines.yield() }
+
+        assertFalse(
+            "刚打开一条已有计划什么都没改 → 不该拦着他走",
+            vm.hasUnsavedChanges.value,
+        )
+    }
+
+    @Test
+    fun `编辑时改回原样就不算有未保存改动`() = runTest {
+        repository.planToLoad = existingPlan()
+        val vm = viewModel()
+        vm.start(existingPlan().localId)
+        while (vm.loading.value) { kotlinx.coroutines.yield() }
+
+        vm.onTitleChange("临时改一下")
+        assertTrue(vm.hasUnsavedChanges.value)
+
+        vm.onTitleChange(existingPlan().title)
+        assertFalse(
+            "改回原样了就没什么可丢的，不该再拦着他",
+            vm.hasUnsavedChanges.value,
+        )
+    }
+
     // ---------- 假实现 ----------
+
+    /** 一条已存在的计划（编辑模式用）。 */
+    private fun existingPlan(): LocalPlan = LocalPlan(
+        localId = 1L,
+        title = "工作日服药",
+        time = "08:00",
+        medicines = listOf(LocalMedicine("阿司匹林", 1)),
+        repeat = RepeatRule(
+            type = RepeatType.WEEKLY,
+            daysOfWeek = setOf(1, 3, 5),
+            startDate = "2026-11-30",
+            endDate = "2026-12-05",
+        ),
+    )
 
     private class FakePlanFormRepository : PlanFormRepository {
         var created: Triple<String, String, List<LocalMedicine>>? = null

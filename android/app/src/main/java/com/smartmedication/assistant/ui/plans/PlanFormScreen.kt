@@ -1,5 +1,6 @@
 package com.smartmedication.assistant.ui.plans
 
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -23,8 +24,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -62,6 +66,7 @@ import com.smartmedication.assistant.domain.TimeFormat
 import com.smartmedication.assistant.ui.components.BackButton
 import com.smartmedication.assistant.ui.components.SmaButton
 import com.smartmedication.assistant.ui.components.SmaOutlinedButton
+import com.smartmedication.assistant.ui.components.SmaDialogButton
 import com.smartmedication.assistant.ui.components.SmaTextButton
 import com.smartmedication.assistant.ui.components.LoadingView
 import com.smartmedication.assistant.ui.components.RepeatPicker
@@ -100,8 +105,12 @@ fun PlanFormScreen(
     val identifyPhase by viewModel.identifyPhase.collectAsStateWithLifecycle()
     val identifyDraft by viewModel.identifyDraft.collectAsStateWithLifecycle()
     val identifyTargetIndex by viewModel.identifyTargetIndex.collectAsStateWithLifecycle()
+    val hasUnsavedChanges by viewModel.hasUnsavedChanges.collectAsStateWithLifecycle()
 
     var showTimePicker by remember { mutableStateOf(false) }
+    // ⚠️ **有未保存改动时，返回要先问一句**：
+    // 老人填了一半被系统返回手势弄没了，他会以为 App 坏了。
+    var showDiscardConfirm by remember { mutableStateOf(false) }
     val context = LocalContext.current
 
     // 相机拍的照片先落到 cache/verify/ 下，再把 Uri 交给相机 App。
@@ -130,15 +139,18 @@ fun PlanFormScreen(
 
     LaunchedEffect(formState) {
         when (val current = formState) {
-            is FormState.Invalid -> {
-                onNotify(current.message)
-                viewModel.consumeError()
-            }
+            // ⚠️ **错误不再「只」用提示条**：原来那条 4 秒的提示一闪就没了，
+            // 老人还没看清说的是什么，只剩下一个"没反应"的表单。
+            // 现在错误**常驻**在表单顶部（见 FormErrorBanner），
+            // 用户一改字段它就退场（见 PlanFormViewModel.clearErrorOnEdit）。
+            //
+            // 提示条仍然给一条：它出现在**老人手边的下方**，
+            // 告诉他"刚才那一下有动静"，常驻区负责说清楚是什么事。
+            //
+            // ⚠️ **不 consumeError**：消费掉就等于把错误擦掉了。
+            is FormState.Invalid -> onNotify(current.message)
 
-            is FormState.Failed -> {
-                onNotify(current.message)
-                viewModel.consumeError()
-            }
+            is FormState.Failed -> onNotify(current.message)
 
             is FormState.Saved -> {
                 // 复位：否则旋转屏幕会让这个 effect 重跑，再 pop 一次。
@@ -152,11 +164,23 @@ fun PlanFormScreen(
 
     val identifySheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
+    // ⚠️ **系统返回手势/按键也要拦**：顶栏那颗返回箭头拦住了，
+    // 系统的返回手势照样会把表单一扔——两条路都得问。
+    BackHandler(enabled = hasUnsavedChanges) {
+        showDiscardConfirm = true
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
                 title = { Text(if (planLocalId == null) "新建服药计划" else "编辑服药计划") },
-                navigationIcon = { BackButton(onBack) },
+                navigationIcon = {
+                    BackButton(
+                        onBack = {
+                            if (hasUnsavedChanges) showDiscardConfirm = true else onBack()
+                        },
+                    )
+                },
             )
         },
     ) { padding ->
@@ -172,10 +196,32 @@ fun PlanFormScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding)
-                .verticalScroll(rememberScrollState())
-                .padding(Dimens.FormPadding),
+                .padding(padding),
         ) {
+            // ⚠️ **错误区在滚动区外面**：老人可能正滚在下面，
+            // 错误提示在表单最顶上就看不见了 —— 那就等于没有提示。
+            val formError = (formState as? FormState.Invalid)?.message
+                ?: (formState as? FormState.Failed)?.message
+            if (formError != null) {
+                FormErrorBanner(
+                    message = formError,
+                    modifier = Modifier.padding(
+                        start = Dimens.FormPadding,
+                        end = Dimens.FormPadding,
+                        top = Dimens.SpaceSm,
+                    ),
+                )
+            }
+
+            Column(
+                modifier = Modifier
+                    // ⚠️ **用 weight 而不是 fillMaxSize**：外层还有一个错误区，
+                    // fillMaxSize 会把这一列撑到满屏，把错误区顶出可视范围。
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(Dimens.FormPadding),
+            ) {
             OutlinedTextField(
                 value = title,
                 onValueChange = viewModel::onTitleChange,
@@ -244,7 +290,31 @@ fun PlanFormScreen(
                 Text("保存计划")
             }
             Spacer(Modifier.height(Dimens.SpaceLg))
+            }
         }
+    }
+
+    // ⚠️ **离开前问一句**：老人填了一半被返回手势弄没了，
+    // 他会以为 App 坏了 —— 而不是"我没保存"。
+    if (showDiscardConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDiscardConfirm = false },
+            title = { Text(discardConfirmTitle()) },
+            text = { Text(discardConfirmMessage()) },
+            confirmButton = {
+                SmaDialogButton(onClick = {
+                    showDiscardConfirm = false
+                    onBack()
+                }) {
+                    Text(discardConfirmAction())
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDiscardConfirm = false }) {
+                    Text("继续填写")
+                }
+            },
+        )
     }
 
     if (identifySheetOpen) {
@@ -256,6 +326,10 @@ fun PlanFormScreen(
                 phase = identifyPhase,
                 draft = identifyDraft,
                 editing = identifyTargetIndex != null,
+                // ⚠️ **表单级的错误也要在弹层里说一遍**：
+                // 「加入计划」被拒（没照片 / 药名对不上）时弹层是盖着的，
+                // 错误只在表单顶上 = 老人**根本看不见**。
+                formError = (formState as? FormState.Invalid)?.message,
                 onNameChange = viewModel::onIdentifyNameChange,
                 onCountChange = viewModel::onIdentifyCountChange,
                 onTakePhoto = {
@@ -286,6 +360,43 @@ fun PlanFormScreen(
                 showTimePicker = false
             },
         )
+    }
+}
+
+/**
+ * 表单顶部的**常驻**错误区。
+ *
+ * ⚠️ 原来只有一条 4 秒的提示条：老人点完「保存计划」，
+ * 提示一闪就没了 —— 他还没看清说的是什么，只剩下一个"没反应"的表单。
+ * 提示条是给"好消息"用的（保存成功）；错误要**留在那儿**，直到用户改了东西。
+ */
+@Composable
+private fun FormErrorBanner(message: String, modifier: Modifier = Modifier) {
+    Card(
+        modifier = modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.errorContainer,
+            contentColor = MaterialTheme.colorScheme.onErrorContainer,
+        ),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(Dimens.SpaceMd),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.ErrorOutline,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onErrorContainer,
+            )
+            Spacer(Modifier.width(Dimens.SpaceSm))
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+            )
+        }
     }
 }
 
@@ -433,6 +544,8 @@ private fun IdentifySheet(
     phase: IdentifyPhase,
     draft: IdentifyDraft,
     editing: Boolean,
+    /** 表单级的校验错误（弹层盖着表单，得在这里再说一遍）。 */
+    formError: String? = null,
     onNameChange: (String) -> Unit,
     onCountChange: (String) -> Unit,
     onTakePhoto: () -> Unit,
@@ -455,6 +568,17 @@ private fun IdentifySheet(
             style = MaterialTheme.typography.titleLarge,
         )
         Spacer(Modifier.height(Dimens.SpaceMd))
+
+        // ⚠️ **弹层盖着表单**：表单顶上的错误区他看不见，
+        // 所以这里必须再说一遍——「加入计划」被拒的原因就在眼前。
+        if (formError != null) {
+            Text(
+                text = formError,
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.error,
+            )
+            Spacer(Modifier.height(Dimens.SpaceMd))
+        }
 
         // ⚠️ **药名框常驻**：药名是用户手输的，随时都能改。
         IdentifyNameField(
@@ -691,7 +815,9 @@ private fun TimePickerSheet(
             }
         },
         confirmButton = {
-            TextButton(onClick = {
+            // ⚠️ **确认键用 SmaDialogButton**（56dp）：M3 默认的 40dp
+            // 老人点不准，而这颗「确定」是选时间的唯一出口。
+            SmaDialogButton(onClick = {
                 onConfirm("%02d:%02d".format(state.hour, state.minute))
             }) {
                 Text("确定")

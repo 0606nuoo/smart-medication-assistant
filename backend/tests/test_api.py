@@ -393,6 +393,35 @@ class ApiTests(unittest.TestCase):
         )):
             self.assertEqual(self.today()["next_plan"]["plan_id"], noon)
 
+    def test_today_的多次查询在同一个读事务里(self):
+        """计划、状态、药物明细必须来自**同一个快照**。
+
+        `/plans/today` 要查三样东西（计划、当天的记录、下一顿的药物）。
+        三次查询不在同一个事务里时，并发写入可能插在中间：
+        第一次查到的计划、第二次查到的状态、第三次查到的药物
+        来自**三个不同时刻**——比如计划刚被改成"已完成"，
+        状态却还是旧的 pending。
+
+        ⚠️ 这个漂移会让客户端对账判成"远端变了"→ 多推一次 PUT。
+        """
+        statements = []
+        real_get_connection = database.get_connection
+
+        def traced_connection():
+            conn = real_get_connection()
+            conn.set_trace_callback(statements.append)
+            return conn
+
+        with patch.object(self.main, "get_connection", traced_connection):
+            self.create_plan("08:00")
+            statements.clear()
+            self.today()
+
+        self.assertTrue(
+            any(s.strip().upper().startswith("BEGIN") for s in statements),
+            "多查询端点必须显式开一个读事务，否则三次查询可能来自不同快照",
+        )
+
     # ---- 重复规则：/plans/today 只返回今天该吃的计划 ----
     # 测试里的时钟固定在 2026-10-07（周三，ISO 星期 3）。
 

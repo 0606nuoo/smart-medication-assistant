@@ -201,6 +201,41 @@ class HomeViewModelTest {
         assertEquals("下一次应该还能看到计划时间", "08:00", data.nextDosePlan?.time)
     }
 
+    // ---------- 「没有计划」与「今天不是服药日」是**两件事** ----------
+
+    @Test
+    fun `一条计划都没有时给出空列表并说清没有计划`() = runTest {
+        val vm = viewModel(plans = flowOf(emptyList()))
+
+        val data = (vm.awaitReady() as UiState.Ready).data
+
+        assertTrue("今天确实没有要吃的药", data.entries.isEmpty())
+        assertFalse(
+            "一条计划都没有 → 首页要给建计划的入口（hasPlans = false）",
+            data.hasPlans,
+        )
+    }
+
+    @Test
+    fun `今天不是服药日时今日列表为空但仍然有计划`() = runTest {
+        val tomorrow = LocalDate.now().plusDays(1)
+        val weeklyPlan = plan.copy(
+            repeat = RepeatRule(
+                type = RepeatType.WEEKLY,
+                daysOfWeek = setOf(tomorrow.dayOfWeek.value),
+            ),
+        )
+        val vm = viewModel(plans = flowOf(listOf(weeklyPlan)))
+
+        val data = (vm.awaitReady() as UiState.Ready).data
+
+        assertTrue("今天不是服药日 → 今日列表为空", data.entries.isEmpty())
+        assertTrue(
+            "计划是有的 → 首页不该给「添加计划」的入口（hasPlans = true）",
+            data.hasPlans,
+        )
+    }
+
     // ---------- 已经响过提醒的那一顿 ----------
 
     /**

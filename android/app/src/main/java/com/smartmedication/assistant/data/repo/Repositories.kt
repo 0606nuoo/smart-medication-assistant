@@ -52,14 +52,39 @@ interface PlanFormRepository {
     )
 }
 
+/**
+ * 计划列表页需要的**窄接口**。
+ *
+ * 只抽「读计划」与「删计划」这两件事：列表页用不到别的。
+ * 抽成接口是为了能在 JVM 单测里换掉真仓库——真仓库底下是 LocalStore，
+ * 要一个真的 Android Context 才起得来。
+ */
+interface PlanListSource {
+    /** 计划列表（不含墓碑）。 */
+    fun plans(): Flow<List<LocalPlan>>
+
+    /** 删一条计划。 */
+    suspend fun deletePlan(localId: Long)
+}
+
+/**
+ * 服药记录页需要的**窄接口**（只读）。
+ *
+ * 写记录走 [RecordRepository]，这里只管读。
+ */
+interface RecordsSource {
+    /** 服药记录。 */
+    fun records(): Flow<List<LocalDoseRecord>>
+}
+
 class PlanRepository(
     private val local: LocalStore,
     /** 计划变了要重排闹钟 + 请求同步（由 `AppContainer` 提供）。 */
     private val onPlansChanged: suspend () -> Unit,
-) : PlanFormRepository {
+) : PlanFormRepository, PlanListSource {
 
     /** 计划列表（不含墓碑）。 */
-    fun plans(): Flow<List<LocalPlan>> = local.plans
+    override fun plans(): Flow<List<LocalPlan>> = local.plans
 
     override suspend fun plan(localId: Long): LocalPlan? = local.plan(localId)
 
@@ -113,16 +138,16 @@ class PlanRepository(
     }
 
     /** 删计划。后端见过的会留一个墓碑，等同步时删掉远端那条。 */
-    suspend fun deletePlan(localId: Long) {
+    override suspend fun deletePlan(localId: Long) {
         local.mutate { db -> LocalDbOps.deletePlan(db, localId) }
         onPlansChanged()
     }
 }
 
 /** 服药记录：只读本地库（写走 [RecordRepository]）。 */
-class RecordsRepository(private val local: LocalStore) {
+class RecordsRepository(private val local: LocalStore) : RecordsSource {
 
-    fun records(): Flow<List<LocalDoseRecord>> = local.records
+    override fun records(): Flow<List<LocalDoseRecord>> = local.records
 }
 
 /**

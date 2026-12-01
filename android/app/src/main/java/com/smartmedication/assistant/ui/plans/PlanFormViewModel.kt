@@ -16,8 +16,11 @@ import com.smartmedication.assistant.domain.model.LocalMedicine
 import com.smartmedication.assistant.domain.model.RepeatRule
 import com.smartmedication.assistant.domain.model.RepeatType
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.time.LocalDate
 
@@ -147,6 +150,19 @@ sealed interface FormState {
 }
 
 /**
+ * 表单某一刻的样子：用来判断「有没有未保存的改动」。
+ *
+ * ⚠️ 是**整个表单**的快照，不是单个字段——
+ * 少一个字段就少比一项，少比一项就可能把「改过」判成「没改过」。
+ */
+private data class FormSnapshot(
+    val title: String,
+    val time: String,
+    val repeat: RepeatRule,
+    val medicines: List<MedicineForm>,
+)
+
+/**
  * 服药计划表单（新建 / 编辑）。
  *
  * 保存**先落本地**：断网时老人的修改也丢不了。
@@ -229,11 +245,56 @@ class PlanFormViewModel(
     /** 只加载一次：旋转屏幕时 LaunchedEffect 会重跑，重跑就会把用户填的冲掉。 */
     private var started = false
 
+    /**
+     * 表单此刻的样子（标题 + 时间 + 重复规则 + 药物清单）。
+     */
+    private fun currentSnapshot(): FormSnapshot = FormSnapshot(
+        title = _title.value,
+        time = _time.value,
+        repeat = _repeat.value,
+        medicines = _medicines.value,
+    )
+
+    /**
+     * 表单**打开时**的样子（新建 = 空白，编辑 = 加载出来的那条）。
+     *
+     * 「有没有未保存的改动」= 现在的样子与它**不一样**。
+     *
+     * ⚠️ **不用「改过就算脏」**：老人把标题改回原样、或者打开编辑页什么都没动，
+     * 就不该被拦住问"要不要放弃"——那会平白吓他一跳。
+     */
+    private val _baseline = MutableStateFlow<FormSnapshot?>(currentSnapshot())
+
+    /**
+     * 有没有**未保存的改动**。
+     *
+     * 返回键/返回箭头要用它决定要不要先问一句：
+     * 老人填了一半被系统返回手势弄没了，他会以为 App 坏了。
+     */
+    val hasUnsavedChanges: StateFlow<Boolean> = combine(
+        _title, _time, _repeat, _medicines, _baseline,
+    ) { title, time, repeat, medicines, baseline ->
+        baseline != null && FormSnapshot(title, time, repeat, medicines) != baseline
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = false,
+    )
+
     fun start(existingPlanLocalId: Long?) {
         if (started) return
         started = true
         planLocalId = existingPlanLocalId
-        if (existingPlanLocalId == null) return
+        if (existingPlanLocalId == null) {
+            // 新建：基线就是刚打开时的空白表单。
+            _baseline.value = FormSnapshot(
+                title = _title.value,
+                time = _time.value,
+                repeat = _repeat.value,
+                medicines = _medicines.value,
+            )
+            return
+        }
 
         _loading.value = true
         viewModelScope.launch {
@@ -256,6 +317,13 @@ class PlanFormViewModel(
                         photoPath = it.photoPath,
                     )
                 }.ifEmpty { listOf(MedicineForm()) }
+                // 基线 = 刚加载出来的样子（**在**改字段之前取）。
+                _baseline.value = FormSnapshot(
+                    title = _title.value,
+                    time = _time.value,
+                    repeat = _repeat.value,
+                    medicines = _medicines.value,
+                )
             } finally {
                 _loading.value = false
             }
@@ -263,20 +331,39 @@ class PlanFormViewModel(
     }
 
     fun onTitleChange(value: String) {
+        clearErrorOnEdit()
         _title.value = value
     }
 
     fun onTimeChange(value: String) {
+        clearErrorOnEdit()
         _time.value = value
     }
 
     fun onRepeatChange(value: RepeatRule) {
+        clearErrorOnEdit()
         _repeat.value = value
     }
 
     fun onMedicineChange(index: Int, transform: (MedicineForm) -> MedicineForm) {
+        clearErrorOnEdit()
         _medicines.value = _medicines.value.mapIndexed { i, form ->
             if (i == index) transform(form) else form
+        }
+    }
+
+    /**
+     * 用户已经在改了 → 让**常驻**的错误提示退场。
+     *
+     * ⚠️ 错误提示现在**不会自己消失**（原来只有一条 4 秒的提示条）：
+     * 老人点完「保存计划」，提示一闪就没了，他还没看清说的是什么，
+     * 只剩下一个"没反应"的表单。改成常驻之后，就得有个明确的退场时机——
+     * 用户一动手改，它就该让位。
+     */
+    private fun clearErrorOnEdit() {
+        val current = _formState.value
+        if (current is FormState.Invalid || current is FormState.Failed) {
+            _formState.value = FormState.Editing
         }
     }
 
@@ -289,6 +376,7 @@ class PlanFormViewModel(
     fun removeMedicine(index: Int) {
         val current = _medicines.value
         if (current.size <= 1) return
+        clearErrorOnEdit()
         current.getOrNull(index)?.photoPath?.let { path ->
             viewModelScope.launch { photoStore.delete(path) }
         }
@@ -637,7 +725,19 @@ class PlanFormViewModel(
                     repository.updatePlan(id, title, normalizedTime, medicines, repeat.normalized())
                 }
             } catch (e: Exception) {
-                _formState.value = FormState.Failed(e.message ?: "保存失败，请稍后重试")
+                // ⚠️ **固定的中文文案**：异常原文可能是本地库 JSON 的一角
+                // （那是**健康数据**：吃的是什么药）。写日志也一样不行——
+                // 排查用得上的是**异常类型**，不是消息本身。
+                //
+                // `android.util.Log` 在 JVM 单测里会抛"未 mock"，
+                // 所以包一层——日志失败不该把保存失败也带崩。
+                runCatching {
+                    android.util.Log.w(
+                        "PlanFormViewModel",
+                        "保存服药计划失败：${e::class.java.simpleName}",
+                    )
+                }
+                _formState.value = FormState.Failed("保存失败，请稍后重试")
                 return@launch
             }
             // ⚠️ **保存成功了才删旧照片**。

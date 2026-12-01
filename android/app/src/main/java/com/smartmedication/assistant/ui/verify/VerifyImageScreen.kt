@@ -56,6 +56,7 @@ import com.smartmedication.assistant.ui.components.SmaButton
 import com.smartmedication.assistant.ui.components.SmaGroupCard
 import com.smartmedication.assistant.ui.components.SmaGroupRow
 import com.smartmedication.assistant.ui.components.SmaOutlinedButton
+import com.smartmedication.assistant.ui.components.SmaDialogButton
 import com.smartmedication.assistant.ui.components.SmaTextButton
 import com.smartmedication.assistant.ui.theme.Dimens
 import com.smartmedication.assistant.ui.theme.LocalSmaExtendedColors
@@ -239,7 +240,9 @@ internal fun VerifyContent(
                 Text("这一顿没有照片佐证，记录里会标成「未核对」。确定吗？")
             },
             confirmButton = {
-                TextButton(onClick = {
+                // ⚠️ **确认键用 SmaDialogButton**（56dp）：M3 默认的 40dp
+                // 老人点不准，而这颗「确定」是"不拍照直接记"的唯一出口。
+                SmaDialogButton(onClick = {
                     showSkipConfirm = false
                     onConfirmWithoutVerify()
                 }) {

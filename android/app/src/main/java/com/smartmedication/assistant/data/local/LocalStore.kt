@@ -13,9 +13,13 @@ import com.smartmedication.assistant.domain.PlanSyncState
 import com.smartmedication.assistant.domain.RecordOp
 import com.smartmedication.assistant.domain.model.LocalDoseRecord
 import com.smartmedication.assistant.domain.model.LocalPlan
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.shareIn
 import kotlinx.serialization.json.Json
 
 private val Context.localDataStore: DataStore<Preferences> by preferencesDataStore(
@@ -37,17 +41,66 @@ private val Context.localDataStore: DataStore<Preferences> by preferencesDataSto
  * DataStore 的单写者保证是**按文件**的（`preferencesDataStore` 委托是进程内单例），
  * 多建对象不会写坏文件——但"两处各自维护状态"是真的 bug，所以别那么写。
  */
-class LocalStore(context: Context) : LocalDbGateway {
+class LocalStore(
+    /**
+     * 底层存储。
+     *
+     * ⚠️ **注入进来是为了能在 JVM 单测里跑真行为**（`DataStore` 是个接口，
+     * 可以塞一个内存替身）。生产环境用的是 [Context.localDataStore]——
+     * 「一个存储一个主人」那条规矩没变：这个对象仍然只在 `AppContainer` 里创建。
+     */
+    private val dataStore: DataStore<Preferences>,
+    /**
+     * 解码与共享流用的作用域。
+     *
+     * 必须是 **IO 调度器**：整库 JSON 解码是重活，在主线程做会掉帧。
+     * 生产环境注入的是 `AppContainer.appScope`（`Dispatchers.IO`）。
+     */
+    private val scope: CoroutineScope,
+    /**
+     * 解码函数。默认走 [Companion.decode]。
+     *
+     * 注入它只是为了**能数解码次数**（单测要证明「一次写盘只解码一次」）。
+     */
+    private val decode: (String?) -> LocalDb = { Companion.decode(it) },
+) : LocalDbGateway {
 
-    private val appContext: Context = context.applicationContext
+    /**
+     * 生产用的构造：真 Context + 真 DataStore + 应用级 IO 作用域。
+     *
+     * ⚠️ **「一个存储一个主人」**：这个对象仍然只在 `AppContainer` 里创建，
+     * 界面不要自己 new。
+     */
+    constructor(
+        context: Context,
+        scope: CoroutineScope,
+    ) : this(
+        dataStore = context.applicationContext.localDataStore,
+        scope = scope,
+    )
 
     private object Keys {
         val LOCAL_DB = stringPreferencesKey("local_db")
     }
 
-    /** 整份本地库的流。 */
-    val db: Flow<LocalDb> =
-        appContext.localDataStore.data.map { decode(it[Keys.LOCAL_DB]) }
+    /**
+     * **整份本地库的流**。
+     *
+     * ⚠️ **用 `shareIn` 而不是 `stateIn`**：
+     * `stateIn` 带一个**初始值** → 订阅的瞬间就会发一个「空库」出去 →
+     * 首页首帧变成 `Ready(空)` → 界面说「今日无服药计划」——
+     * 那是**替老人断言**一件还没确定的事。假终态比慢一拍严重得多。
+     *
+     * `shareIn` **没有初始值**：订阅之前一个值都不发，首帧只能是 `Loading`。
+     *
+     * 共享的另一个好处：**一次写盘只解码一次**。
+     * 原来 `plans` 与 `records` 各自订阅 `db` → 每次写盘触发**两次**整库解码，
+     * 而且都在主线程（`map` 跟随收集者的上下文）。
+     */
+    val db: SharedFlow<LocalDb> =
+        dataStore.data
+            .map { prefs -> decode(prefs[Keys.LOCAL_DB]) }
+            .shareIn(scope, SharingStarted.WhileSubscribed(5_000), replay = 1)
 
     /** 计划（**不含墓碑**：墓碑是同步用的中间态，界面不该看见）。 */
     val plans: Flow<List<LocalPlan>> = db.map { current ->
@@ -66,10 +119,13 @@ class LocalStore(context: Context) : LocalDbGateway {
      *
      * `block` 在 DataStore 的写锁内执行，所以「读出来 → 改 → 写回去」不会
      * 丢掉并发的另一笔修改。所有本地改动都走这里，不要自己 `edit`。
+     *
+     * ⚠️ **读的是原始 prefs，不是共享流**：共享流里那份可能过期，
+     * 而这里必须读到**当下**磁盘上的内容——否则会覆盖用户刚做的修改。
      */
     override suspend fun mutate(block: (LocalDb) -> LocalDb): LocalDb {
         var result: LocalDb = LocalDb()
-        appContext.localDataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             val current = decode(prefs[Keys.LOCAL_DB])
             result = block(current)
             prefs[Keys.LOCAL_DB] = encode(result)
@@ -77,8 +133,18 @@ class LocalStore(context: Context) : LocalDbGateway {
         return result
     }
 
-    /** 读一份快照。 */
-    override suspend fun snapshot(): LocalDb = db.first()
+    /**
+     * 读一份**新鲜**的快照。
+     *
+     * ⚠️ **这里必须绕开共享流**（不能写 `db.first()`）：
+     * 共享流带 `replay = 1`，`first()` 拿到的可能是**过期**的那份——
+     * 而同步引擎与闹钟重排都靠它判断「计划变没变」。
+     * 读到旧快照 = **覆盖用户在这期间刚做的修改**。
+     *
+     * 所以这里直接读磁盘：绕开共享流，也顺带绕开了「共享流正在解码中」的时刻。
+     */
+    override suspend fun snapshot(): LocalDb =
+        decode(dataStore.data.first()[Keys.LOCAL_DB])
 
     /** 按本地 id 找一条计划。 */
     suspend fun plan(localId: Long): LocalPlan? =

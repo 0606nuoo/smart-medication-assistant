@@ -26,6 +26,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -45,6 +46,9 @@ private val GroupCardShape = RoundedCornerShape(28.dp)
 
 /** 分组行的最小高度：72dp 的触控目标（老人点得中）。 */
 val GroupRowMinHeight = 72.dp
+
+/** 不可点的行变淡到多少（Material 的 disabled 透明度）。 */
+private const val DISABLED_ALPHA = 0.38f
 
 /** 分组行的测试标记：仪器测试要断言"行够高"，断言的是**行**不是行里的文字。 */
 const val GroupRowTestTag = "sma-group-row"
@@ -111,6 +115,13 @@ internal fun SmaGroupRow(
     /** 测试标记：仪器测试要断言"行够高"时用它定位这一行。 */
     testTag: String? = null,
     onClick: (() -> Unit)? = null,
+    /**
+     * 这一行现在能不能点。
+     *
+     * 置 false 时：不可点 + **变淡**——老人要能看出"现在按不动"，
+     * 而不是以为按了没反应。
+     */
+    enabled: Boolean = true,
     trailing: @Composable (RowScope.() -> Unit)? = null,
 ) {
     Column(modifier = modifier.fillMaxWidth()) {
@@ -118,6 +129,7 @@ internal fun SmaGroupRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = GroupRowMinHeight)
+                .alpha(if (enabled) 1f else DISABLED_ALPHA)
                 .then(
                     if (testTag != null) {
                         Modifier.testTag(testTag)
@@ -126,7 +138,7 @@ internal fun SmaGroupRow(
                     },
                 )
                 .then(
-                    if (onClick != null) {
+                    if (onClick != null && enabled) {
                         Modifier.clickable(onClick = onClick)
                     } else {
                         Modifier

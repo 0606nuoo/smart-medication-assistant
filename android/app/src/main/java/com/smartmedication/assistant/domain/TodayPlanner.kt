@@ -75,20 +75,21 @@ object TodayPlanner {
         plan: LocalPlan,
         records: List<LocalDoseRecord>,
         now: LocalDateTime,
+    ): DoseStatus = statusOf(plan, DoseRecordIndex(records), now)
+
+    /**
+     * 索引版的 [statusOf]。
+     *
+     * ⚠️ **判定规则与列表版一字不差**——列表版就是「建个索引再委托到这里」，
+     * 两条路径走**同一份代码**，不可能漂移。
+     */
+    fun statusOf(
+        plan: LocalPlan,
+        index: DoseRecordIndex,
+        now: LocalDateTime,
     ): DoseStatus {
         val today = today(now)
-        val byId = records.filter { it.planLocalId == plan.localId && it.date == today }
-        val matched = byId.ifEmpty {
-            if (plan.title.isNotBlank()) {
-                records.filter {
-                    it.date == today &&
-                        it.planLocalId == UNKNOWN_PLAN_LOCAL_ID &&
-                        it.titleSnapshot == plan.title
-                }
-            } else {
-                emptyList()
-            }
-        }
+        val matched = index.recordsOfWithFallback(plan, today)
 
         // 今天完成过（已完成 / 延迟完成）→ 这一顿吃过了，不是漏服。
         // 「后写入的覆盖先写入的」：取最后一条的状态。
@@ -100,7 +101,7 @@ object TodayPlanner {
 
         // 今天**没有**「已完成」的记录——两种都算"没吃"：
         // 一条记录都没有，或者只有 snooze 留下的待完成记录。
-        return if (isMissed(plan, records, now)) DoseStatus.UNCONFIRMED else DoseStatus.PENDING
+        return if (isMissed(plan, index, now)) DoseStatus.UNCONFIRMED else DoseStatus.PENDING
     }
 
     /**
@@ -117,12 +118,20 @@ object TodayPlanner {
         plans: List<LocalPlan>,
         records: List<LocalDoseRecord>,
         now: LocalDateTime,
+    ): List<LocalTodayEntry> =
+        todayEntries(plans, DoseRecordIndex(records), now)
+
+    /** 索引版的 [todayEntries]（判定规则一字不差）。 */
+    fun todayEntries(
+        plans: List<LocalPlan>,
+        index: DoseRecordIndex,
+        now: LocalDateTime,
     ): List<LocalTodayEntry> {
         val date = now.toLocalDate()
         return plans
             // 今天不是服药日的计划不进今天的列表（后端 `/plans/today` 同款过滤）。
             .filter { it.repeat.dosesOn(date) }
-            .map { plan -> plan to DoseTiming.of(plan, records, date) }
+            .map { plan -> plan to DoseTiming.of(plan, index, date) }
             .sortedWith(
                 compareBy<Pair<LocalPlan, DoseTiming>>(
                     // 时刻非法（老数据里可能有 ""）的排最后：它压根排不了闹钟。
@@ -135,7 +144,7 @@ object TodayPlanner {
                     planLocalId = plan.localId,
                     title = plan.title,
                     time = plan.time,
-                    status = statusOf(plan, records, now),
+                    status = statusOf(plan, index, now),
                     delayedTime = if (timing.delayed) timing.effectiveTime else null,
                 )
             }
@@ -157,6 +166,13 @@ object TodayPlanner {
         plans: List<LocalPlan>,
         records: List<LocalDoseRecord>,
         now: LocalDateTime,
+    ): LocalPlan? = nextDose(plans, DoseRecordIndex(records), now)
+
+    /** 索引版的 [nextDose]（判定规则一字不差）。 */
+    fun nextDose(
+        plans: List<LocalPlan>,
+        index: DoseRecordIndex,
+        now: LocalDateTime,
     ): LocalPlan? {
         val currentTime = "%02d:%02d".format(now.hour, now.minute)
         val date = now.toLocalDate()
@@ -166,8 +182,8 @@ object TodayPlanner {
             .filter { it.repeat.dosesOn(date) }
             // 漏服（UNCONFIRMED）**也不算已完成**——漏吃药的时候，
             // 界面要显示"该吃的那顿"，不是"今天没有"。
-            .filter { !statusOf(it, records, now).isCompleted }
-            .map { it to DoseTiming.of(it, records, date) }
+            .filter { !statusOf(it, index, now).isCompleted }
+            .map { it to DoseTiming.of(it, index, date) }
             .sortedWith(
                 compareBy<Pair<LocalPlan, DoseTiming>>(
                     { it.second.effectiveAt ?: LocalDateTime.MAX },
@@ -194,11 +210,18 @@ object TodayPlanner {
         plan: LocalPlan,
         records: List<LocalDoseRecord>,
         now: LocalDateTime,
+    ): Boolean = isMissed(plan, DoseRecordIndex(records), now)
+
+    /** 索引版的 [isMissed]（判定规则一字不差）。 */
+    private fun isMissed(
+        plan: LocalPlan,
+        index: DoseRecordIndex,
+        now: LocalDateTime,
     ): Boolean {
         // 双保险：今天不是服药日就不是「漏服」。
         if (!plan.repeat.dosesOn(now.toLocalDate())) return false
         // 非法时间（老数据里可能有 ""）不算漏服——它压根排不了闹钟。
-        val effectiveAt = DoseTiming.of(plan, records, now.toLocalDate()).effectiveAt
+        val effectiveAt = DoseTiming.of(plan, index, now.toLocalDate()).effectiveAt
             ?: return false
         // **按「今天」的这一刻算**，不是拿裸 HH:mm 去比。
         // 计划 23:50、现在是**次日** 00:50 时，"23:50" + 60min <= "00:50"

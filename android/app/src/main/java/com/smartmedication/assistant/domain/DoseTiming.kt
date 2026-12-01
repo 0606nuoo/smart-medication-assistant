@@ -55,13 +55,24 @@ data class DoseTiming(
             plan: LocalPlan,
             records: List<LocalDoseRecord>,
             date: LocalDate,
+        ): DoseTiming = of(plan, DoseRecordIndex(records), date)
+
+        /**
+         * 索引版的 [of]（判定规则一字不差）。
+         *
+         * 索引只是把「找这条计划的记录」从「扫一遍全部记录」换成「查一次表」。
+         */
+        fun of(
+            plan: LocalPlan,
+            index: DoseRecordIndex,
+            date: LocalDate,
         ): DoseTiming {
             // 计划时刻非法 → 排不了闹钟，也无从判断推延是不是往后推的 → 一律按原样。
             val scheduledAt = TimeFormat.normalize(plan.time)
                 ?.let { LocalDateTime.of(date, LocalTime.parse(it)) }
                 ?: return notDelayed(plan, effectiveAt = null)
 
-            val delayedAt = latestSnoozeTarget(plan, records, date, scheduledAt)
+            val delayedAt = latestSnoozeTarget(plan, index, date, scheduledAt)
                 ?: return notDelayed(plan, effectiveAt = scheduledAt)
 
             return DoseTiming(
@@ -88,12 +99,12 @@ data class DoseTiming(
          */
         private fun latestSnoozeTarget(
             plan: LocalPlan,
-            records: List<LocalDoseRecord>,
+            index: DoseRecordIndex,
             date: LocalDate,
             scheduledAt: LocalDateTime,
-        ): LocalDateTime? = records
+        ): LocalDateTime? = index.allRecordsOf(plan)
             .asSequence()
-            .filter { it.planLocalId == plan.localId && it.status == DoseStatus.PENDING }
+            .filter { it.status == DoseStatus.PENDING }
             .mapNotNull { it.snoozeUntil }
             .map { Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()).toLocalDateTime() }
             .filter { it.toLocalDate() == date && !it.isBefore(scheduledAt) }

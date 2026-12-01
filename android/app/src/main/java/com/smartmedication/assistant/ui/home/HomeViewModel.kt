@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.smartmedication.assistant.data.prefs.AlarmStateEntry
 import com.smartmedication.assistant.data.sync.SyncStatus
+import com.smartmedication.assistant.domain.DoseRecordIndex
 import com.smartmedication.assistant.domain.DoseTiming
 import com.smartmedication.assistant.domain.TodayPlanner
 import com.smartmedication.assistant.domain.model.LocalDoseRecord
@@ -11,6 +12,7 @@ import com.smartmedication.assistant.domain.model.LocalPlan
 import com.smartmedication.assistant.domain.model.LocalTodayEntry
 import com.smartmedication.assistant.ui.components.UiState
 import com.smartmedication.assistant.ui.components.asResult
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -19,6 +21,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -66,6 +69,14 @@ data class HomeData(
      * 这个集合就是那道误判的兜底。
      */
     val remindedPlanIds: Set<Long> = emptySet(),
+    /**
+     * 本地库里**有没有计划**（不管今天吃不吃）。
+     *
+     * ⚠️ 这是「没有计划」与「今天不是服药日」的分界：
+     * 前者要引导老人去**建**一条，后者要告诉他「今天不用吃、下次是几号」。
+     * 混成一句「今日暂无计划」= 替老人断言了一件没确定的事。
+     */
+    val hasPlans: Boolean = false,
 )
 
 /**
@@ -168,7 +179,12 @@ class HomeViewModel(
                     val recordList = recordResult.getOrThrow()
                     val now = LocalDateTime.now()
                     val today = now.toLocalDate()
-                    val todayNext = TodayPlanner.nextDose(planList, recordList, now)
+                    // ⚠️ **建一次索引，这一轮所有查找都用它**：
+                    // 原来 `nextDose` / `todayEntries` / 卡片的时刻各扫一遍全量记录，
+                    // 每条计划还要再扫一遍（statusOf + DoseTiming）——
+                    // 10 条计划 × 1000 条记录就是几万次扫描。
+                    val index = DoseRecordIndex(recordList)
+                    val todayNext = TodayPlanner.nextDose(planList, index, now)
                     val futureNext = planList
                         .mapNotNull { plan ->
                             val date = plan.repeat.nextDoseOnOrAfter(today.plusDays(1))
@@ -186,15 +202,15 @@ class HomeViewModel(
                         HomeData(
                             date = TodayPlanner.today(now),
                             nextPlan = todayNext,
-                            entries = TodayPlanner.todayEntries(planList, recordList, now),
+                            entries = TodayPlanner.todayEntries(planList, index, now),
                             nextDoseDate = todayNext?.let { today } ?: futureNext?.second,
                             nextDosePlan = todayNext ?: futureNext?.first,
                             // 卡片显示的那一顿**现在是几点**：
                             // 老人点了「10 分钟后提醒」之后，这里给的是 08:10 而不是 08:00。
                             nextTiming = when {
-                                todayNext != null -> DoseTiming.of(todayNext, recordList, today)
+                                todayNext != null -> DoseTiming.of(todayNext, index, today)
                                 futureNext != null ->
-                                    DoseTiming.of(futureNext.first, recordList, futureNext.second)
+                                    DoseTiming.of(futureNext.first, index, futureNext.second)
                                 else -> null
                             },
                             // 「今天已经响过提醒」的那些计划 → 那一行无视时钟一律进得去。
@@ -205,10 +221,23 @@ class HomeViewModel(
                                 .orEmpty()
                                 .filterValues { it.handledDate == TodayPlanner.today(now) }
                                 .keys,
+                            // 「一条计划都没有」与「今天不是服药日」是**两件事**：
+                            // 前者要给建计划的入口，后者要给「下次是几号」。
+                            hasPlans = planList.isNotEmpty(),
                         ),
                     )
                 }
             }
+            // ⚠️ **重算放到后台线程**。
+            //
+            // `stateIn(viewModelScope)` 的 `viewModelScope` 是 Main.immediate，
+            // 所以 `map` 里的计算**跑在主线程**——而它是每 30 秒一次的重算
+            // （`CLOCK_TICK_MILLIS`）：挑下一顿 + 算今日列表 + 算每条的状态。
+            // 记录多的时候那是一笔实打实的主线程耗时，老人正好在这时候滚动或切页面。
+            //
+            // `flowOn` 放在 `stateIn` **之前**：它换的是上游的计算线程，
+            // 收集（`stateIn`）仍在主线程——界面拿到的还是不可变的数据类。
+            .flowOn(Dispatchers.Default)
             .stateIn(
                 scope = viewModelScope,
                 started = SharingStarted.WhileSubscribed(5_000),
