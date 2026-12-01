@@ -85,6 +85,19 @@ def weekly_repeat(*days):
     }
 
 
+class _Any:
+    """「这个值我不管」——版本号与时间戳不该被契约测试钉死。"""
+
+    def __eq__(self, other):
+        return True
+
+    def __repr__(self):
+        return "<ANY>"
+
+
+ANY = _Any()
+
+
 class ApiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -160,7 +173,12 @@ class ApiTests(unittest.TestCase):
             self.assertEqual(response.status, expected_status)
             result = json.load(response)
         if expected_status == 200:
-            self.assertEqual(set(result), {"success", "message", "data"})
+            # 业务失败可能带 `error_code`（机器可读的失败类别）。
+            self.assertTrue(
+                set(result) <= {"success", "message", "data", "error_code"},
+                f"响应里出现了不认识的键：{sorted(result)}",
+            )
+            self.assertLessEqual({"success", "message", "data"}, set(result))
         return result
 
     def create_plan(self, scheduled_time, medicines=None):
@@ -221,10 +239,53 @@ class ApiTests(unittest.TestCase):
         morning = self.create_plan("08:00")
         self.assertEqual(self.request("GET", "/plans")["data"], [
             {"plan_id": morning, "title": "Plan 08:00", "time": "08:00",
-             "repeat": DAILY_REPEAT},
+             "repeat": DAILY_REPEAT, "version": 1, "updated_at": ANY},
             {"plan_id": evening, "title": "Plan 20:00", "time": "20:00",
-             "repeat": DAILY_REPEAT},
+             "repeat": DAILY_REPEAT, "version": 1, "updated_at": ANY},
         ])
+
+    def test_get_plans_include_medicines_returns_full_detail(self):
+        """`GET /plans?include=medicines` 要把药物明细**带在列表里**。
+
+        这是为了杀掉客户端的 N+1：以前是「列表 + 每条计划一次详情」，
+        5 台设备 × 10 条计划 = 65 次请求/轮。
+        """
+        plan = self.create_plan("20:00", [
+            {"name": "A", "count": 1, "note": "饭后", "appearance": "白色"},
+        ])
+        data = self.request("GET", "/plans?include=medicines")["data"]
+        self.assertEqual(len(data), 1)
+        item = data[0]
+        self.assertEqual(item["plan_id"], plan)
+        self.assertEqual(
+            item["medicines"],
+            [{"medicine_id": 1, "name": "A", "count": 1, "note": "饭后",
+              "appearance": "白色"}],
+        )
+        # 药物明细必须与详情**逐字段一致**（客户端按同一套映射处理）。
+        detail = self.request("GET", f"/plans/{plan}")["data"]
+        self.assertEqual(item["medicines"], detail["medicines"])
+
+    def test_get_plans_without_include_keeps_legacy_shape(self):
+        """不带参数 = 与今天**逐字段一致**：不许多出 medicines 键。
+
+        老客户端不传这个参数，它不该收到不认识的东西。
+        """
+        self.create_plan("20:00", [{"name": "A", "count": 1}])
+        data = self.request("GET", "/plans")["data"]
+        self.assertEqual(len(data), 1)
+        self.assertNotIn(
+            "medicines",
+            data[0],
+            "不带参数时响应必须与老契约逐字段一致",
+        )
+
+    def test_get_plans_include_medicines_plan_without_medicines(self):
+        """没有药物的计划也要出现在列表里（medicines 是空数组，不是缺键）。"""
+        plan = self.create_plan("09:00")
+        data = self.request("GET", "/plans?include=medicines")["data"]
+        item = next(row for row in data if row["plan_id"] == plan)
+        self.assertEqual(item["medicines"], [])
 
     def test_get_plan_detail_contains_all_medicines_and_notes(self):
         other = self.create_plan("08:00", [{"name": "Other", "count": 3}])
@@ -245,6 +306,8 @@ class ApiTests(unittest.TestCase):
                      "appearance": ""},
                 ],
                 "repeat": DAILY_REPEAT,
+                "version": 1,
+                "updated_at": ANY,
             },
         })
         self.assertEqual(self.saved_medicines(other)[0]["name"], "Other")
@@ -259,6 +322,8 @@ class ApiTests(unittest.TestCase):
                 "plan_id": plan, "title": "Plan 20:00", "time": "20:00",
                 "medicines": [],
                 "repeat": DAILY_REPEAT,
+                "version": 1,
+                "updated_at": ANY,
             },
         })
 
@@ -278,6 +343,8 @@ class ApiTests(unittest.TestCase):
             "medicines": [{"medicine_id": 2, "name": "New", "count": 2,
                             "note": "New note", "appearance": ""}],
             "repeat": DAILY_REPEAT,
+            "version": 2,
+            "updated_at": ANY,
         })
 
     def test_get_plan_detail_deleted_plan_with_history(self):
@@ -816,13 +883,81 @@ class ApiTests(unittest.TestCase):
             "title": "Updated title", "time": "13:00", "medicines": [],
         })
         self.assertEqual(result, {
-            "success": True, "message": "服药计划修改成功", "data": {"plan_id": plan},
+            "success": True, "message": "服药计划修改成功",
+            "data": {"plan_id": plan, "version": 2, "updated_at": ANY},
         })
         self.assertEqual(self.request("GET", "/plans")["data"], [{
             "plan_id": plan, "title": "Updated title", "time": "13:00",
-            "repeat": DAILY_REPEAT,
+            "repeat": DAILY_REPEAT, "version": 2, "updated_at": ANY,
         }])
         self.assertEqual(self.today()["next_plan"]["title"], "Updated title")
+
+    # ---------- 版本号与乐观并发（多设备护栏） ----------
+
+    def test_plan_version_increases_on_update(self):
+        plan = self.create_plan("13:00")
+        self.assertEqual(self.request("GET", f"/plans/{plan}")["data"]["version"], 1)
+
+        self.request("PUT", f"/plans/{plan}", {
+            "title": "Updated", "time": "13:00", "medicines": [],
+        })
+
+        self.assertEqual(
+            self.request("GET", f"/plans/{plan}")["data"]["version"],
+            2,
+            "改一次版本号 +1",
+        )
+
+    def test_put_with_matching_base_version_succeeds(self):
+        plan = self.create_plan("13:00")
+        result = self.request("PUT", f"/plans/{plan}", {
+            "title": "Updated", "time": "13:00", "medicines": [],
+            "base_version": 1,
+        })
+        self.assertTrue(result["success"])
+        self.assertEqual(result["data"]["version"], 2)
+
+    def test_put_with_stale_base_version_is_a_business_failure(self):
+        """陈旧的 base_version → 业务失败，**不覆盖**。
+
+        这是多设备护栏：设备 A 改了（版本 2），设备 B 还拿着版本 1
+        → B 的写入不能把 A 的改动盖掉。
+        """
+        plan = self.create_plan("13:00")
+        self.request("PUT", f"/plans/{plan}", {
+            "title": "A 改的", "time": "13:00", "medicines": [],
+        })
+
+        result = self.request("PUT", f"/plans/{plan}", {
+            "title": "B 改的", "time": "13:00", "medicines": [],
+            "base_version": 1,
+        })
+
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error_code"], "version_conflict")
+        self.assertEqual(result["data"]["version"], 2)
+        # 远端**没被覆盖**。
+        self.assertEqual(
+            self.request("GET", f"/plans/{plan}")["data"]["title"],
+            "A 改的",
+        )
+
+    def test_put_without_base_version_keeps_old_behavior(self):
+        """老客户端不带 base_version → 行为与今天完全一致（最后写入者赢）。"""
+        plan = self.create_plan("13:00")
+        self.request("PUT", f"/plans/{plan}", {
+            "title": "A 改的", "time": "13:00", "medicines": [],
+        })
+
+        result = self.request("PUT", f"/plans/{plan}", {
+            "title": "B 改的", "time": "13:00", "medicines": [],
+        })
+
+        self.assertTrue(result["success"])
+        self.assertEqual(
+            self.request("GET", f"/plans/{plan}")["data"]["title"],
+            "B 改的",
+        )
 
     def test_update_plan_time(self):
         plan = self.create_plan("13:00")
@@ -2019,6 +2154,9 @@ class DatabaseMigrationTests(unittest.TestCase):
                         self.assertEqual(row.pop("repeat_interval_days"), 1)
                         self.assertEqual(row.pop("repeat_start_date"), "")
                         self.assertEqual(row.pop("repeat_end_date"), "")
+                        # 新增的版本列：老计划一律是 1（老数据没有版本概念）。
+                        self.assertEqual(row.pop("version"), 1)
+                        self.assertEqual(row.pop("updated_at"), "")
                 self.assertEqual(rows, original_rows)
             columns = conn.execute("PRAGMA table_info(records)").fetchall()
             self.assertEqual(sum(row["name"] == "next_reminder_time" for row in columns), 1)

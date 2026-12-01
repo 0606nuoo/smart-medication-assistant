@@ -363,12 +363,47 @@ class SyncEngine(
      * 和以前拉闹钟快照的成本一样。详情是**并行**拉的：计划少，串行会白等。
      */
     private suspend fun fetchRemotePlans(): List<RemotePlanSnapshot> = coroutineScope {
-        val summaries = api.fetchPlans()
+        // ⚠️ **带上 `include=medicines`**：后端会顺带把药物明细带回来，
+        // N+1（列表 + 每条计划一次详情）就没了 ——
+        // 5 台设备 × 10 条计划，从 65 次请求/轮降到 1 次。
+        //
+        // ⚠️ **老后端会忽略这个参数**（响应里没有 `medicines`）→
+        // 那时**降级**回逐条拉详情（见下面）。
+        val summaries = api.fetchPlans(includeMedicines = true)
         summaries.map { summary ->
             async {
-                val detail = runCatching { api.fetchPlan(summary.planId) }.getOrNull()
+                // ⚠️ **null 与空数组是两件事**：
+                // null = 老后端没这个字段（要降级）；
+                // 空数组 = 后端说"这条计划没有药物"（就是没有，别去拉详情）。
+                val summaryMedicines = summary.medicines
+                val detail = if (summaryMedicines == null) {
+                    runCatching { api.fetchPlan(summary.planId) }.getOrNull()
+                } else {
+                    null
+                }
                 // 走映射层：契约的坑（note 可空、状态是裸字符串）在那儿被吸收掉。
                 val plan = detail?.toDomain()
+                // 两条来源的**类型不同**（DTO / 领域模型），但字段一样，
+                // 所以分别映射成同一种远端快照里的药物。
+                val remoteMedicines: List<LocalMedicineEntity> = if (summaryMedicines != null) {
+                    summaryMedicines.map { dto ->
+                        LocalMedicineEntity(
+                            name = dto.name,
+                            count = dto.count,
+                            note = dto.note,
+                            appearance = dto.appearance,
+                        )
+                    }
+                } else {
+                    plan?.medicines.orEmpty().map { medicine ->
+                        LocalMedicineEntity(
+                            name = medicine.name,
+                            count = medicine.count,
+                            note = medicine.note,
+                            appearance = medicine.appearance,
+                        )
+                    }
+                }
                 RemotePlanSnapshot(
                     remoteId = summary.planId,
                     title = summary.title,
@@ -378,19 +413,15 @@ class SyncEngine(
                     // → 每 60 秒推一次 PUT，永远推不完（`appearance` 那个坑的同款）。
                     // 列表里没有（老后端压根没这个字段）才退到详情。
                     repeat = summary.repeat?.toDomain() ?: plan?.repeat,
-                    medicines = plan?.medicines.orEmpty().map {
-                        // **外观描述必须一起带上**：漏了的话远端快照恒为 null，
-                        // 每轮同步都判成"远端漂移"→ 转 PENDING_UPDATE →
-                        // 每 60 秒推一次 PUT，永远推不完。
-                        LocalMedicineEntity(
-                            name = it.name,
-                            count = it.count,
-                            note = it.note,
-                            appearance = it.appearance,
-                            // **参考照片只在本机**，远端镜像里没有 → photoPath 保持 null。
-                            // 比对时由 `syncComparable()` 投影忽略它（见 Reconciler）。
-                        )
-                    },
+                    // ⚠️ **外观描述必须一起带上**（上面映射时带了）：
+                    // 漏了的话远端快照恒为 null，每轮同步都判成"远端漂移"→
+                    // 转 PENDING_UPDATE → 每 60 秒推一次 PUT，永远推不完。
+                    //
+                    // ⚠️ **参考照片只在本机**，远端镜像里没有 → photoPath 保持 null。
+                    // 比对时由 `syncComparable()` 投影忽略它（见 Reconciler）。
+                    medicines = remoteMedicines,
+                    // 版本号（乐观并发护栏）；老后端没这个字段 → null = 不知道。
+                    version = summary.version,
                 )
             }
         }.awaitAll()
@@ -485,10 +516,15 @@ class SyncEngine(
                     repeat = plan.repeat.toCreateDto(),
                 )
                 current = current.copyWithPlan(plan.localId) { p ->
-                    p.copy(remoteId = remoteId, syncState = PlanSyncState.SYNCED)
+                    p.copy(
+                        remoteId = remoteId,
+                        syncState = PlanSyncState.SYNCED,
+                        // 新建的远端版本是 1（服务端从 1 开始数）。
+                        remoteVersion = 1,
+                    )
                 }
-                pending.markSynced(plan.localId, remoteId)
-                remoteView.replacePlan(plan.localId, remoteId, plan)
+                pending.markSynced(plan.localId, remoteId, remoteVersion = 1)
+                remoteView.replacePlan(plan.localId, remoteId, plan, version = 1)
                 pushed++
             } catch (e: ApiException) {
                 problems += "新建「${plan.title}」失败：${e.message}"
@@ -500,18 +536,38 @@ class SyncEngine(
         for (plan in current.plans.filter { it.syncState == PlanSyncState.PENDING_UPDATE }) {
             val remoteId = plan.remoteId ?: continue
             try {
-                api.updatePlan(
+                // ⚠️ **base_version 用「这一轮看到的远端版本」**：
+                // 服务端拿它做乐观并发——别的设备在这中间改过就拒绝，
+                // 不让本机用落后的副本**静默覆盖**对方的新内容。
+                //
+                // 远端没有版本号（老后端）→ 不带这个字段 → 与今天完全一样。
+                val baseVersion = remote.firstOrNull { it.remoteId == remoteId }?.version
+                val result = api.updatePlan(
                     planId = remoteId,
                     title = plan.title,
                     time = plan.time,
                     medicines = plan.medicines.map { it.toCreateDto() },
                     repeat = plan.repeat.toCreateDto(),
+                    baseVersion = baseVersion,
                 )
                 current = current.copyWithPlan(plan.localId) { p ->
-                    p.copy(syncState = PlanSyncState.SYNCED)
+                    p.copy(
+                        syncState = PlanSyncState.SYNCED,
+                        // 记住「我看到的远端版本」：下一轮才知道远端有没有更新。
+                        remoteVersion = result.version ?: p.remoteVersion,
+                    )
                 }
-                pending.markSynced(plan.localId, remoteId)
-                remoteView.replacePlan(plan.localId, remoteId, plan)
+                pending.markSynced(
+                    plan.localId,
+                    remoteId,
+                    remoteVersion = result.version ?: baseVersion?.plus(1),
+                )
+                remoteView.replacePlan(
+                    plan.localId,
+                    remoteId,
+                    plan,
+                    version = result.version ?: baseVersion?.plus(1),
+                )
                 pushed++
             } catch (e: ApiException) {
                 problems += "修改「${plan.title}」失败：${e.message}"
@@ -624,19 +680,41 @@ class SyncEngine(
  */
 private class PendingPlanWrites {
 
-    /** 推成功的计划：localId → (远端 id, 同步状态)。 */
-    private val synced = mutableMapOf<Long, Pair<Int?, PlanSyncState>>()
+    /**
+     * 推成功的计划：localId → (远端 id, 同步状态, 远端版本)。
+     *
+     * ⚠️ **远端版本也要一起落库**：只落前两项的话，本地记的
+     * 「我看到的远端版本」会停在旧值 → 下一轮对账以为远端更新过
+     * → 判成漂移 → **又推一次 PUT**（每轮两次 PUT 的老毛病）。
+     */
+    private val synced = mutableMapOf<Long, SyncedPlan>()
 
     /** 要从库里删掉的计划（墓碑同步完了）。 */
     private val removed = mutableSetOf<Long>()
 
-    fun markSynced(localId: Long, remoteId: Int?) {
-        synced[localId] = remoteId to PlanSyncState.SYNCED
+    /** 一条推成功的计划：远端 id + 同步状态 + 远端版本。 */
+    private data class SyncedPlan(
+        val remoteId: Int?,
+        val syncState: PlanSyncState,
+        /** 推完之后远端的版本号；null = 不知道（老后端没有版本号）。 */
+        val remoteVersion: Int?,
+    )
+
+    fun markSynced(localId: Long, remoteId: Int?, remoteVersion: Int? = null) {
+        synced[localId] = SyncedPlan(
+            remoteId = remoteId,
+            syncState = PlanSyncState.SYNCED,
+            remoteVersion = remoteVersion,
+        )
     }
 
     /** 远端已经没了 → 远端 id 作废，改成「待创建」下一轮重建。 */
     fun markNeedsRecreate(localId: Long) {
-        synced[localId] = null to PlanSyncState.PENDING_CREATE
+        synced[localId] = SyncedPlan(
+            remoteId = null,
+            syncState = PlanSyncState.PENDING_CREATE,
+            remoteVersion = null,
+        )
     }
 
     fun remove(localId: Long) {
@@ -657,12 +735,16 @@ private class PendingPlanWrites {
             result = result.copy(
                 plans = result.plans.map { plan ->
                     val update = synced[plan.localId] ?: return@map plan
-                    val (remoteId, syncState) = update
                     // ⚠️ **remoteId 是 null 时要真的清掉**（不是「保留原来的」）：
                     // 「远端已经没了」那条路的语义就是**远端 id 作废**——
                     // 留着旧 id 的话，下一轮 `PUT /plans/{旧id}` 会一直失败，
                     // 那条计划就永远卡在「待更新」。
-                    plan.copy(remoteId = remoteId, syncState = syncState)
+                    plan.copy(
+                        remoteId = update.remoteId,
+                        syncState = update.syncState,
+                        // 远端版本：null = 不知道 → 保留本地原来那份。
+                        remoteVersion = update.remoteVersion ?: plan.remoteVersion,
+                    )
                 }
             )
         }
@@ -716,10 +798,18 @@ private fun RepeatRule.toCreateDto(): RepeatRuleDto {
 }
 
 /** 刚推上去的计划：远端视图里也要换成新内容（否则会被当成"远端漂移"再推一遍）。 */
+/**
+ * 推完之后更新远端视图里的那条计划（让后面的对账看到"推上去的样子"）。
+ *
+ * @param version 推完之后远端的版本号（改了就是 +1；新建是 1）。
+ *   ⚠️ **必须更新**：不改的话，远端视图里留着旧版本，
+ *   下一轮对账会以为"远端没更新过" → 又判成漂移 → 又推一次 PUT。
+ */
 private fun MutableList<RemotePlanSnapshot>.replacePlan(
     localId: Long,
     remoteId: Int,
     plan: LocalPlanEntity,
+    version: Int? = null,
 ) {
     val index = indexOfFirst { it.remoteId == remoteId }
     val snapshot = RemotePlanSnapshot(
@@ -731,6 +821,7 @@ private fun MutableList<RemotePlanSnapshot>.replacePlan(
         // → 每轮同步都判成远端漂移 → 每 60 秒推一次 PUT，永远推不完
         // （`appearance` 那个 bug 的第三次重演）。
         repeat = plan.repeat,
+        version = version,
     )
     if (index >= 0) set(index, snapshot) else add(snapshot)
 }

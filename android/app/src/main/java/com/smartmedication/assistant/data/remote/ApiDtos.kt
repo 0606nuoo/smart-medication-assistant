@@ -151,6 +151,25 @@ data class PlanSummaryDto(
      * 可空是为了区分「后端没有这个字段」（老后端 = 未知）与「后端说是每天」。
      */
     val repeat: RepeatRuleDto? = null,
+    /**
+     * 药物明细（`GET /plans?include=medicines` 时才有）。
+     *
+     * ⚠️ **null 与空数组是两件事**：
+     * - `null` = 老后端压根没这个字段 → 客户端要**降级**去逐条拉详情；
+     * - 空数组 = 后端说"这条计划没有药物"。
+     *
+     * 塌成空数组的话，老后端会被误判成"没有药物" → 药物全丢。
+     */
+    val medicines: List<MedicineDto>? = null,
+    /**
+     * 远端这条计划的版本号（**乐观并发护栏**）。
+     *
+     * ⚠️ **null = 老后端没有这个字段** = 不知道 → 不做版本判断，
+     * 行为与今天完全一样。
+     */
+    val version: Int? = null,
+    /** 最后修改时刻（UTC ISO-8601）。给人看的，客户端不用它做判断。 */
+    val updatedAt: String? = null,
 )
 
 @Serializable
@@ -160,11 +179,29 @@ data class PlanDetailDto(
     val time: String,
     val medicines: List<MedicineDto>,
     val repeat: RepeatRuleDto? = null,
+    /** 版本号（乐观并发护栏）；null = 老后端没有这个字段。 */
+    val version: Int? = null,
+    /** 最后修改时刻（UTC ISO-8601）。 */
+    val updatedAt: String? = null,
 )
 
 @Serializable
 data class PlanIdDto(
     @SerialName("plan_id") val planId: Int,
+)
+
+/**
+ * `PUT /plans/{id}` 的返回。
+ *
+ * ⚠️ **带版本号**：客户端要靠它更新本地记的「远端版本」，
+ * 下一轮才知道远端有没有比自己新。
+ */
+@Serializable
+data class PlanUpdateResultDto(
+    @SerialName("plan_id") val planId: Int,
+    /** 改完之后的版本号；null = 老后端没有这个字段。 */
+    val version: Int? = null,
+    @SerialName("updated_at") val updatedAt: String? = null,
 )
 
 @Serializable

@@ -180,6 +180,20 @@ class PlanCreate(BaseModel):
     repeat: RepeatIn = Field(default_factory=RepeatIn)
 
 
+class PlanUpdate(PlanCreate):
+    """`PUT /plans/{id}` 的请求体。
+
+    ⚠️ **多设备护栏**：`base_version` 是客户端**看到**的那个版本号。
+    给了它而服务端已经不是那个版本 → 业务失败
+    （`error_code = "version_conflict"`），**不覆盖**。
+
+    不给 → 与老客户端完全一样（最后写入者赢）。老客户端不懂这个字段，
+    它们的行为一个字都不变。
+    """
+
+    base_version: Optional[int] = None
+
+
 class ConfirmRecord(BaseModel):
     plan_id: int
     # 本次服药是否经过拍照核对。**默认 False**——
@@ -308,7 +322,27 @@ def repeat_payload(row) -> dict:
     }
 
 
-def business_failure(message, error_code=None):
+def plan_version_fields(row):
+    """计划响应里的版本信息。
+
+    - `version`：每次修改 +1，客户端拿它做**乐观并发**（多设备护栏）。
+    - `updated_at`：最后修改时刻（UTC ISO-8601），给人和排查用。
+
+    ⚠️ **只是护栏，不是覆盖语义**：后端**不会**用版本号去覆盖内容
+    （那是服务端 LWW，会静默丢掉老人的编辑）。
+    """
+    return {
+        "version": row["version"] if "version" in row.keys() else 1,
+        "updated_at": row["updated_at"] if "updated_at" in row.keys() else "",
+    }
+
+
+def now_iso():
+    """当前时刻（UTC ISO-8601）。"""
+    return datetime.now().isoformat()
+
+
+def business_failure(message, error_code=None, data=None):
     """业务失败的统一响应体。HTTP 仍是 200，与现有接口保持一致。
 
     [error_code] 可选：给客户端一个**机器可读**的失败类别。
@@ -323,7 +357,7 @@ def business_failure(message, error_code=None):
     body = {
         "success": False,
         "message": message,
-        "data": None,
+        "data": data,
     }
     if error_code is not None:
         body["error_code"] = error_code
@@ -495,30 +529,82 @@ def get_today_plans():
 
 
 @app.get("/plans")
-def get_plans():
+def get_plans(include: str | None = None):
+    """`GET /plans` —— 计划列表。
+
+    `include=medicines` 时**顺带把药物明细带回来**（杀掉客户端的 N+1：
+    以前是「列表 + 每条计划一次详情」，5 台设备 × 10 条计划 = 65 次请求/轮）。
+
+    ⚠️ **不带参数 = 与老契约逐字段一致**（连 `medicines` 键都没有）：
+    老客户端不传这个参数，它不该收到不认识的东西。
+    """
     conn = get_connection()
 
     try:
-        rows = conn.execute(
-            """
-            SELECT plan_id, title, time, repeat_type, repeat_days,
-                   repeat_interval_days, repeat_start_date, repeat_end_date
-            FROM plans
-            ORDER BY time
-            """
-        ).fetchall()
+        if include == "medicines":
+            # 一条 LEFT JOIN 取全部计划的药物——**不是**每条计划查一次：
+            # 那样只是把 N+1 从客户端搬到服务端。
+            rows = conn.execute(
+                """
+                SELECT p.plan_id, p.title, p.time, p.repeat_type, p.repeat_days,
+                       p.repeat_interval_days, p.repeat_start_date,
+                       p.repeat_end_date, p.version, p.updated_at,
+                       m.medicine_id AS medicine_id,
+                       m.name AS medicine_name,
+                       m.count AS medicine_count,
+                       m.note AS medicine_note,
+                       m.appearance AS medicine_appearance
+                FROM plans p
+                LEFT JOIN medicines m ON m.plan_id = p.plan_id
+                ORDER BY p.time, p.plan_id, m.medicine_id
+                """
+            ).fetchall()
 
-        plans = [
-            {
-                "plan_id": row["plan_id"],
-                "title": row["title"],
-                "time": row["time"],
-                # 重复规则必须出现在列表里：客户端的远端快照是列表 + 详情合并出来的，
-                # 详情可能取不到（404）。只有详情上有的话，客户端拿到的就是空的。
-                "repeat": repeat_payload(row),
-            }
-            for row in rows
-        ]
+            plans = []
+            for row in rows:
+                # 同一条计划的多行（每味药一行）合成一项。
+                if not plans or plans[-1]["plan_id"] != row["plan_id"]:
+                    plans.append({
+                        "plan_id": row["plan_id"],
+                        "title": row["title"],
+                        "time": row["time"],
+                        # 重复规则必须出现在列表里：客户端的远端快照是列表 + 详情
+                        # 合并出来的，详情可能取不到（404）。只有详情上有的话，
+                        # 客户端拿到的就是空的。
+                        "repeat": repeat_payload(row),
+                        **plan_version_fields(row),
+                        "medicines": [],
+                    })
+                if row["medicine_id"] is not None:
+                    plans[-1]["medicines"].append({
+                        "medicine_id": row["medicine_id"],
+                        "name": row["medicine_name"],
+                        "count": row["medicine_count"],
+                        "note": row["medicine_note"],
+                        "appearance": row["medicine_appearance"],
+                    })
+        else:
+            rows = conn.execute(
+                """
+                SELECT plan_id, title, time, repeat_type, repeat_days,
+                       repeat_interval_days, repeat_start_date, repeat_end_date,
+                       version, updated_at
+                FROM plans
+                ORDER BY time
+                """
+            ).fetchall()
+
+            plans = [
+                {
+                    "plan_id": row["plan_id"],
+                    "title": row["title"],
+                    "time": row["time"],
+                    "repeat": repeat_payload(row),
+                    # 版本号：客户端用它做乐观并发（多设备护栏）。
+                    **plan_version_fields(row),
+                }
+                for row in rows
+            ]
     except sqlite3.Error:
         return business_failure("获取失败")
     finally:
@@ -539,7 +625,8 @@ def get_plan(plan_id: int):
         plan = conn.execute(
             """
             SELECT plan_id, title, time, repeat_type, repeat_days,
-                   repeat_interval_days, repeat_start_date, repeat_end_date
+                   repeat_interval_days, repeat_start_date, repeat_end_date,
+                   version, updated_at
             FROM plans WHERE plan_id = ?
             """,
             (plan_id,),
@@ -574,6 +661,7 @@ def get_plan(plan_id: int):
             "time": plan["time"],
             "medicines": [dict(row) for row in medicines],
             "repeat": repeat_payload(plan),
+            **plan_version_fields(plan),
         },
     }
 
@@ -587,11 +675,11 @@ def create_plan(plan: PlanCreate):
             """
             INSERT INTO plans (
                 title, time, repeat_type, repeat_days, repeat_interval_days,
-                repeat_start_date, repeat_end_date
+                repeat_start_date, repeat_end_date, version, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
             """,
-            (plan.title, plan.time) + repeat_columns(plan.repeat),
+            (plan.title, plan.time) + repeat_columns(plan.repeat) + (now_iso(),),
         )
 
         plan_id = cursor.lastrowid
@@ -628,25 +716,56 @@ def create_plan(plan: PlanCreate):
         "success": True,
         "message": "服药计划创建成功",
         "data": {
-            "plan_id": plan_id
+            "plan_id": plan_id,
+            "version": 1,
         }
     }
 
+
 @app.put("/plans/{plan_id}")
-def update_plan(plan_id: int, plan: PlanCreate):
+def update_plan(plan_id: int, plan: PlanUpdate):
     conn = get_connection()
 
     try:
         # 计划字段和药物列表一起提交，任何一步失败都回滚。
         conn.execute("BEGIN IMMEDIATE")
+
+        # ⚠️ **乐观并发护栏**：客户端说它看到的是第 N 版，
+        # 而库里已经是第 M 版（M > N）→ 别的设备在这中间改过。
+        # 这时**不覆盖**：把当前的版本号告诉客户端，让它自己决定。
+        # 不给 base_version → 与老客户端完全一样（最后写入者赢）。
+        if plan.base_version is not None:
+            current = conn.execute(
+                "SELECT version, updated_at FROM plans WHERE plan_id = ?",
+                (plan_id,),
+            ).fetchone()
+            if current is None:
+                return {
+                    "success": False,
+                    "message": "服药计划不存在",
+                    "data": None,
+                }
+            if current["version"] != plan.base_version:
+                conn.rollback()
+                return business_failure(
+                    "计划已在其他设备上修改",
+                    error_code="version_conflict",
+                    data={
+                        "version": current["version"],
+                        "updated_at": current["updated_at"],
+                    },
+                )
+
         cursor = conn.execute(
             """
             UPDATE plans
             SET title = ?, time = ?, repeat_type = ?, repeat_days = ?,
-                repeat_interval_days = ?, repeat_start_date = ?, repeat_end_date = ?
+                repeat_interval_days = ?, repeat_start_date = ?, repeat_end_date = ?,
+                version = version + 1, updated_at = ?
             WHERE plan_id = ?
             """,
-            (plan.title, plan.time) + repeat_columns(plan.repeat) + (plan_id,),
+            (plan.title, plan.time) + repeat_columns(plan.repeat)
+            + (now_iso(), plan_id),
         )
         if cursor.rowcount == 0:
             return {
@@ -677,10 +796,26 @@ def update_plan(plan_id: int, plan: PlanCreate):
     finally:
         conn.close()
 
+    # 改完的版本号 = 原来的 +1。
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT version, updated_at FROM plans WHERE plan_id = ?",
+            (plan_id,),
+        ).fetchone()
+    except sqlite3.Error:
+        row = None
+    finally:
+        conn.close()
+
     return {
         "success": True,
         "message": "服药计划修改成功",
-        "data": {"plan_id": plan_id},
+        "data": {
+            "plan_id": plan_id,
+            "version": row["version"] if row is not None else None,
+            "updated_at": row["updated_at"] if row is not None else None,
+        },
     }
 
 

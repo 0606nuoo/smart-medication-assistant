@@ -7,6 +7,7 @@ import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -49,6 +50,68 @@ class ApiClientTest {
 
     private fun enqueueSuccess(dataJson: String, message: String = "ok") {
         enqueueJson("""{"success":true,"message":"$message","data":$dataJson}""")
+    }
+
+    // ---------- GET /plans?include=medicines（杀掉 N+1） ----------
+
+    @Test
+    fun `fetchPlans 带 include 时请求带上这个参数`() = runBlocking {
+        enqueueSuccess("[]")
+
+        client.fetchPlans(includeMedicines = true)
+
+        assertEquals("/plans?include=medicines", server.takeRequest().path)
+    }
+
+    @Test
+    fun `fetchPlans 不带 include 时请求里没有这个参数`() = runBlocking {
+        // ⚠️ 老客户端连新后端时**不能**多带参数：
+        // 请求路径变了，老后端可能不认（虽然这里只是 GET，多一个参数一般没事，
+        // 但契约测试钉住"不带参数 = 与今天一致"）。
+        enqueueSuccess("[]")
+
+        client.fetchPlans()
+
+        assertEquals("/plans", server.takeRequest().path)
+    }
+
+    @Test
+    fun `fetchPlans 带 include 时把药物明细解析出来`() = runBlocking {
+        enqueueSuccess(
+            """
+            [{
+              "plan_id": 9,
+              "title": "晚间服药",
+              "time": "20:00",
+              "medicines": [
+                {"medicine_id": 1, "name": "阿司匹林", "count": 1,
+                 "note": "饭后", "appearance": "白色"}
+              ]
+            }]
+            """
+        )
+
+        val plans = client.fetchPlans(includeMedicines = true)
+
+        assertEquals(1, plans.size)
+        val medicines = plans.first().medicines
+        assertNotNull("带 include 时药物明细要跟着回来", medicines)
+        assertEquals(1, medicines!!.size)
+        assertEquals("阿司匹林", medicines.first().name)
+        assertEquals("饭后", medicines.first().note)
+    }
+
+    @Test
+    fun `fetchPlans 收到没有药物字段的响应时药物是 null 而不是空数组`() = runBlocking {
+        // ⚠️ **null 与空数组是两件事**：
+        // null = 老后端压根没这个字段（要降级去逐条拉详情）；
+        // 空数组 = 后端说"这条计划没有药物"。
+        // 塌成空数组的话，老后端会被误判成"没有药物" → 药物全丢。
+        enqueueSuccess("""[{"plan_id":9,"title":"晚间服药","time":"20:00"}]""")
+
+        val plans = client.fetchPlans(includeMedicines = true)
+
+        assertNull(plans.first().medicines)
     }
 
     // ---------- 成功路径 ----------

@@ -5,6 +5,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -215,14 +216,14 @@ class ApiClientWriteTest {
     fun `updatePlan 用 PUT 且带上计划 id`() = runBlocking {
         enqueue("""{"success":true,"message":"服药计划修改成功","data":{"plan_id":7}}""")
 
-        val id = client.updatePlan(
+        val result = client.updatePlan(
             planId = 7,
             title = "晚间服药",
             time = "20:30",
             medicines = listOf(MedicineCreateDto(name = "A类药物", count = 1)),
         )
 
-        assertEquals(7, id)
+        assertEquals(7, result.planId)
         val request = server.takeRequest()
         assertEquals("PUT", request.method)
         assertEquals("/plans/7", request.path)
@@ -232,6 +233,47 @@ class ApiClientWriteTest {
             """{"type":"daily","days_of_week":[],"interval_days":1,"start_date":null,"end_date":null}""",
             repeatOf(body),
         )
+    }
+
+    /**
+     * `base_version` 是**多设备护栏**：客户端带上它，服务端发现
+     * 版本对不上就拒绝（不覆盖对方的改动）。
+     */
+    @Test
+    fun `updatePlan 带 baseVersion 时请求体里有它`() = runBlocking {
+        enqueue("""{"success":true,"message":"服药计划修改成功","data":{"plan_id":7,"version":3}}""")
+
+        val result = client.updatePlan(
+            planId = 7,
+            title = "晚间服药",
+            time = "20:30",
+            medicines = listOf(MedicineCreateDto(name = "A类药物", count = 1)),
+            baseVersion = 2,
+        )
+
+        val body = server.takeRequest().body.readUtf8()
+        assertTrue(body.contains(""""base_version":2"""))
+        assertEquals(3, result.version)
+    }
+
+    /**
+     * 不带 `base_version` → 请求体里**不许**有这个键。
+     *
+     * ⚠️ 与老后端/老客户端的兼容：没有版本号的场合一律按老规矩来。
+     */
+    @Test
+    fun `updatePlan 不带 baseVersion 时请求体里没有它`() = runBlocking {
+        enqueue("""{"success":true,"message":"服药计划修改成功","data":{"plan_id":7}}""")
+
+        client.updatePlan(
+            planId = 7,
+            title = "晚间服药",
+            time = "20:30",
+            medicines = listOf(MedicineCreateDto(name = "A类药物", count = 1)),
+        )
+
+        val body = server.takeRequest().body.readUtf8()
+        assertFalse(body.contains("base_version"))
     }
 
     @Test

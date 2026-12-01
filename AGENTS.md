@@ -185,6 +185,26 @@ cd android
     - **对账判的是「内容」**：内容不同就该推 `PUT` 覆盖远端，
       repeat 变了当然算内容变了。
     一句话：**认领不比 repeat，对账要比 repeat**。
+  - **多设备「乒乓」的根因不是 LOCAL_WINS，是「SYNCED 的行也去推 PUT」**（2026-12-01 修）：
+    设备 B 用它**落后的**本地副本覆盖设备 A 的新内容 → A 再推回去 → 每轮两次 PUT。
+    修法是把「**有本地待推编辑**」与「**只是落后**」分开：
+    - 远端**比本机上次看到的更新**（`remote.version > plan.remoteVersion`）
+      且本行是 `SYNCED`（没有待推编辑）→ **导入远端镜像，不推 PUT**；
+    - 本行是 `PENDING_UPDATE`（本机确实改过）→ **保留本地编辑**，照旧推 PUT。
+    ⚠️ **版本号是「不知道就当不知道」**：`remote.version == null`（老后端）
+      或 `plan.remoteVersion == 0`（老库）→ **不做版本判断**，行为与修之前完全一样。
+      把「不知道」当成「远端更新」会让老库第一次同步就丢掉本机内容——那是新 bug。
+  - **版本号只做「乐观并发护栏」，不做服务端 LWW**：
+    服务端**不会**拿版本号覆盖内容（那会静默丢掉老人的编辑）。
+    `PUT /plans/{id}` 接受可选 `base_version`：对不上 → 业务失败
+    （`error_code = "version_conflict"`，`data` 带回服务端当前版本）→ **不覆盖**。
+    客户端传的 `base_version` 是「**这一轮看到的**远端版本」，
+    冲突了下一轮拉到新版本再推 → 每轮最多一次，不会死循环。
+  - **本地要记住「我看到的远端版本」**（`LocalPlanEntity.remoteVersion`）：
+    推成功 / 导入远端 / 认领远端时都要更新。
+    ⚠️ **漏更新 = 每轮多推一次 PUT**：远端视图里的版本没更新，
+    下一轮对账以为远端没更新过 → 又判成漂移 → 又推一次。
+    `PendingPlanWrites.markSynced` 要把版本一起落库。
   - **远端 `repeat` 缺失 ≠ 每天**：老后端压根没有这个字段。
     `RemotePlanSnapshot.repeat` 是**可空**的，null 的含义是「**不知道**」，
     不是「每天」。`sameContent` 里 `remote.repeat == null` 时**不比**这一项——

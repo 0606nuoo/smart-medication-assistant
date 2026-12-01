@@ -437,6 +437,64 @@ class SyncEngineTest {
         assertEquals("晚间服药", local.db.plans.single().title)
     }
 
+    /**
+     * 远端列表带了药物时**不再逐条拉详情**（N+1 消掉了）。
+     *
+     * 以前每轮同步是「列表 + 每条计划一次详情」：5 台设备 × 10 条计划
+     * = 65 次请求/轮。现在只要 1 次。
+     */
+    @Test
+    fun `远端列表带了药物时不再逐条拉详情`() = runTest {
+        local.db = LocalDb(nextLocalId = 1L)
+
+        enqueueSuccess(
+            """[{"plan_id":9,"title":"晚间服药","time":"20:00",
+               "medicines":[{"medicine_id":1,"name":"阿司匹林","count":1,"note":"","appearance":""}]}]"""
+        )                                                                        // GET /plans?include=medicines
+        enqueueSuccess("[]")                                                   // GET /records
+
+        val result = newEngine().syncOnce()
+
+        assertEquals(1, result.importedPlans)
+        assertEquals(
+            "列表里已经有药物了，不该再一条一条拉详情（N+1）",
+            2, server.requestCount,
+        )
+        assertEquals(
+            "阿司匹林",
+            local.db.plans.single().medicines.single().name,
+        )
+    }
+
+    /**
+     * 老后端**没有** `medicines` 字段 → 降级回逐条拉详情。
+     *
+     * ⚠️ 不能因为新参数没生效就把药物当成"没有"——那会把远端的药物全丢掉，
+     * 下一次对账又判成漂移 → 每 60 秒推一次 PUT。
+     */
+    @Test
+    fun `远端没带药物时降级去逐条拉详情`() = runTest {
+        local.db = LocalDb(nextLocalId = 1L)
+
+        enqueueSuccess(
+            """[{"plan_id":9,"title":"晚间服药","time":"20:00"}]"""
+        )                                                                        // GET /plans?include=medicines（老后端：无视参数）
+        enqueueSuccess(
+            """{"plan_id":9,"title":"晚间服药","time":"20:00",
+               "medicines":[{"medicine_id":1,"name":"阿司匹林","count":1,"note":"","appearance":""}]}"""
+        )                                                                        // GET /plans/9（降级）
+        enqueueSuccess("[]")                                                   // GET /records
+
+        newEngine().syncOnce()
+
+        assertEquals(3, server.requestCount)
+        assertEquals(
+            "降级路径也要把药物带回来",
+            "阿司匹林",
+            local.db.plans.single().medicines.single().name,
+        )
+    }
+
     // ---------- 重复规则 ----------
 
     @Test

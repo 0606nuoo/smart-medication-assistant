@@ -99,8 +99,21 @@ class ApiClient(
         }
 
     /** `GET /plans` */
-    suspend fun fetchPlans(): List<PlanSummaryDto> =
-        envelopeData("GET", "/plans", FORMAT_ERROR_PLANS) { element ->
+    /**
+     * `GET /plans` —— 计划列表。
+     *
+     * @param includeMedicines 带上 `?include=medicines`：让后端**顺带**把
+     *   药物明细带回来，杀掉 N+1（以前是「列表 + 每条计划一次详情」，
+     *   5 台设备 × 10 条计划 = 65 次请求/轮）。
+     *   ⚠️ **老后端会忽略这个参数**：那时响应里没有 `medicines`，
+     *   调用方要能降级回逐条拉详情（见 SyncEngine）。
+     */
+    suspend fun fetchPlans(includeMedicines: Boolean = false): List<PlanSummaryDto> =
+        envelopeData(
+            "GET",
+            if (includeMedicines) "/plans?include=medicines" else "/plans",
+            FORMAT_ERROR_PLANS,
+        ) { element ->
             json.decodeFromJsonElement<List<PlanSummaryDto>>(element)
         }
 
@@ -134,13 +147,23 @@ class ApiClient(
     }
 
     /** `PUT /plans/{planId}` → 计划 id */
+    /**
+     * `PUT /plans/{planId}` → 改完之后的状态。
+     *
+     * @param baseVersion **客户端看到**的那个版本号（乐观并发护栏）。
+     *   给了它而服务端已经不是那个版本 → 业务失败
+     *   （`ApiException.errorCode == "version_conflict"`），**不覆盖**。
+     *   ⚠️ **null = 不带这个字段** → 与老客户端完全一样（最后写入者赢）。
+     *   ⚠️ Json **没开** `encodeDefaults`，所以 null 时这个键压根不出现。
+     */
     suspend fun updatePlan(
         planId: Int,
         title: String,
         time: String,
         medicines: List<MedicineCreateDto>,
         repeat: RepeatRuleDto = RepeatRuleDto(),
-    ): Int = envelopeData(
+        baseVersion: Int? = null,
+    ): PlanUpdateResultDto = envelopeData(
         "PUT",
         "/plans/$planId",
         body = buildJsonObject {
@@ -149,10 +172,13 @@ class ApiClient(
             put("medicines", json.encodeToJsonElement(medicines))
             // PUT 是**全量覆盖**语义：重复规则也整个换掉。
             put("repeat", repeat.toJson())
+            if (baseVersion != null) {
+                put("base_version", baseVersion)
+            }
         },
         formatErrorMessage = FORMAT_ERROR_SAVE,
     ) { element ->
-        json.decodeFromJsonElement<PlanIdDto>(element).planId
+        json.decodeFromJsonElement<PlanUpdateResultDto>(element)
     }
 
     /** `DELETE /plans/{planId}` */

@@ -69,6 +69,14 @@ data class RemotePlanSnapshot(
      * 每 60 秒推一次 PUT，「待同步」计数永远不降。
      */
     val repeat: RepeatRule? = null,
+    /**
+     * 远端的版本号（乐观并发护栏）。
+     *
+     * ⚠️ **null = 后端没有这个字段（老后端）= 不知道**：
+     * 不知道的时候**不做版本判断**（不导入远端、也不带 base_version），
+     * 行为与今天完全一样。
+     */
+    val version: Int? = null,
 )
 
 /** 要推给后端的计划操作。 */
@@ -231,7 +239,19 @@ object Reconciler {
                     } else {
                         matchedRemoteIds += remotePlan.remoteId
                         if (sameContent(plan, remotePlan)) {
-                            merged += plan
+                            // 内容一样：只是把「我看到的远端版本」记成最新的。
+                            merged += plan.copy(
+                                remoteVersion = remotePlan.version ?: plan.remoteVersion,
+                            )
+                        } else if (remoteIsNewer(plan, remotePlan)) {
+                            // ⚠️ **远端更新，而本机没有待推编辑**（这行是 SYNCED）：
+                            // 本机只是**落后**，不是"本机改过"。
+                            // → **导入远端镜像**，**不推 PUT**。
+                            //
+                            // 旧逻辑在这里一律 LOCAL_WINS → 推 PUT →
+                            // 设备 B 用它落后的副本覆盖设备 A 的新内容 →
+                            // A 再推回去 → **乒乓**（每轮两次 PUT，永远推不完）。
+                            merged += adoptRemote(plan, remotePlan)
                         } else {
                             merged += when (policy) {
                                 ConflictPolicy.LOCAL_WINS ->
@@ -246,27 +266,7 @@ object Reconciler {
                                         )
                                     }
 
-                                ConflictPolicy.REMOTE_WINS -> plan.copy(
-                                    title = remotePlan.title,
-                                    time = LocalDbOps.normalizeTime(remotePlan.time),
-                                    // 重复规则也要跟着换：`copy` 不写这个字段
-                                    // 就等于把它抹回默认值「每天」。
-                                    // 远端没这个字段（老后端）时保留本地那份。
-                                    repeat = remotePlan.repeat ?: plan.repeat,
-                                    // 参考照片只在本机，远端不知道它：直接覆盖等于
-                                    // **把参考照片弄丢**——这味药就再也核不了了。
-                                    // 按**药名**把本地的 photoPath 找回来。
-                                    medicines = remotePlan.medicines.map { remote ->
-                                        val photo = plan.medicines
-                                            .firstOrNull { it.name == remote.name }
-                                            ?.photoPath
-                                        if (photo != null) {
-                                            remote.copy(photoPath = photo)
-                                        } else {
-                                            remote
-                                        }
-                                    },
-                                )
+                                ConflictPolicy.REMOTE_WINS -> adoptRemote(plan, remotePlan)
                             }
                         }
                     }
@@ -293,6 +293,8 @@ object Reconciler {
                 medicines = remotePlan.medicines,
                 syncState = PlanSyncState.SYNCED,
                 updatedAt = 0L,
+                // 记住「我看到的远端版本」：下一轮才知道远端有没有更新。
+                remoteVersion = remotePlan.version ?: 0,
                 // 导入的计划也要带上重复规则：漏了的话它会被当成「每天都吃」。
                 // 远端没这个字段（老后端）时就是「每天」。
                 repeat = remotePlan.repeat ?: RepeatRule(),
@@ -334,6 +336,61 @@ object Reconciler {
             // 远端没这个字段 → 不知道，不判漂移。
             (remote.repeat == null ||
                 local.repeat.normalized() == remote.repeat.normalized())
+
+    /**
+     * 采纳远端镜像（**不推 PUT**）。
+     *
+     * 用于「远端更新、而本机没有待推编辑」的情况：
+     * 本机只是**落后**，拿它那份去覆盖远端就是多设备「乒乓」的根源。
+     *
+     * ⚠️ **参考照片要按药名找回来**：照片只在本机，远端不知道它长什么样；
+     * 直接覆盖等于**把参考照片弄丢**——这味药就再也核不了了。
+     */
+    private fun adoptRemote(
+        plan: LocalPlanEntity,
+        remote: RemotePlanSnapshot,
+    ): LocalPlanEntity = plan.copy(
+        title = remote.title,
+        time = LocalDbOps.normalizeTime(remote.time),
+        // 重复规则也要跟着换：`copy` 不写这个字段
+        // 就等于把它抹回默认值「每天」。
+        // 远端没这个字段（老后端）时保留本地那份。
+        repeat = remote.repeat ?: plan.repeat,
+        // 参考照片只在本机，远端不知道它：直接覆盖等于
+        // **把参考照片弄丢**——这味药就再也核不了了。
+        // 按**药名**把本地的 photoPath 找回来。
+        medicines = remote.medicines.map { remoteMedicine ->
+            val photo = plan.medicines
+                .firstOrNull { it.name == remoteMedicine.name }
+                ?.photoPath
+            if (photo != null) {
+                remoteMedicine.copy(photoPath = photo)
+            } else {
+                remoteMedicine
+            }
+        },
+        // 记住「我现在看到的远端版本」：下一轮才知道远端有没有更新。
+        remoteVersion = remote.version ?: plan.remoteVersion,
+    )
+
+    /**
+     * 远端是不是**比本机上次看到的更新**。
+     *
+     * 三个条件缺一不可：
+     * - 远端有版本号（老后端没这个字段 → 不知道）；
+     * - 本机**知道**自己上次看到的版本（`remoteVersion > 0`，
+     *   0 = 老库/还没同步过 → 不知道）；
+     * - 远端版本**更大**。
+     *
+     * ⚠️ **不知道的时候一律返回 false**：行为与今天完全一样
+     * （推 PUT）。把「不知道」当成「远端更新」会让老库第一次同步就
+     * 丢掉本机的内容——那不是修复，是新 bug。
+     */
+    fun remoteIsNewer(local: LocalPlanEntity, remote: RemotePlanSnapshot): Boolean {
+        val remoteVersion = remote.version ?: return false
+        if (local.remoteVersion <= 0) return false
+        return remoteVersion > local.remoteVersion
+    }
 
     /**
      * 认领：本地标着 `PENDING_CREATE`（remoteId 为 null），但远端已经有
@@ -379,7 +436,13 @@ object Reconciler {
             if (match == null) {
                 plan
             } else {
-                plan.copy(remoteId = match.remoteId, syncState = PlanSyncState.SYNCED)
+                plan.copy(
+                    remoteId = match.remoteId,
+                    syncState = PlanSyncState.SYNCED,
+                    // 认领的也是"我看到的远端"：记下它的版本，
+                    // 下一轮才知道远端有没有比这条更新。
+                    remoteVersion = match.version ?: plan.remoteVersion,
+                )
             }
         }
         }

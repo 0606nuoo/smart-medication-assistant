@@ -96,7 +96,9 @@ def init_db():
                 repeat_days TEXT NOT NULL DEFAULT '',
                 repeat_interval_days INTEGER NOT NULL DEFAULT 1,
                 repeat_start_date TEXT NOT NULL DEFAULT '',
-                repeat_end_date TEXT NOT NULL DEFAULT ''
+                repeat_end_date TEXT NOT NULL DEFAULT '',
+                version INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL DEFAULT ''
             )
             """
         )
@@ -176,6 +178,17 @@ def init_db():
         if "repeat_end_date" not in plan_column_names:
             conn.execute(
                 "ALTER TABLE plans ADD COLUMN repeat_end_date TEXT NOT NULL DEFAULT ''"
+            )
+        # 乐观并发用的版本号：每改一次 +1。
+        # 老行补成 1（老数据没有版本概念，当作"改过一次"）。
+        if "version" not in plan_column_names:
+            conn.execute(
+                "ALTER TABLE plans ADD COLUMN version INTEGER NOT NULL DEFAULT 1"
+            )
+        # 最后修改时刻（UTC ISO-8601），给人和排查用。
+        if "updated_at" not in plan_column_names:
+            conn.execute(
+                "ALTER TABLE plans ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''"
             )
 
         plan_column = next(column for column in columns if column["name"] == "plan_id")

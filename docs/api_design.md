@@ -174,11 +174,27 @@ HTTP 422
       "note": "饭后"
     }
   ],
-  "status": "pending"
+  "status": "pending",
+  "version": 3,
+  "updated_at": "2026-11-28T09:12:33"
 }
 ```
 
 `medicines` 里的 `appearance` 可空，为空字符串表示该味药没有填外观描述。
+
+#### 版本 `version`（多设备护栏）
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `version` | int | 每次修改 +1（新建是 1） |
+| `updated_at` | string | 最后修改时刻（UTC ISO-8601） |
+
+⚠️ **只是护栏，不是覆盖语义**：服务端**不会**拿版本号去覆盖内容。
+客户端拿它判断「远端是不是比我上次看到的更新」——
+远端更新而本机没改过时，客户端应当**导入远端镜像**，
+而不是拿本机那份去覆盖（那是多设备「乒乓」的根源）。
+
+⚠️ **老客户端不受影响**：它们不认识这两个字段，行为一个字都不变。
 
 #### 重复规则 `repeat`
 
@@ -439,7 +455,8 @@ POST /plans
   "success": true,
   "message": "服药计划创建成功",
   "data": {
-    "plan_id": 3
+    "plan_id": 3,
+    "version": 1
   }
 }
 ```
@@ -456,6 +473,19 @@ POST /plans
 ```http
 GET /plans
 ```
+
+可选查询参数：
+
+| 参数 | 取值 | 作用 |
+|---|---|---|
+| `include` | `medicines` | 每一项**额外**带 `medicines` 数组（字段与 `GET /plans/{id}` 完全一致） |
+
+> **不带参数 = 与老契约逐字段一致**（连 `medicines` 键都没有）：
+> 老客户端不传这个参数，它不该收到不认识的东西。
+>
+> `include=medicines` 是为了杀掉客户端的 N+1（以前是「列表 + 每条计划一次详情」，
+> 5 台设备 × 10 条计划 = 65 次请求/轮）。**老后端会忽略这个参数**：
+> 客户端看到响应里没有 `medicines` 就降级回逐条拉详情。
 
 #### 返回示例
 
@@ -474,7 +504,9 @@ GET /plans
         "interval_days": 1,
         "start_date": null,
         "end_date": null
-      }
+      },
+      "version": 1,
+      "updated_at": "2026-11-28T09:12:33"
     },
     {
       "plan_id": 2,
@@ -486,7 +518,9 @@ GET /plans
         "interval_days": 2,
         "start_date": "2026-11-28",
         "end_date": null
-      }
+      },
+      "version": 2,
+      "updated_at": "2026-11-28T10:02:11"
     }
   ]
 }
@@ -494,6 +528,26 @@ GET /plans
 
 > **`GET /plans` 的每一项都带 `repeat`**：客户端的远端快照是「列表 + 详情」合并出来的，
 > 而详情可能取不到（404）。只有详情上有 `repeat` 的话，客户端拿到的就是空的。
+
+带 `?include=medicines` 时，每一项**额外**带 `medicines`：
+
+```json
+{
+  "plan_id": 1,
+  "title": "早间服药",
+  "time": "08:00",
+  "repeat": { "type": "daily", "days_of_week": [], "interval_days": 1,
+              "start_date": null, "end_date": null },
+  "medicines": [
+    { "medicine_id": 1, "name": "阿司匹林肠溶片", "count": 1,
+      "note": "饭后", "appearance": "白色" }
+  ]
+}
+```
+
+> 没有药物的计划，`medicines` 是**空数组**（不是缺键）。
+> 客户端要区分「没有这个字段」（老后端 → 降级拉详情）与「空数组」
+> （后端说没有药物）—— 塌成空数组会把老后端的药物全丢掉。
 
 ---
 
@@ -507,6 +561,13 @@ PUT /plans/{plan_id}
 
 `plan_id` 为要修改的计划编号。请求体沿用创建计划的字段，完整提交 `title`、`time`、
 `repeat` 和 `medicines`。
+
+**可选**字段 `base_version`：客户端**看到**的那个版本号（多设备护栏）。
+
+- 不传 → 行为与老客户端完全一致（最后写入者赢）。
+- 传了而服务端已经不是那个版本 → **业务失败**（HTTP 200 + `success: false`）：
+  `error_code: "version_conflict"`，`data` 里带回服务端当前的 `version` 与 `updated_at`。
+  **不覆盖**——对方设备刚改的内容不能被这一份落后的副本静默盖掉。
 
 `repeat` 与 `medicines` 一样是**全量覆盖**语义：不传 `repeat` 等于把它改回
 `daily`，传了就整个换掉。校验规则与创建时完全一样（见 5.1）。
@@ -554,7 +615,23 @@ PUT /plans/{plan_id}
   "success": true,
   "message": "服药计划修改成功",
   "data": {
-    "plan_id": 3
+    "plan_id": 3,
+    "version": 4,
+    "updated_at": "2026-11-28T09:12:33"
+  }
+}
+```
+
+版本对不上时返回（**HTTP 仍是 200**）：
+
+```json
+{
+  "success": false,
+  "message": "计划已在其他设备上修改",
+  "error_code": "version_conflict",
+  "data": {
+    "version": 4,
+    "updated_at": "2026-11-28T09:12:33"
   }
 }
 ```
@@ -1437,7 +1514,7 @@ AI 模块定位为辅助核对，不用于：
 | 方法 | 接口 | 功能 |
 |---|---|---|
 | GET | `/plans/today` | 获取今日服药计划（**只返回今天该吃的**） |
-| GET | `/plans` | 获取全部服药计划 |
+| GET | `/plans` | 获取全部服药计划（`?include=medicines` 可顺带取回药物明细） |
 | GET | `/plans/{plan_id}` | 获取指定服药计划详情及药物 |
 | POST | `/plans` | 创建服药计划 |
 | PUT | `/plans/{plan_id}` | 修改服药计划 |

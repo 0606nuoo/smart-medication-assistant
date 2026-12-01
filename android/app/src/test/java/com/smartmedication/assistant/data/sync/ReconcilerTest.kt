@@ -36,6 +36,7 @@ class ReconcilerTest {
         syncState: PlanSyncState = PlanSyncState.PENDING_CREATE,
         medicines: List<LocalMedicineEntity> = listOf(medicine),
         repeat: RepeatRule = RepeatRule(),
+        remoteVersion: Int = 0,
     ) = LocalPlanEntity(
         localId = localId,
         remoteId = remoteId,
@@ -44,6 +45,7 @@ class ReconcilerTest {
         medicines = medicines,
         syncState = syncState,
         repeat = repeat,
+        remoteVersion = remoteVersion,
     )
 
     private fun remotePlan(
@@ -52,13 +54,110 @@ class ReconcilerTest {
         time: String = "08:00",
         medicines: List<LocalMedicineEntity> = listOf(medicine),
         repeat: RepeatRule? = null,
-    ) = RemotePlanSnapshot(remoteId, title, time, medicines, repeat)
+        version: Int? = null,
+    ) = RemotePlanSnapshot(remoteId, title, time, medicines, repeat, version)
 
     /** 每周指定的星期（ISO 编号：1 = 周一 … 7 = 周日）。 */
     private fun weekly(vararg days: Int) = RepeatRule(
         type = RepeatType.WEEKLY,
         daysOfWeek = days.toSet(),
     )
+
+    // ---------- 多设备：远端更新而本机没改过 ----------
+
+    /**
+     * 远端更新、而本机**没有待推编辑** → **导入远端镜像，不推 PUT**。
+     *
+     * ⚠️ 这是多设备「乒乓」的根源：旧逻辑一律 LOCAL_WINS →
+     * 设备 B 拿它**落后的**副本覆盖设备 A 的新内容 → A 再推回去 →
+     * 每轮两次 PUT，永远推不完。
+     *
+     * 新的判据：「远端比我上次看到的更新」+「本机没改过」= 本机只是**落后**。
+     */
+    @Test
+    fun `远端更新而本机没改过时导入远端 不推 PUT`() {
+        val local = listOf(
+            localPlan(
+                remoteId = 5,
+                title = "旧标题",
+                syncState = PlanSyncState.SYNCED,
+                remoteVersion = 1,
+            ),
+        )
+        val remote = listOf(remotePlan(remoteId = 5, title = "新标题", version = 2))
+
+        val result = Reconciler.reconcile(local, remote)
+
+        assertTrue(
+            "本机只是落后，不该拿落后的副本去覆盖远端",
+            result.ops.isEmpty(),
+        )
+        assertEquals("新标题", result.plans.single().title)
+        assertEquals(
+            "要记住我看到的远端版本",
+            2,
+            result.plans.single().remoteVersion,
+        )
+    }
+
+    /**
+     * 本机**有待推编辑** → 保留本机的编辑（本地是权威），照旧推 PUT。
+     */
+    @Test
+    fun `本机有待推编辑时保留本机的编辑`() {
+        val local = listOf(
+            localPlan(
+                remoteId = 5,
+                title = "本机改的",
+                syncState = PlanSyncState.PENDING_UPDATE,
+                remoteVersion = 1,
+            ),
+        )
+        val remote = listOf(remotePlan(remoteId = 5, title = "远端改的", version = 2))
+
+        val result = Reconciler.reconcile(local, remote)
+
+        assertEquals("本机的编辑要保留", "本机改的", result.plans.single().title)
+        assertEquals(1, result.ops.size)
+    }
+
+    /**
+     * **不知道远端版本**（老后端 / 老库）→ 保持原行为（推 PUT）。
+     *
+     * ⚠️ 把「不知道」当成「远端更新」会让老库第一次同步就丢掉本机内容——
+     * 那不是修复，是新 bug。
+     */
+    @Test
+    fun `不知道远端版本时保持原行为`() {
+        val local = listOf(
+            localPlan(
+                remoteId = 5,
+                title = "旧标题",
+                syncState = PlanSyncState.SYNCED,
+                remoteVersion = 0,
+            ),
+        )
+        val remote = listOf(remotePlan(remoteId = 5, title = "新标题", version = null))
+
+        val result = Reconciler.reconcile(local, remote)
+
+        assertEquals("不知道的时候照旧推 PUT", 1, result.ops.size)
+        assertEquals(PlanSyncState.PENDING_UPDATE, result.plans.single().syncState)
+    }
+
+    /** 内容一样时也要把版本记成最新的（否则下一轮又判成漂移）。 */
+    @Test
+    fun `内容一样时把远端版本记成最新的`() {
+        val local = listOf(
+            localPlan(remoteId = 5, syncState = PlanSyncState.SYNCED, remoteVersion = 1),
+        )
+        val remote = listOf(remotePlan(remoteId = 5, version = 3))
+
+        val result = Reconciler.reconcile(local, remote)
+
+        assertEquals(3, result.plans.single().remoteVersion)
+        assertTrue(result.ops.isEmpty())
+    }
 
     // ---------- 计划 ----------
 
