@@ -20,6 +20,8 @@ import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -358,15 +360,19 @@ class HomeViewModelTest {
      */
     @Test
     fun `重试之后周期 ticker 不会多出一份`() = runTest {
-        var active = 0
+        // ⚠️ **必须用 AtomicInteger**：这个计数器是被**后台线程**改的
+        // （HomeViewModel 的上游被 `flowOn(Dispatchers.Default)` 挪到了真实线程上），
+        // 普通 `var` 没有可见性保证 —— 测试线程可能读到旧值
+        // （本机一直过，CI 上红过一次）。
+        val active = AtomicInteger(0)
         val ticks = flow {
-            active++
+            active.incrementAndGet()
             try {
                 emit(System.currentTimeMillis())
                 // 一直挂着，直到被取消（不发新值，也不占虚拟时间）。
                 kotlinx.coroutines.awaitCancellation()
             } finally {
-                active--
+                active.decrementAndGet()
             }
         }
         val vm = HomeViewModel(
@@ -378,16 +384,35 @@ class HomeViewModelTest {
         )
 
         vm.awaitReady()
-        assertEquals("首帧一个 ticker", 1, active)
+        awaitSteady(active)
+        assertEquals("首帧一个 ticker", 1, active.get())
 
         // 重试 = 重新订阅整条链（换上游）
         vm.retry()
         vm.awaitReady()
+        awaitSteady(active)
 
         assertEquals(
             "重试后旧的那份 ticker 必须被取消，不能两份同时跑",
             1,
-            active,
+            active.get(),
         )
+    }
+
+    /**
+     * 等订阅数**稳定**下来再断言。
+     *
+     * ⚠️ 上游跑在 `flowOn(Dispatchers.Default)` 的**真实线程**上，
+     * 「旧订阅取消完」与「新订阅建立」之间有一瞬（计数会短暂掉到 0）。
+     * 断言必须等它稳下来 —— **这正是这条测试要断言的东西**（稳态只有一个）。
+     *
+     * 用真实的等待：`runTest` 的**虚拟时间**管不到真实线程上的后台任务
+     * （`delay` 在虚拟时间里是瞬移的，等不到那边真的跑完）。
+     */
+    private suspend fun awaitSteady(active: AtomicInteger) {
+        val deadline = System.currentTimeMillis() + 5_000
+        while (active.get() != 1 && System.currentTimeMillis() < deadline) {
+            withContext(Dispatchers.IO) { delay(10) }
+        }
     }
 }
