@@ -13,8 +13,8 @@ android {
         applicationId = "com.smartmedication.assistant"
         minSdk = 26
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
 
         // 后端地址。默认是模拟器访问宿主回环的别名 10.0.2.2:8000。
         // 需要时用 -Psma.apiBaseUrl=http://127.0.0.1:8000 覆盖
