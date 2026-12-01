@@ -1010,28 +1010,55 @@ def snooze_record(record: SnoozeRecord):
 
 
 @app.get("/records")
-def get_records():
+def get_records(since_record_id: int | None = None, limit: int | None = None):
+    """`GET /records` —— 服药记录。
+
+    可选查询参数：
+
+    - `since_record_id`：只返回 `record_id` 比它大的记录（增量拉取）。
+    - `limit`：本次最多返回多少条记录。
+
+    ⚠️ **LIMIT 必须按 `record_id` 取，不能按日期取**：
+    按日期排序再 LIMIT 会**跳过**中间的记录——游标一前进，
+    那些记录就永远漏了（老人再也看不到那几天的记录）。
+
+    每条记录都带 `record_id`：客户端拿它当增量游标。
+    """
     conn = get_connection()
 
     try:
-        rows = conn.execute(
-            """
-            SELECT scheduled_date, scheduled_time, plan_title, status, verified
-            FROM records
-            ORDER BY scheduled_date DESC, scheduled_time, record_id
-            """
-        ).fetchall()
+        sql = (
+            "SELECT record_id, scheduled_date, scheduled_time, plan_title, "
+            "status, verified FROM records"
+        )
+        params = []
+        if since_record_id is not None:
+            sql += " WHERE record_id > ?"
+            params.append(since_record_id)
+        # ⚠️ **按 record_id 排序**：增量拉取要的是"接着上次那批往后取"，
+        # 日期排序会把新记录打散，游标就没法用了。
+        sql += " ORDER BY record_id"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
+        rows = conn.execute(sql, params).fetchall()
     except sqlite3.Error:
         return business_failure("获取失败")
     finally:
         conn.close()
 
-    # 日期倒序，每天的记录按计划时间正序，保持接口文档的分组格式。
+    # 输出仍然是「日期倒序，每天的记录按计划时间正序」（老契约不变）：
+    # 先按 (时刻, id) 正序排，再按日期倒序排（排序是稳定的，
+    # 所以同一日期内仍保持时刻正序）。
+    rows = sorted(rows, key=lambda row: (row["scheduled_time"], row["record_id"]))
+    rows = sorted(rows, key=lambda row: row["scheduled_date"], reverse=True)
+
     records = []
     for row in rows:
         if not records or records[-1]["date"] != row["scheduled_date"]:
             records.append({"date": row["scheduled_date"], "records": []})
         records[-1]["records"].append({
+            "record_id": row["record_id"],
             "time": row["scheduled_time"],
             "title": row["plan_title"],
             "status": row["status"],

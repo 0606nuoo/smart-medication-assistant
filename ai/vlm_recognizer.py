@@ -31,13 +31,27 @@ from ai.schemas import (
 Transport = Callable[[str, Dict[str, str], bytes, float], bytes]
 
 
+# 模型响应的体积上限。
+#
+# 正常响应是**几 KB** 的 JSON；1MB 已经是离谱的量级。
+# ⚠️ **必须有上限**：不设限的话，一个异常（或恶意）的服务可以回一个
+# 几百 MB 的响应 → `response.read()` 把它整个读进内存 → 手机直接被 OOM 杀掉
+# （而老人看到的只是「App 闪退」）。
+MAX_RESPONSE_BYTES = 1024 * 1024
+
+
 def urllib_transport(url: str, headers: Dict[str, str], body: bytes,
                      timeout: float) -> bytes:
     """默认传输层：用 urllib.request 发 POST 请求。"""
     request = Request(url, data=body, headers=headers, method="POST")
     try:
         with urlopen(request, timeout=timeout) as response:
-            return response.read()
+            # ⚠️ **只读上限 + 1 字节**：读多了才知道超没超，
+            # 而 `read()` 不带参数会把整个响应读进内存。
+            payload = response.read(MAX_RESPONSE_BYTES + 1)
+            if len(payload) > MAX_RESPONSE_BYTES:
+                raise AiResponseError("识别服务返回内容过大")
+            return payload
     except HTTPError as error:
         # 只报状态码，不报响应体——响应体里可能有识别结果（健康数据）。
         raise AiRequestError(f"识别服务返回错误状态 {error.code}") from None

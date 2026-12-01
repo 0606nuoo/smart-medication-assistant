@@ -7,6 +7,7 @@ import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -166,9 +167,9 @@ class ApiClientTest {
     fun `fetchRecords 空列表返回空列表而不是 null`() = runBlocking {
         enqueueSuccess("[]")
 
-        val records = client.fetchRecords()
+        val page = client.fetchRecords()
 
-        assertTrue(records.isEmpty())
+        assertTrue(page.groups.isEmpty())
         assertEquals("/records", server.takeRequest().path)
     }
 
@@ -185,13 +186,68 @@ class ApiClientTest {
             """.trimIndent()
         )
 
-        val groups = client.fetchRecords()
+        val groups = client.fetchRecords().groups
 
         assertEquals(1, groups.size)
         assertEquals("2026-10-11", groups[0].date)
         assertEquals(2, groups[0].records.size)
         assertEquals("早间服药", groups[0].records[0].title)
         assertNull(groups[0].records[1].title)
+    }
+
+    // ---------- 增量拉取（记录表只增不减，全量拉会越来越慢） ----------
+
+    @Test
+    fun `fetchRecords 带游标时请求带上 since_record_id`() = runBlocking {
+        enqueueSuccess("[]")
+
+        client.fetchRecords(sinceRecordId = 42L)
+
+        assertEquals("/records?since_record_id=42", server.takeRequest().path)
+    }
+
+    @Test
+    fun `fetchRecords 带 limit 时请求带上 limit`() = runBlocking {
+        enqueueSuccess("[]")
+
+        client.fetchRecords(limit = 500)
+
+        assertEquals("/records?limit=500", server.takeRequest().path)
+    }
+
+    @Test
+    fun `fetchRecords 算出游标`() = runBlocking {
+        enqueueSuccess(
+            """
+            [{"date":"2026-10-11","records":[
+              {"record_id":7,"time":"08:00","title":"早间服药","status":"completed"},
+              {"record_id":9,"time":"20:00","title":null,"status":"pending"}
+            ]}]
+            """.trimIndent()
+        )
+
+        val page = client.fetchRecords()
+
+        assertTrue("响应里有 record_id → 后端支持增量", page.hasRecordId)
+        assertEquals("游标取本页最大的 record_id", 9L, page.maxRecordId)
+    }
+
+    @Test
+    fun `fetchRecords 收到没有 record_id 的响应时标记为不支持增量`() = runBlocking {
+        // ⚠️ **老后端没有 record_id** → 客户端必须**永久走全量**，
+        // 不能拿 0 当游标（那会让记录永远拉不回来）。
+        enqueueSuccess(
+            """
+            [{"date":"2026-10-11","records":[
+              {"time":"08:00","title":"早间服药","status":"completed"}
+            ]}]
+            """.trimIndent()
+        )
+
+        val page = client.fetchRecords()
+
+        assertFalse("老后端 → 不支持增量", page.hasRecordId)
+        assertEquals(0L, page.maxRecordId)
     }
 
     // ---------- 业务失败（HTTP 200 + success:false） ----------

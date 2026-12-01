@@ -27,6 +27,7 @@ from ai.schemas import (
 from ai.vlm_recognizer import (
     VlmRecognizer,
     _image_media_type,
+    MAX_RESPONSE_BYTES,
     urllib_transport,
 )
 
@@ -949,6 +950,54 @@ class VlmRecognizerTests(unittest.TestCase):
         with patch("ai.vlm_recognizer.urlopen", side_effect=URLError("no route")):
             with self.assertRaises(AiRequestError):
                 urllib_transport("https://example.invalid/v1", {}, b"body", 5.0)
+
+    def test_响应体超过上限时拒掉(self):
+        """超大响应要被拒——不然一个异常服务能回几百 MB，
+        `read()` 整个读进内存 → 手机被 OOM 杀掉（老人只看到「App 闪退」）。"""
+        oversized = b"x" * (MAX_RESPONSE_BYTES + 1)
+
+        class _FakeResponse:
+            def __init__(self, payload):
+                self._payload = payload
+
+            def read(self, size=-1):
+                # 模拟 urlopen 的 read(size)：只给 size 那么多。
+                return self._payload[:size] if size >= 0 else self._payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with patch(
+            "ai.vlm_recognizer.urlopen",
+            return_value=_FakeResponse(oversized),
+        ):
+            with self.assertRaises(AiResponseError):
+                urllib_transport(TEST_BASE_URL, {}, b"body", 5.0)
+
+    def test_正常大小的响应照常返回(self):
+        class _FakeResponse:
+            def __init__(self, payload):
+                self._payload = payload
+
+            def read(self, size=-1):
+                return self._payload[:size] if size >= 0 else self._payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with patch(
+            "ai.vlm_recognizer.urlopen",
+            return_value=_FakeResponse(b'{"ok":true}'),
+        ):
+            payload = urllib_transport(TEST_BASE_URL, {}, b"body", 5.0)
+
+        self.assertEqual(b'{"ok":true}', payload)
 
     def test_传输层的错误消息里没有key(self):
         """异常消息会一路带到日志与接口回显里——不许带 key。"""

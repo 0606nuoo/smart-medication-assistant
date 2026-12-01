@@ -84,6 +84,14 @@ data class TodayPlanDto(
 
 @Serializable
 data class MedicationRecordDto(
+    /**
+     * 服务端的记录编号（**增量拉取的游标**）。
+     *
+     * ⚠️ **null = 老后端没有这个字段** = 不知道 → 客户端永久走全量拉取。
+     * 塌成 0 的话会以为"从 0 开始"→ 反而变成从头拉（其实无害），
+     * 但语义上 0 与 null 要分清：null = 不知道，0 = 真的从 0 开始。
+     */
+    @SerialName("record_id") val recordId: Long? = null,
     /** `HH:mm` */
     val time: String,
     /** 计划名称快照，可能为 null（计划已删）。 */
@@ -183,6 +191,18 @@ data class PlanDetailDto(
     val version: Int? = null,
     /** 最后修改时刻（UTC ISO-8601）。 */
     val updatedAt: String? = null,
+)
+
+/**
+ * 一页服药记录。
+ *
+ * @param hasRecordId 响应里有没有 `record_id`（老后端没有 → 永久走全量）。
+ * @param maxRecordId 本页最大的 `record_id`（下一轮的增量游标）。
+ */
+data class RecordsPage(
+    val groups: List<RecordsGroupDto>,
+    val hasRecordId: Boolean,
+    val maxRecordId: Long,
 )
 
 @Serializable

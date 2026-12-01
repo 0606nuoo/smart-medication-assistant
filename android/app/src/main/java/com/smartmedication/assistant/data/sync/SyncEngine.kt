@@ -264,7 +264,15 @@ class SyncEngine(
             }
 
             // 6) 拉远端记录
-            val remoteRecords = api.fetchRecords().map { it.toDomain() }
+            //
+            // ⚠️ **增量拉取**：只拉比游标新的记录（记录表只增不减，
+            // 全量拉会随着时间越来越慢、越来越费流量）。
+            // 老后端没有 `record_id` → `hasRecordId = false` → 永久全量。
+            val recordsPage = api.fetchRecords(
+                sinceRecordId = db.recordsCursor.takeIf { it > 0L },
+                limit = RECORDS_PAGE_SIZE,
+            )
+            val remoteRecords = recordsPage.groups.map { it.toDomain() }
             val recordMerge = Reconciler.mergeRecords(
                 local = db.records,
                 remote = remoteRecords,
@@ -313,6 +321,15 @@ class SyncEngine(
                     nextLocalId = recordMerge.nextLocalId,
                     alsoSync = syncedRecords,
                 )
+            }
+
+            // ⚠️ **游标只在「真的合并进去了」之后才前进**：
+            // 提前前进 = 那些记录永远拉不回来（老人再也看不到那几天的记录）。
+            // 老后端没有 record_id → 不前进（永远全量）。
+            if (recordsPage.hasRecordId && recordsPage.maxRecordId > db.recordsCursor) {
+                db = local.mutate { current ->
+                    current.copy(recordsCursor = recordsPage.maxRecordId)
+                }
             }
 
             val finalDb = local.snapshot()
@@ -621,6 +638,14 @@ class SyncEngine(
             db.records.count { it.syncState == RecordSyncState.PENDING_UPLOAD }
 
     companion object {
+        /**
+         * 一轮最多拉多少条服药记录。
+         *
+         * ⚠️ **LIMIT 必须按 `record_id` 取**（服务端就是这么做的）：
+         * 按日期取会跳过中间的记录 —— 游标一前进就永远漏了。
+         */
+        const val RECORDS_PAGE_SIZE = 500
+
         /** 本地改动后的去抖窗口：连点几下"保存"只推一次。 */
         const val DEBOUNCE_MILLIS = 800L
 

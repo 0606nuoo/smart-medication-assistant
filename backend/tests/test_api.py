@@ -347,6 +347,94 @@ class ApiTests(unittest.TestCase):
             "updated_at": ANY,
         })
 
+    # ---------- 记录增量拉取（多设备负载） ----------
+
+    def test_records_carry_record_id(self):
+        """每条记录都要带 `record_id` —— 客户端拿它当增量游标。"""
+        plan = self.create_plan("20:00")
+        self.add_record(plan, "completed")
+
+        data = self.request("GET", "/records")["data"]
+
+        self.assertEqual(len(data), 1)
+        record = data[0]["records"][0]
+        self.assertIn("record_id", record)
+        self.assertIsInstance(record["record_id"], int)
+
+    def test_records_since_record_id_returns_only_newer(self):
+        """`since_record_id` 只返回比它新的记录。"""
+        plan = self.create_plan("20:00")
+        self.add_record(plan, "completed", "2026-10-06")
+        self.add_record(plan, "completed", "2026-10-07")
+        all_records = self.request("GET", "/records")["data"]
+        first_id = min(
+            record["record_id"]
+            for group in all_records
+            for record in group["records"]
+        )
+
+        newer = self.request("GET", f"/records?since_record_id={first_id}")["data"]
+
+        ids = [
+            record["record_id"]
+            for group in newer
+            for record in group["records"]
+        ]
+        self.assertTrue(ids)
+        self.assertTrue(all(record_id > first_id for record_id in ids))
+
+    def test_records_limit_caps_the_count(self):
+        plan = self.create_plan("20:00")
+        for day in ("2026-10-05", "2026-10-06", "2026-10-07"):
+            self.add_record(plan, "completed", day)
+
+        data = self.request("GET", "/records?limit=2")["data"]
+
+        self.assertEqual(
+            2,
+            sum(len(group["records"]) for group in data),
+        )
+
+    def test_records_limit_keeps_the_earliest_ids(self):
+        """LIMIT 必须按 **record_id** 取，不能按日期取。
+
+        按日期取再 LIMIT 会**跳过**中间的记录：游标一前进，那些记录就永远漏了。
+        """
+        plan = self.create_plan("20:00")
+        for day in ("2026-10-05", "2026-10-06", "2026-10-07"):
+            self.add_record(plan, "completed", day)
+        everything = self.request("GET", "/records")["data"]
+        ids = sorted(
+            record["record_id"]
+            for group in everything
+            for record in group["records"]
+        )
+
+        limited = self.request("GET", "/records?limit=2")["data"]
+        limited_ids = sorted(
+            record["record_id"]
+            for group in limited
+            for record in group["records"]
+        )
+
+        self.assertEqual(ids[:2], limited_ids)
+
+    def test_records_without_parameters_keeps_legacy_shape(self):
+        """不带参数 = 与老契约一致（记录里多一个 record_id，别的没变）。"""
+        plan = self.create_plan("20:00")
+        self.add_record(plan, "completed")
+
+        result = self.request("GET", "/records")
+
+        self.assertTrue(result["success"])
+        group = result["data"][0]
+        self.assertEqual(set(group), {"date", "records"})
+        record = group["records"][0]
+        self.assertEqual(
+            set(record),
+            {"time", "title", "status", "verified", "record_id"},
+        )
+
     def test_get_plan_detail_deleted_plan_with_history(self):
         plan = self.create_plan("20:00")
         self.request("POST", "/records/confirm", {"plan_id": plan})
@@ -368,14 +456,14 @@ class ApiTests(unittest.TestCase):
             "message": "获取成功",
             "data": [
                 {"date": "2026-10-07", "records": [
-                    {"time": "08:00", "title": "Plan 08:00", "status": "completed",
-                     "verified": False},
-                    {"time": "20:00", "title": "Plan 20:00", "status": "pending",
-                     "verified": False},
+                    {"record_id": ANY, "time": "08:00", "title": "Plan 08:00",
+                     "status": "completed", "verified": False},
+                    {"record_id": ANY, "time": "20:00", "title": "Plan 20:00",
+                     "status": "pending", "verified": False},
                 ]},
                 {"date": "2026-10-06", "records": [
-                    {"time": "20:00", "title": "Plan 20:00", "status": "delayed",
-                     "verified": False},
+                    {"record_id": ANY, "time": "20:00", "title": "Plan 20:00",
+                     "status": "delayed", "verified": False},
                 ]},
             ],
         })
@@ -622,10 +710,10 @@ class ApiTests(unittest.TestCase):
         self.assertIsNone(self.today()["next_plan"])
         history = self.request("GET", "/records")["data"]
         self.assertEqual(history[0]["records"], [
-            {"time": "13:00", "title": "Plan 13:00", "status": "pending",
-             "verified": False},
-            {"time": "13:00", "title": "Plan 13:00", "status": "completed",
-             "verified": False},
+            {"record_id": ANY, "time": "13:00", "title": "Plan 13:00",
+             "status": "pending", "verified": False},
+            {"record_id": ANY, "time": "13:00", "title": "Plan 13:00",
+             "status": "completed", "verified": False},
         ])
 
     def test_confirm_with_verified_true_is_visible_in_records(self):
@@ -1239,8 +1327,8 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.saved_records(plan)[0]["plan_title"], "Plan 18:30")
         self.assertEqual(self.request("GET", "/records")["data"], [{
             "date": "2026-10-07", "records": [{
-                "time": "18:30", "title": "Plan 18:30", "status": "completed",
-                "verified": False,
+                "record_id": ANY, "time": "18:30", "title": "Plan 18:30",
+                "status": "completed", "verified": False,
             }],
         }])
 
@@ -1249,8 +1337,8 @@ class ApiTests(unittest.TestCase):
         self.request("POST", "/records/snooze", {"plan_id": plan})
         self.assertEqual(self.saved_records(plan)[0]["plan_title"], "Plan 18:30")
         self.assertEqual(self.request("GET", "/records")["data"][0]["records"], [{
-            "time": "18:30", "title": "Plan 18:30", "status": "pending",
-            "verified": False,
+            "record_id": ANY, "time": "18:30", "title": "Plan 18:30",
+            "status": "pending", "verified": False,
         }])
 
     def test_delete_keeps_title_snapshot_in_history(self):
@@ -1304,10 +1392,10 @@ class ApiTests(unittest.TestCase):
         self.assertEqual([row["plan_title"] for row in self.saved_records(plan)],
                          ["Plan 18:30", "New title"])
         self.assertEqual(self.request("GET", "/records")["data"][0]["records"], [
-            {"time": "18:30", "title": "Plan 18:30", "status": "pending",
-             "verified": False},
-            {"time": "18:30", "title": "New title", "status": "completed",
-             "verified": False},
+            {"record_id": ANY, "time": "18:30", "title": "Plan 18:30",
+             "status": "pending", "verified": False},
+            {"record_id": ANY, "time": "18:30", "title": "New title",
+             "status": "completed", "verified": False},
         ])
 
     def test_unknown_legacy_title_is_returned_as_null(self):
@@ -1318,8 +1406,8 @@ class ApiTests(unittest.TestCase):
         database.init_db()
         self.assertEqual(self.request("GET", "/records")["data"], [{
             "date": "2026-10-06", "records": [{
-                "time": "18:30", "title": None, "status": "completed",
-                "verified": False,
+                "record_id": ANY, "time": "18:30", "title": None,
+                "status": "completed", "verified": False,
             }],
         }])
 

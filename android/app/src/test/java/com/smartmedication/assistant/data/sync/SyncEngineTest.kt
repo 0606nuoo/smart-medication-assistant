@@ -495,6 +495,64 @@ class SyncEngineTest {
         )
     }
 
+    // ---------- 记录增量拉取 ----------
+
+    /**
+     * 拉过一轮之后游标要前进，下一轮**只拉新的**。
+     *
+     * 记录表只增不减：每轮全量拉会随着时间越来越慢、越来越费流量。
+     */
+    @Test
+    fun `拉过记录后游标前进 下一轮只拉新的`() = runTest {
+        local.db = LocalDb(nextLocalId = 1L)
+
+        // 第一轮
+        enqueueSuccess("[]")                            // GET /plans
+        enqueueSuccess(
+            """[{"date":"2026-10-07","records":[
+               {"record_id":7,"time":"08:00","title":"早间服药","status":"completed","verified":false}]}]"""
+        )                                              // GET /records（带 record_id）
+        // 第二轮
+        enqueueSuccess("[]")                            // GET /plans
+        enqueueSuccess("[]")                            // GET /records?since_record_id=7
+
+        val engine = newEngine()
+        engine.syncOnce()
+
+        assertEquals("游标要记下最大的 record_id", 7L, local.db.recordsCursor)
+
+        engine.syncOnce()
+
+        assertTrue(
+            "第二轮要带上 since_record_id",
+            allCalls().any { it.startsWith("GET /records?since_record_id=7") },
+        )
+    }
+
+    /**
+     * 老后端没有 `record_id` → **游标不许前进**（永远全量）。
+     *
+     * ⚠️ 游标一旦前进，那些记录就永远拉不回来了。
+     */
+    @Test
+    fun `老后端没有 record_id 时游标不前进`() = runTest {
+        local.db = LocalDb(nextLocalId = 1L)
+
+        enqueueSuccess("[]")                            // GET /plans
+        enqueueSuccess(
+            """[{"date":"2026-10-07","records":[
+               {"time":"08:00","title":"早间服药","status":"completed","verified":false}]}]"""
+        )                                              // GET /records（老后端：没有 record_id）
+
+        newEngine().syncOnce()
+
+        assertEquals("老后端 → 游标不许前进", 0L, local.db.recordsCursor)
+        assertTrue(
+            "老后端要继续全量拉",
+            allCalls().any { it.startsWith("GET /records") && !it.contains("since_record_id") },
+        )
+    }
+
     // ---------- 重复规则 ----------
 
     @Test

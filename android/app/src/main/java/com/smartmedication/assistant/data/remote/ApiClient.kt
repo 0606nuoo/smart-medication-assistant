@@ -93,10 +93,33 @@ class ApiClient(
         }
 
     /** `GET /records` */
-    suspend fun fetchRecords(): List<RecordsGroupDto> =
-        envelopeData("GET", "/records", FORMAT_ERROR_RECORDS) { element ->
+    /**
+     * `GET /records` —— 服药记录。
+     *
+     * @param sinceRecordId 只拉比它新的（增量）；null = 全量。
+     * @param limit 本次最多拉多少条（**按 `record_id` 取**，不跳记录）。
+     */
+    suspend fun fetchRecords(
+        sinceRecordId: Long? = null,
+        limit: Int? = null,
+    ): RecordsPage {
+        val query = buildList {
+            if (sinceRecordId != null) add("since_record_id=$sinceRecordId")
+            if (limit != null) add("limit=$limit")
+        }.joinToString("&")
+        val path = if (query.isEmpty()) "/records" else "/records?$query"
+        val groups = envelopeData("GET", path, FORMAT_ERROR_RECORDS) { element ->
             json.decodeFromJsonElement<List<RecordsGroupDto>>(element)
         }
+        // ⚠️ **老后端没有 record_id** → 响应里一条都没有 →
+        // `hasRecordId = false` → 客户端永久走全量（不能拿 0 当游标）。
+        val ids = groups.flatMap { group -> group.records.mapNotNull { it.recordId } }
+        return RecordsPage(
+            groups = groups,
+            hasRecordId = ids.isNotEmpty(),
+            maxRecordId = ids.maxOrNull() ?: 0L,
+        )
+    }
 
     /** `GET /plans` */
     /**

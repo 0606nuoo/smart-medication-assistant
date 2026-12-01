@@ -20,6 +20,20 @@ data class LocalDb(
     val records: List<LocalRecordEntity> = emptyList(),
     /** 下一个可分配的本 id。 */
     val nextLocalId: Long = 1L,
+    /**
+     * 增量拉取服药记录的**游标**（已经拉到的最大 `record_id`）。
+     *
+     * 用途：每轮同步只拉「比它新」的记录，而不是把全部历史重新拉一遍
+     * （记录表只增不减，全量拉会越来越慢、越来越费流量）。
+     *
+     * ⚠️ **0 = 还没拉过** → 下一轮全量拉（老后端没有 `record_id` 时也一直全量）。
+     * ⚠️ 本地库被清空（坏 JSON）时游标也归零 → 自动重新全量拉一遍，
+     * 这是镜像的天然自愈能力。
+     *
+     * 纯增量字段：老库 JSON 没有这个 key，解码出来就是 0 ——
+     * **不需要迁移**，所以本地的 `schemaVersion` 保持 1 不变。
+     */
+    val recordsCursor: Long = 0L,
 ) {
     companion object {
         /** 当前本地库结构版本。结构变了就 +1，读旧版本时按需迁移。 */
