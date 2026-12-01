@@ -111,5 +111,11 @@ jobs:
       # sdk.dir 已在上面「准备 Android SDK」那步写进 android/local.properties
       # （那文件是 gitignore 的），ANDROID_HOME 也已指到同一个 SDK。
       # android.suppressUnsupportedCompileSdk=37.0 已在 android/gradle.properties 里，CI 不用管。
-      - run: ./gradlew :app:testDebugUnitTest :app:assembleDebug
+      # ⚠️ **release 也要构建**：R8（代码混淆 + 资源裁剪）**只在 release 生效**，
+      # debug 构建测不出「混淆后还能不能用」。
+      # 2026-12-01 实测：开 R8 后 release 包从 14.2MB 降到 2.26MB。
+      #
+      # 这一步的作用是**提前发现 keep 规则的问题**：
+      # 少 keep 一个类，运行时才崩（NoClassDefFoundError），CI 这里只能报出来。
+      - run: ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
         working-directory: android

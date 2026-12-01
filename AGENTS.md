@@ -600,6 +600,22 @@ cd android
   `canScheduleExactAlarms()` 恒为 true，设置页的"精确闹钟/去设置"入口实际走不到。
   保留它是因为服药提醒要准时；代价是**上架 Google Play 时受政策限制**
   （该权限仅限闹钟/日历类应用），自测分发不受影响。
+- **release 构建开了 R8（混淆 + 资源裁剪）**：实测 release 包
+  **14.2MB → 2.26MB**（`material-icons-extended` 一个依赖就是 35MB AAR、
+  11105 个类，而本项目只用 26 个图标）。
+  - `app/build.gradle.kts` 的 release 变体：`isMinifyEnabled = true` +
+    `isShrinkResources = true` + `app/proguard-rules.pro`。
+  - ⚠️ **keep 规则只补 R8 真的报警的**，别整包 keep（那会把体积优化全抵消）。
+    已核实：本项目**没有反射调用**；kotlinx.serialization / Compose / OkHttp
+    都有官方 consumer rules。
+  - ⚠️ **R8 只在 release 生效，debug 测不出来** → CI 里跑 `:app:assembleRelease`
+    （少 keep 一个类，运行时才崩，CI 只能报出来）。
+  - ⚠️ **验证手段是「装 release 包实机走查」，不是仪器测试**：
+    release 变体的仪器测试跑不起来——测试 runner 也要用 App 里被 R8 裁掉的
+    Kotlin 标准库（`NoClassDefFoundError: kotlin/LazyKt`）。
+    为此要么 keep 半个标准库（与省体积的目的相反），要么就别走那条路。
+  - release 变体用 **debug 签名**（自测用：release 包要能装到机器上走查）；
+    对外分发前换成正式签名。
 - **material3 1.4.0 稳定版没有公开的 Expressive API**：`MaterialExpressiveTheme`、
   `MotionScheme.expressive()`、expressive 圆角全是 `internal`，编译会直接报
   "it is internal in file"。要用真正的 Expressive 得切 1.5.0-beta02（beta 版）——
