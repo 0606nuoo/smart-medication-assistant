@@ -1,6 +1,6 @@
 package com.smartmedication.assistant.ui.reminder
 
-import com.smartmedication.assistant.data.net.NetworkMonitor
+import com.smartmedication.assistant.data.net.BackendConnectivity
 import com.smartmedication.assistant.data.repo.DoseActions
 import com.smartmedication.assistant.data.repo.PlanFormRepository
 import com.smartmedication.assistant.domain.model.LocalDoseRecord
@@ -57,22 +57,22 @@ class ReminderViewModelTest {
     )
 
     private fun viewModel(
-        online: Boolean,
+        reachable: Boolean = true,
         actions: DoseActions = FakeDoseActions(),
         records: MutableStateFlow<List<LocalDoseRecord>> = MutableStateFlow(emptyList()),
         repository: PlanFormRepository = FakePlanRepository(plan),
     ) = ReminderViewModel(
         planRepository = repository,
         doseActions = actions,
-        networkMonitor = FakeNetworkMonitor(online),
+        backendConnectivity = FakeBackendConnectivity(reachable),
         snoozeMinutesProvider = { 10 },
         records = records,
     )
 
     @Test
-    fun `有网点已服用要去拍照核对页`() {
+    fun `后端连得上时已服用要去拍照核对页`() {
         val actions = FakeDoseActions()
-        val vm = viewModel(online = true, actions = actions)
+        val vm = viewModel(reachable = true, actions = actions)
         vm.load(plan.localId)
 
         vm.takeDose()
@@ -83,9 +83,9 @@ class ReminderViewModelTest {
     }
 
     @Test
-    fun `断网点已服用直接确认并记成未核对`() {
+    fun `后端连不上时已服用直接确认并记成未核对`() {
         val actions = FakeDoseActions()
-        val vm = viewModel(online = false, actions = actions)
+        val vm = viewModel(reachable = false, actions = actions)
         vm.load(plan.localId)
 
         vm.takeDose()
@@ -96,13 +96,13 @@ class ReminderViewModelTest {
         assertEquals(plan.localId, actions.lastConfirmedPlanId)
         val done = vm.action.value
         assertTrue(done is ActionState.Done)
-        assertEquals("已记录；当前无网络，未拍照核对", (done as ActionState.Done).message)
+        assertEquals("已记录；无法连接到服务器，未拍照核对", (done as ActionState.Done).message)
     }
 
     @Test
-    fun `断网但写记录失败要报失败不能假装记上了`() {
+    fun `连不上后端且写记录失败要报失败不能假装记上了`() {
         val actions = FakeDoseActions(failConfirm = true)
-        val vm = viewModel(online = false, actions = actions)
+        val vm = viewModel(reachable = false, actions = actions)
         vm.load(plan.localId)
 
         vm.takeDose()
@@ -115,7 +115,7 @@ class ReminderViewModelTest {
     @Test
     fun `还没加载到计划时不许记`() {
         val actions = FakeDoseActions()
-        val vm = viewModel(online = false, actions = actions)
+        val vm = viewModel(reachable = false, actions = actions)
 
         // 不调 load()：计划还没到。
         vm.takeDose()
@@ -127,7 +127,7 @@ class ReminderViewModelTest {
     @Test
     fun `稍后提醒按本机时钟排`() {
         val actions = FakeDoseActions()
-        val vm = viewModel(online = false, actions = actions)
+        val vm = viewModel(reachable = false, actions = actions)
         vm.load(plan.localId)
 
         val before = System.currentTimeMillis()
@@ -152,7 +152,7 @@ class ReminderViewModelTest {
      */
     @Test
     fun `计划不存在时是不可重试的失败态`() = runTest {
-        val vm = viewModel(online = false)
+        val vm = viewModel(reachable = false)
 
         // 加载一条**不存在的**计划（FakePlanRepository 只回答 plan.localId 那一条）。
         vm.load(999L)
@@ -171,7 +171,7 @@ class ReminderViewModelTest {
 
     @Test
     fun `读盘失败仍然可以重试`() = runTest {
-        val vm = viewModel(online = false, repository = ThrowingPlanRepository())
+        val vm = viewModel(reachable = false, repository = ThrowingPlanRepository())
 
         vm.load(plan.localId)
 
@@ -187,8 +187,14 @@ class ReminderViewModelTest {
 }
 
 /** 假的网络状态。 */
-private class FakeNetworkMonitor(private val online: Boolean) : NetworkMonitor {
-    override fun isOnline(): Boolean = online
+/**
+ * 假的后端连通性。
+ *
+ * 判据只有一条：**能不能连上后端**——
+ * 「拍照核对」这条路要走的话，后端必须连得上。
+ */
+private class FakeBackendConnectivity(private val reachable: Boolean) : BackendConnectivity {
+    override suspend fun canReach(): Boolean = reachable
 }
 
 /** 假的计划仓库：只回答"这条计划在不在"。 */

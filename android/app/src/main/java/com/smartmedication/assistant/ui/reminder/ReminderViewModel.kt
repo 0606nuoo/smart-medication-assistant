@@ -2,7 +2,7 @@ package com.smartmedication.assistant.ui.reminder
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.smartmedication.assistant.data.net.NetworkMonitor
+import com.smartmedication.assistant.data.net.BackendConnectivity
 import com.smartmedication.assistant.data.repo.DoseActions
 import com.smartmedication.assistant.data.repo.PlanFormRepository
 import com.smartmedication.assistant.domain.DoseStatus
@@ -71,8 +71,14 @@ class ReminderViewModel(
     private val planRepository: PlanFormRepository,
     /** 写记录 + 撤通知 + 动闹钟：真实现要 Context，JVM 里换掉它。 */
     private val doseActions: DoseActions,
-    /** 现在有没有网：决定「已服用」是进核对页还是直接确认。 */
-    private val networkMonitor: NetworkMonitor,
+    /**
+     * 能不能连上后端：决定「已服用」是进核对页还是直接确认。
+     *
+     * 判据只有「后端连不连得上」这一条——**不问系统有没有网络**：
+     * 走 `adb reverse` 隧道时系统可能一个网络都没有，
+     * 但后端照样连得上（同步正常、记录照常上传）。
+     */
+    private val backendConnectivity: BackendConnectivity,
     /** 稍后提醒的时长（分钟）——设置页可改。 */
     private val snoozeMinutesProvider: suspend () -> Int,
     /** 本地库里的服药记录：算这条计划今天的状态用。 */
@@ -279,6 +285,9 @@ class ReminderViewModel(
      * **断网** → 直接确认（`verified = false`，如实记成「未核对」），
      * 并给一句提示。断网不能把老人卡在「吃不了药」上：
      * 本地库是权威，记录先落本地，有网了再同步上去。
+     *
+     * ⚠️ **判网是阻塞的**（系统没网时要探一次后端）→ 整段放进协程里，
+     * 别卡住主线程：老人点一下按钮界面就冻住，等于告诉他「App 死了」。
      */
     fun takeDose() {
         if (_action.value == ActionState.Working) return
@@ -288,19 +297,21 @@ class ReminderViewModel(
             _action.value = ActionState.Failed("还没加载好，请稍后再试")
             return
         }
-        if (networkMonitor.isOnline()) {
-            _action.value = ActionState.OpenVerify
-            return
-        }
-        runAction {
-            // 临写之前**再读一次**计划：它可能刚被删掉了。
-            // 给一条不存在的计划记「已服用」，那条记录会永远卡在「待同步」里
-            // ——后端按 plan_id 认计划，会回「服药计划不存在」。
-            val fresh = planRepository.plan(currentPlanLocalId)
-                ?: error("这条服药计划已经不在了")
-            doseActions.confirmTaken(fresh, verified = false)
-            // 这句会原样显示给老人：说清楚"记下了，但这次没有照片核对"。
-            "已记录；当前无网络，未拍照核对"
+        runActionState {
+            if (backendConnectivity.canReach()) {
+                ActionState.OpenVerify
+            } else {
+                // 临写之前**再读一次**计划：它可能刚被删掉了。
+                // 给一条不存在的计划记「已服用」，那条记录会永远卡在「待同步」里
+                // ——后端按 plan_id 认计划，会回「服药计划不存在」。
+                val fresh = planRepository.plan(currentPlanLocalId)
+                    ?: error("这条服药计划已经不在了")
+                doseActions.confirmTaken(fresh, verified = false)
+                // 这句会原样显示给老人：说清楚"记下了，但这次没有照片核对"。
+                // ⚠️ **说的是「无法连接到服务器」**，不是「无网络」——
+                // 后端不在与手机没网是两回事，别把后者说成前者。
+                ActionState.Done("已记录；无法连接到服务器，未拍照核对")
+            }
         }
     }
 
@@ -332,11 +343,22 @@ class ReminderViewModel(
     }
 
     private fun runAction(block: suspend () -> String) {
+        runActionState { ActionState.Done(block()) }
+    }
+
+    /**
+     * 跑一个动作：**Working → Done / Failed**。
+     *
+     * 「Working」那一位是必须的：判网（探后端）是阻塞的，
+     * 老人点下去之后到出结果之间要有个「在忙」的姿态，
+     * 不然按钮看着像没点着。
+     */
+    private fun runActionState(block: suspend () -> ActionState) {
         if (_action.value == ActionState.Working) return
         _action.value = ActionState.Working
         viewModelScope.launch {
             _action.value = try {
-                ActionState.Done(block())
+                block()
             } catch (e: Exception) {
                 ActionState.Failed(e.message ?: "操作失败，请稍后重试")
             }

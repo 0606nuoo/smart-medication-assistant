@@ -10,8 +10,9 @@ import com.smartmedication.assistant.data.local.LocalStore
 import com.smartmedication.assistant.data.media.MedicinePhotoStore
 import com.smartmedication.assistant.data.media.ContentResolverPhotoBytesReader
 import com.smartmedication.assistant.data.media.PhotoBytesReader
-import com.smartmedication.assistant.data.net.AndroidNetworkMonitor
-import com.smartmedication.assistant.data.net.NetworkMonitor
+import com.smartmedication.assistant.config.ApiConfig
+import com.smartmedication.assistant.data.net.BackendConnectivity
+import com.smartmedication.assistant.data.net.BackendReachability
 import com.smartmedication.assistant.data.prefs.SettingsStore
 import com.smartmedication.assistant.data.remote.ApiClient
 import com.smartmedication.assistant.data.repo.DoseActions
@@ -121,12 +122,18 @@ class AppContainer(context: Context) {
     val identifyRepository: IdentifyRepository = ApiIdentifyRepository(apiClient)
 
     /**
-     * 现在有没有网。
+     * 能不能连上后端。
      *
-     * 提醒页的「已服用」靠它决定：进拍照核对页，还是断网直接确认。
-     * **只在容器里创建**——界面不许自己 new 一个（那就把"谁持有 Context"搞乱了）。
+     * 提醒页的「已服用」靠它决定：进拍照核对页，还是连不上只能直接确认。
+     * **只在容器里创建**——界面不许自己 new 一个。
+     *
+     * ⚠️ **判据只有这一条**：能不能连上**后端**。
+     * 不问「系统有没有网络」——走 `adb reverse` 隧道时系统可以一个网络都没有，
+     * 而后端照样连得上（那时判成「无网络」就会跳过拍照核对，
+     * 防误服那道闸白没了）。
      */
-    val networkMonitor: NetworkMonitor = AndroidNetworkMonitor(appContext)
+    val backendConnectivity: BackendConnectivity =
+        BackendReachability(ApiConfig.BASE_URL)
 
     /**
      * 服药动作（确认服用 / 稍后提醒）。
@@ -243,7 +250,7 @@ class SmaViewModelFactory(private val container: AppContainer) : ViewModelProvid
             ReminderViewModel(
                 planRepository = container.planRepository,
                 doseActions = container.doseActions,
-                networkMonitor = container.networkMonitor,
+                backendConnectivity = container.backendConnectivity,
                 // 设置里的「稍后提醒时长」：用窄接口问，界面不直接碰 SettingsStore。
                 snoozeMinutesProvider = { container.settingsStore.snoozeMinutes() },
                 records = container.localStore.records,
