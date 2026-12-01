@@ -559,6 +559,17 @@ private fun NextDoseCard(
                     textAlign = TextAlign.Center,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
+                // ⚠️ 一条计划都没有时要说清"接下来会怎样"：
+                // 只说「还没有服药计划」，老人不知道添一条就能看到下一顿。
+                nextDoseCardSubtitle(hasPlans)?.let { subtitle ->
+                    Spacer(Modifier.height(Dimens.SpaceSm))
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodyMedium,
+                        textAlign = TextAlign.Center,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
         }
         return

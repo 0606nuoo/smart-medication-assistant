@@ -40,10 +40,32 @@ class HomeDisplayTest {
 
     @Test
     fun `没有计划时的文案指向建计划`() {
+        // ⚠️ **不能与「下一次服药」卡片的标题重样**：两处都写
+        // 「还没有服药计划」，同一个屏幕上出现两遍同一句话，
+        // 仪器测试按文字找节点也会撞车。
+        // 卡片说「现状」，这一行说「该怎么做」。
         assertEquals(
-            "还没有服药计划",
+            "先添加一条计划",
             todayEmptyTitle(TodayEmptyState.NO_PLANS),
         )
+    }
+
+    @Test
+    fun `没有计划时卡片说现状这一行说该怎么做`() {
+        assertEquals(
+            "还没有服药计划",
+            nextDoseCardTitle(hasPlans = false),
+        )
+        assertEquals(
+            "添加计划后就会显示下一顿",
+            nextDoseCardSubtitle(hasPlans = false),
+        )
+    }
+
+    @Test
+    fun `有计划但没有下一顿时卡片只说今天不用吃药`() {
+        assertEquals("今天不用吃药", nextDoseCardTitle(hasPlans = true))
+        assertNull(nextDoseCardSubtitle(hasPlans = true))
     }
 
     @Test

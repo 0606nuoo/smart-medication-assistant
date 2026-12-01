@@ -286,13 +286,9 @@ class PlanFormViewModel(
         started = true
         planLocalId = existingPlanLocalId
         if (existingPlanLocalId == null) {
-            // 新建：基线就是刚打开时的空白表单。
-            _baseline.value = FormSnapshot(
-                title = _title.value,
-                time = _time.value,
-                repeat = _repeat.value,
-                medicines = _medicines.value,
-            )
+            // 新建：基线**就是构造时那份空白表单**，不要再取一次当前值——
+            // 万一在 start() 之前已经改过什么（单测里就是这种情况），
+            // 取当前值会把那些改动算成"原始的"，于是"有未保存改动"永远判不出来。
             return
         }
 

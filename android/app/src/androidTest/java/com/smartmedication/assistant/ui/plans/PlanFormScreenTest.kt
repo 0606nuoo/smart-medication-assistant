@@ -114,8 +114,11 @@ class PlanFormScreenTest {
         composeRule.onNodeWithText("保存计划").performScrollTo().performClick()
         composeRule.waitForIdle()
 
-        // 再点一次别的字段也不该把错误擦掉——只有用户**改**了才退场。
-        composeRule.onNodeWithText("保存计划").assertIsDisplayed()
+        // 滚回表单顶部：错误区是**钉在顶部**的（不在滚动区里面），
+        // 老人滚到哪儿都看得见——原来那条 4 秒的提示条早没了。
+        composeRule.onNodeWithText("计划名称").performScrollTo()
+        composeRule.waitForIdle()
+
         composeRule.onNodeWithText("请给每种药物拍一张照片").assertIsDisplayed()
     }
 

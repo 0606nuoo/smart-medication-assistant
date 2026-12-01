@@ -56,7 +56,7 @@ fun todayEmptyState(hasPlans: Boolean, nextDoseDate: String?): TodayEmptyState =
 
 /** 空态的主标题。 */
 fun todayEmptyTitle(state: TodayEmptyState): String = when (state) {
-    TodayEmptyState.NO_PLANS -> "还没有服药计划"
+    TodayEmptyState.NO_PLANS -> "先添加一条计划"
     TodayEmptyState.NOT_A_DOSE_DAY -> "今天不是服药日"
 }
 
@@ -100,6 +100,15 @@ data class TodayEmptyAction(val label: String)
  */
 fun nextDoseCardTitle(hasPlans: Boolean): String =
     if (hasPlans) "今天不用吃药" else "还没有服药计划"
+
+/**
+ * 「下一次服药」卡的副标题；null = 没有副标题。
+ *
+ * ⚠️ **一条计划都没有时要说清"接下来会怎样"**：
+ * 只说「还没有服药计划」，老人不知道添一条就能看到下一顿。
+ */
+fun nextDoseCardSubtitle(hasPlans: Boolean): String? =
+    if (hasPlans) null else "添加计划后就会显示下一顿"
 
 /**
  * 「下一次服药」卡上那句「入口在下面」的引导。
