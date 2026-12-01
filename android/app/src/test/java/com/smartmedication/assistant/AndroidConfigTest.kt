@@ -81,8 +81,12 @@ class AndroidConfigTest {
         assertEquals(listOf("false"), permitted)
     }
 
-    @Test
-    fun `明文豁免名单恰好是三个回环地址且不含子域名`() {
+    /**
+     * 读出 XML 里**真正豁免明文**的主机集合。
+     *
+     * 只看 `cleartextTrafficPermitted="true"` 的块 —— 写 `false` 的块不在豁免名单里。
+     */
+    private fun allowedCleartextDomains(): Set<String> {
         val doc = parseXml(networkSecurityFile)
         val domainConfigs = doc.getElementsByTagName("domain-config")
         assertTrue("至少要有一个开发期明文豁免块", domainConfigs.length >= 1)
@@ -103,8 +107,41 @@ class AndroidConfigTest {
                 allowedDomains += domain.textContent.trim()
             }
         }
+        return allowedDomains
+    }
 
-        assertEquals(setOf("10.0.2.2", "localhost", "127.0.0.1"), allowedDomains)
+    /**
+     * 豁免名单与 [ApiConfig.CLEARTEXT_ALLOWED_HOSTS] **逐字相等**。
+     *
+     * 两边各写一份就会漂：改了 Kotlin 忘了改 XML（或反过来），
+     * 明文请求在真机上被系统悄悄拒掉，界面只显示「网络连接失败」。
+     */
+    @Test
+    fun `明文豁免名单与 ApiConfig 逐字相等`() {
+        assertEquals(ApiConfig.CLEARTEXT_ALLOWED_HOSTS, allowedCleartextDomains())
+    }
+
+    /**
+     * 名单的**构成**是钉死的：三个仅开发期可达的回环地址 + **恰好一个**后端地址。
+     *
+     * ⚠️ 这条是「不能随手放宽明文」的护栏：多写一个域名进去，
+     * 就等于给那个主机的**全部**流量开了明文——而服药记录是健康数据。
+     * 要换后端地址时，名单里的那一个也要**换**（不是加）。
+     */
+    @Test
+    fun `明文豁免名单只有三个回环地址加一个后端地址`() {
+        val domains = allowedCleartextDomains()
+        val loopback = setOf("10.0.2.2", "localhost", "127.0.0.1")
+
+        assertTrue(
+            "三个回环地址必须都在：模拟器 10.0.2.2、adb reverse 用的 127.0.0.1/localhost",
+            domains.containsAll(loopback),
+        )
+        assertEquals(
+            "除三个回环地址外只允许再有一个后端地址（换地址是「换」不是「加」）",
+            setOf("100.73.24.49"),
+            domains - loopback,
+        )
     }
 
     @Test

@@ -9,21 +9,27 @@
   这是一个服药类 App，HTTP 明文意味着药品与病历数据在链路上裸奔。
   全局开关会随 release 包一起发布，让任何目标主机都能走明文，
   且日后新增域名时不会有人想起再收紧。因此这里全局拒绝明文，
-  只对下面三个仅开发期可达的回环地址开豁免：
+  只对下面这几个主机开豁免：三个仅开发期可达的回环地址，
+  外加**一个**后端地址（宿主机的 Tailscale 地址，发布包烧的就是它）。
   生产域名一旦接入，直接删掉对应 domain-config 即可收敛为全站 HTTPS。
 
-  这三台主机不会出现在真实用户的网络里（回环地址只在本机/模拟器可达），
-  所以豁免它们不扩大实际攻击面。
+  前三个回环地址不会出现在真实用户的网络里（只在本机/模拟器可达），
+  豁免它们不扩大实际攻击面。第四个是 Tailscale 隧道地址：
+  链路本身由 WireGuard 加密，明文只存在于隧道内部，
+  而且只有同一条 tailnet 上的设备能连上它。
 -->
 <network-security-config>
     <!-- 默认：全站拒绝明文。任何新增的域名都必须显式允许。 -->
     <base-config cleartextTrafficPermitted="false" />
 
     <!-- 开发期后端：10.0.2.2 是 Android 模拟器里宿主机的回环别名，
-         localhost / 127.0.0.1 覆盖真机用 adb reverse 转发到宿主的场景。 -->
+         localhost / 127.0.0.1 覆盖真机用 adb reverse 转发到宿主的场景。
+         100.73.24.49 是宿主的 Tailscale 地址：发布包烧的就是它，
+         校园网是 DHCP 租约（IP 会变）且通常开客户端隔离，只有隧道地址稳。 -->
     <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="false">10.0.2.2</domain>
         <domain includeSubdomains="false">localhost</domain>
         <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">100.73.24.49</domain>
     </domain-config>
 </network-security-config>

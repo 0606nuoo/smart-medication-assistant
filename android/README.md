@@ -44,10 +44,30 @@ cd android
 > ⚠️ **改了地址，明文豁免名单也要一起改**。
 > `config/ApiConfig.kt` 的 `CLEARTEXT_ALLOWED_HOSTS` 与
 > `res/xml/network_security_config.xml` 的 `domain-config` 必须**逐字相等**，
-> `AndroidConfigTest` 盯着这件事：豁免名单必须恰好是三个回环地址
-> （`10.0.2.2` / `localhost` / `127.0.0.1`），不多不少。
-> 换成局域网 IP（如 `192.168.1.5`）时，把那个 IP 也加进两处——
+> `AndroidConfigTest` 盯着这件事：豁免名单 = **三个回环地址**
+> （`10.0.2.2` / `localhost` / `127.0.0.1`）+ **恰好一个**后端地址，
+> 不多不少（换后端是「换」那一个，不是「加」）。
+> 换成局域网 IP（如 `192.168.1.5`）时，把那个 IP 换进两处——
 > 否则 Android 9+ 会直接拦掉明文请求。
+
+### 发布包烧的是 Tailscale 地址
+
+发布包烧的是 `http://100.73.24.49:8000`（宿主机的 Tailscale 地址）：
+
+```bash
+./gradlew :app:assembleRelease -Psma.apiBaseUrl=http://100.73.24.49:8000
+```
+
+为什么不用校园网的局域网 IP：校园网给的是 **DHCP 租约**（IP 会变），
+而且校园 WLAN 通常开**客户端隔离**——同一 Wi-Fi 下的两台设备互相不可达，
+手机直连笔记本根本连不上。Tailscale 的地址属于账号、长期不变，还穿得过去 NAT。
+
+配套条件（缺一同步就不通）：
+
+1. 宿主机 `tailscale up`，且后端绑 `0.0.0.0`（`--host 0.0.0.0`）；
+2. 防火墙放行隧道口：`sudo ufw allow in on tailscale0 to any port 8000 proto tcp`
+   （只对隧道口开放，不对校园网开放）；
+3. 手机装 Tailscale 并登录同一个账号。
 
 ### 真机联调
 
