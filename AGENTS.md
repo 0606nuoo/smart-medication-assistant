@@ -994,8 +994,10 @@ AI 识别药物与药片核对（`POST /ai/identify` + `POST /verify-image`）�
   **没有 cmdline-tools**，所以装不了新 SDK 包。已装：platform `android-36`、`android-37.0`
   （正式版，非预览）、build-tools `36.0.0`、system-image `android-37.0`。
 - **模拟器**：`~/Android/Sdk/emulator/emulator -avd Medium_Phone_API_37.0 -no-window`
-  （KVM 可用，`/dev/kvm` 存在）。真机联调用 `adb reverse` + `127.0.0.1`；
-  后端要 `--host 0.0.0.0` 才能被 LAN 直连。
+  （KVM 可用，`/dev/kvm` 存在）。模拟器联调用 `adb reverse` + `127.0.0.1`；
+  **真机联调**用 Tailscale 地址：`./start-backend.sh --host 100.73.24.49`
+  （后端**只听隧道口**——绑 `0.0.0.0` 会让同一校园网里的任何设备都够得着这个
+  没有鉴权的后端，里面是服药数据）。
   ⚠️ **模拟器进程会被后台任务回收**：用 `setsid nohup ... &` 拉起才能活过
   会话结束，否则 `adb devices` 会突然变成空。
 - **`pip install` 在 PEP 668 系统上会被拒**（系统 Python 标记为
