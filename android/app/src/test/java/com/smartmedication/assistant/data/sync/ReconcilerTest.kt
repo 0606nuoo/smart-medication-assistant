@@ -715,6 +715,115 @@ class ReconcilerTest {
 
     // ---------- 记录 ----------
 
+    /**
+     * 远端说这条**已完成**，本地还停在「待完成」→ **采纳远端的状态**。
+     *
+     * ⚠️ 增量拉取让这个窗口更容易出现：远端确认过了，本机这条还是
+     * pending → 界面显示「待完成」（老人会以为还没吃，可能再吃一次）。
+     */
+    @Test
+    fun `远端已完成而本地还待完成时采纳远端状态`() {
+        val merge = Reconciler.mergeRecords(
+            local = listOf(
+                record(
+                    syncState = RecordSyncState.SYNCED,
+                    status = DoseStatus.PENDING,
+                ),
+            ),
+            remote = listOf(
+                RecordsGroup(
+                    date = "2026-11-15",
+                    records = listOf(
+                        DoseRecord(
+                            time = "08:00",
+                            title = "早间服药",
+                            status = DoseStatus.COMPLETED,
+                            verified = true,
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+        val merged = merge.records.single()
+        assertEquals(DoseStatus.COMPLETED, merged.status)
+        assertTrue("核对过就是核对过", merged.verified)
+    }
+
+    /**
+     * ⚠️ **待上传的记录不采纳远端状态**。
+     *
+     * 它还没推上去，远端那条是**另一条**记录（或者根本没有）——
+     * 采纳了就等于把本机的待上传记录改成"已完成"，那这一顿就再也不会上传了。
+     */
+    @Test
+    fun `待上传的记录不采纳远端状态`() {
+        val merge = Reconciler.mergeRecords(
+            local = listOf(
+                record(
+                    syncState = RecordSyncState.PENDING_UPLOAD,
+                    status = DoseStatus.PENDING,
+                ),
+            ),
+            remote = listOf(
+                RecordsGroup(
+                    date = "2026-11-15",
+                    records = listOf(
+                        DoseRecord(
+                            time = "08:00",
+                            title = "早间服药",
+                            status = DoseStatus.COMPLETED,
+                            verified = true,
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+        val merged = merge.records.single()
+        assertEquals(
+            "待上传的记录不采纳远端的状态（它还没推上去）",
+            DoseStatus.PENDING,
+            merged.status,
+        )
+        assertEquals(
+            // ⚠️ 但**同步状态**照旧标成「已同步」：远端有一条同键的记录，
+            // 说明这次服用**其实早就上传过了**（崩在「写记录」与「标已处理」之间
+            // 那个窗口）。照旧标成已同步 → 别再推一遍。
+            RecordSyncState.SYNCED,
+            merged.syncState,
+        )
+    }
+
+    /** `verified` **只升不降**：远端没带核对信息时不能把本地的 true 抹成 false。 */
+    @Test
+    fun `核对标记只升不降`() {
+        val merge = Reconciler.mergeRecords(
+            local = listOf(
+                record(
+                    syncState = RecordSyncState.SYNCED,
+                    status = DoseStatus.COMPLETED,
+                    verified = true,
+                ),
+            ),
+            remote = listOf(
+                RecordsGroup(
+                    date = "2026-11-15",
+                    records = listOf(
+                        DoseRecord(
+                            time = "08:00",
+                            title = "早间服药",
+                            status = DoseStatus.COMPLETED,
+                            verified = false,
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+        assertTrue("核对过就是核对过，不能被抹掉", merge.records.single().verified)
+    }
+
     @Test
     fun `记录要等计划有远端 id 才能推`() {
         val ops = Reconciler.recordOps(
@@ -978,14 +1087,17 @@ class ReconcilerTest {
         time: String = "08:00",
         title: String? = "早间服药",
         snoozeUntil: Long? = null,
+        status: DoseStatus = DoseStatus.COMPLETED,
+        verified: Boolean = false,
     ) = LocalRecordEntity(
         localId = 10L,
         planLocalId = 1L,
         titleSnapshot = title,
         date = date,
         time = time,
-        status = DoseStatus.COMPLETED,
+        status = status,
         syncState = syncState,
         snoozeUntil = snoozeUntil,
+        verified = verified,
     )
 }

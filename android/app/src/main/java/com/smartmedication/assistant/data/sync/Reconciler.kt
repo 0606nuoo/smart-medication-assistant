@@ -6,6 +6,7 @@ import com.smartmedication.assistant.data.local.LocalPlanEntity
 import com.smartmedication.assistant.data.local.LocalRecordEntity
 import com.smartmedication.assistant.data.repo.syncComparable
 import com.smartmedication.assistant.domain.model.RecordsGroup
+import com.smartmedication.assistant.domain.DoseStatus
 import com.smartmedication.assistant.domain.PlanSyncState
 import com.smartmedication.assistant.domain.RecordOp
 import com.smartmedication.assistant.domain.RecordSyncState
@@ -539,6 +540,15 @@ object Reconciler {
         val imported = mutableListOf<LocalRecordEntity>()
         /** 判定为「其实早就上传成功了」的记录：就地标成已同步。 */
         val toMarkSynced = mutableSetOf<Long>()
+        /**
+         * 远端已经确认完成、而本地还停在「待完成」的记录：
+         * 采纳**远端的状态**（localId → 远端的状态与核对标记）。
+         *
+         * ⚠️ **只有已经同步过的记录才采纳**：待上传的那条还没推上去，
+         * 远端那条是**另一条**记录（或根本没有）——采纳了就等于把本机的
+         * 待上传记录改成"已完成"，这一顿就再也不会上传了。
+         */
+        val adoptedStatus = mutableMapOf<Long, Pair<DoseStatus, Boolean>>()
 
         for (group in remote) {
             for (remoteRecord in group.records) {
@@ -568,6 +578,19 @@ object Reconciler {
                         // 其实已经上传过了：就地标记成已同步，别再推一遍。
                         toMarkSynced += existing.localId
 
+                    remoteRecord.status.isCompleted ->
+                        // 远端说这条**已完成**，本地还停在「待完成」→
+                        // 采纳远端的状态（增量拉取让这个窗口更容易出现：
+                        // 远端确认过了，本机这条还是 pending → 界面显示"待完成"，
+                        // 老人会以为还没吃，可能再吃一次）。
+                        //
+                        // ⚠️ `verified` **只升不降**：远端没带核对信息时，
+                        // 不能把本地的 true 抹成 false。
+                        adoptedStatus[existing.localId] = Pair(
+                            remoteRecord.status,
+                            existing.verified || remoteRecord.verified,
+                        )
+
                     else -> Unit
                 }
             }
@@ -575,10 +598,17 @@ object Reconciler {
 
         // ⚠️ **一次拼完**：原来每条都重建一次整个列表（O(n²) 的拷贝）。
         val merged = local.map { record ->
-            if (record.localId in toMarkSynced) {
-                record.copy(syncState = RecordSyncState.SYNCED)
-            } else {
-                record
+            val adopted = adoptedStatus[record.localId]
+            when {
+                adopted != null -> record.copy(
+                    status = adopted.first,
+                    verified = adopted.second,
+                )
+
+                record.localId in toMarkSynced ->
+                    record.copy(syncState = RecordSyncState.SYNCED)
+
+                else -> record
             }
         } + imported
 
